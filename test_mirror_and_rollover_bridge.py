@@ -24,7 +24,7 @@ class TestMirrorAndRolloverBridge(unittest.TestCase):
         env = {
             "APP_URL": "https://elite-occu.vercel.app/",
             "MIRROR_APP_URL": "https://elite-occu-mirror.vercel.app/",
-            "APP_URLS": "https://elite-occu.vercel.app, https://elite-backup.vercel.app/",
+            "APP_URLS": "https://elite-occu.vercel.app, https://elite-occu-gateway.pages.dev/, https://elite-backup.vercel.app/",
         }
         with patch.dict(os.environ, env, clear=False):
             urls = bridge.get_app_base_urls()
@@ -36,6 +36,18 @@ class TestMirrorAndRolloverBridge(unittest.TestCase):
                 "https://elite-backup.vercel.app",
             ],
         )
+
+    def test_get_app_base_urls_defaults_to_permanent_mirror_and_supports_opt_out(self):
+        with patch.dict(os.environ, {"APP_URL": "", "MIRROR_APP_URL": "", "APP_URLS": ""}, clear=False):
+            self.assertEqual(
+                bridge.get_app_base_urls(),
+                [
+                    "https://elite-occu.vercel.app",
+                    "https://elite-occu-mirror.vercel.app",
+                ],
+            )
+        with patch.dict(os.environ, {"APP_URL": "", "MIRROR_APP_URL": "none", "APP_URLS": ""}, clear=False):
+            self.assertEqual(bridge.get_app_base_urls(), ["https://elite-occu.vercel.app"])
 
     def test_dispatch_vip_sync_events_fails_over_from_primary_to_mirror_once(self):
         env = {

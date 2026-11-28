@@ -9,6 +9,9 @@ import {
   signVipSyncEventPayload,
   verifyVipSyncEventRequest,
   shouldNodeRunBackgroundVipAutomation,
+  resolveDeploymentNodeLabel,
+  isPrimaryNodeHealthy,
+  resetPrimaryHealthCacheForTests,
 } from './vipDischargeNotifier.js';
 
 describe('vipDischargeNotifier', () => {
@@ -299,11 +302,50 @@ describe('vipDischargeNotifier', () => {
     expect(failingSend).toHaveBeenCalledTimes(2);
   });
 
-  it('prevents background VIP auto-sends on mirror nodes unless explicitly allowed', () => {
+  it('prevents background VIP auto-sends on mirror nodes via NODE_LABEL, VERCEL_NODE_LABEL, or mirror host URL', () => {
+    expect(resolveDeploymentNodeLabel({ NODE_LABEL: 'mirror' })).toBe('mirror');
+    expect(resolveDeploymentNodeLabel({ VERCEL_PROJECT_PRODUCTION_URL: 'elite-occu-mirror.vercel.app' })).toBe('mirror');
+    expect(resolveDeploymentNodeLabel({ VERCEL_PROJECT_PRODUCTION_URL: 'elite-occu.vercel.app' })).toBe('primary');
+
+    expect(shouldNodeRunBackgroundVipAutomation({ NODE_LABEL: 'primary' })).toBe(true);
     expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'primary' })).toBe(true);
     expect(shouldNodeRunBackgroundVipAutomation({})).toBe(true);
+    expect(shouldNodeRunBackgroundVipAutomation({ NODE_LABEL: 'mirror' })).toBe(false);
     expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'mirror' })).toBe(false);
-    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'mirror', VIP_AUTOMATION_ALLOW_MIRROR: 'true' })).toBe(true);
-    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'primary', VIP_AUTOMATION_DISABLED: 'true' })).toBe(false);
+    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_PROJECT_PRODUCTION_URL: 'elite-occu-mirror.vercel.app' })).toBe(false);
+    expect(shouldNodeRunBackgroundVipAutomation({ NODE_LABEL: 'mirror', VIP_AUTOMATION_ALLOW_MIRROR: 'true' })).toBe(true);
+    expect(shouldNodeRunBackgroundVipAutomation({ NODE_LABEL: 'primary', VIP_AUTOMATION_DISABLED: 'true' })).toBe(false);
+  });
+
+  it('probes primary /api/ping health with caching for mirror failover decisions', async () => {
+    resetPrimaryHealthCacheForTests();
+    const okFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, node: 'primary' }),
+    });
+    const up = await isPrimaryNodeHealthy({
+      primaryUrl: 'https://elite-occu.vercel.app/',
+      fetchFn: okFetch as any,
+    });
+    expect(up).toBe(true);
+    expect(okFetch).toHaveBeenCalledTimes(1);
+    expect(okFetch.mock.calls[0][0]).toBe('https://elite-occu.vercel.app/api/ping');
+
+    // Cached second call does not re-fetch
+    const upCached = await isPrimaryNodeHealthy({
+      primaryUrl: 'https://elite-occu.vercel.app/',
+      fetchFn: okFetch as any,
+    });
+    expect(upCached).toBe(true);
+    expect(okFetch).toHaveBeenCalledTimes(1);
+
+    // Forced re-check detects primary outage
+    const downFetch = vi.fn().mockResolvedValue({ ok: false, status: 503 });
+    const down = await isPrimaryNodeHealthy({
+      primaryUrl: 'https://elite-occu.vercel.app',
+      fetchFn: downFetch as any,
+      force: true,
+    });
+    expect(down).toBe(false);
   });
 });

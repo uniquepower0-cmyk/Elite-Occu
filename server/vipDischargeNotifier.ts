@@ -50,25 +50,98 @@ export interface NotifyVipAdmissionsParams {
 }
 
 /**
+ * Resolves the canonical deployment node label ('primary' | 'mirror' | custom).
+ * Checks NODE_LABEL -> VERCEL_NODE_LABEL -> automatic mirror detection from Vercel host URLs.
+ */
+export function resolveDeploymentNodeLabel(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = String(env.NODE_LABEL || env.VERCEL_NODE_LABEL || '').trim().toLowerCase();
+  if (explicit) return explicit;
+  const hostHint = String(env.VERCEL_PROJECT_PRODUCTION_URL || env.VERCEL_URL || '').trim().toLowerCase();
+  if (hostHint.includes('elite-occu-mirror')) return 'mirror';
+  return 'primary';
+}
+
+/**
  * Determines whether the current deployment node should run background VIP WhatsApp
  * reconciliation automatically (e.g., on Supabase hydration / read refreshes).
  *
  * - Disabled globally when `VIP_AUTOMATION_DISABLED=true|1`.
- * - On mirror deployments (`VERCEL_NODE_LABEL=mirror`), skipped by default so
- *   Primary and Mirror sharing one Supabase DB never race or double-send.
- *   Set `VIP_AUTOMATION_ALLOW_MIRROR=true|1` to enable background alerts on mirror.
+ * - On mirror deployments (`NODE_LABEL=mirror` / `VERCEL_NODE_LABEL=mirror`), skipped by default
+ *   while Primary is healthy so Primary and Mirror sharing one Supabase DB never race.
+ *   Set `VIP_AUTOMATION_ALLOW_MIRROR=true|1` to always enable background alerts on mirror.
  */
 export function shouldNodeRunBackgroundVipAutomation(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   const disabled = String(env.VIP_AUTOMATION_DISABLED || '').trim().toLowerCase();
   if (disabled === 'true' || disabled === '1') return false;
-  const nodeLabel = String(env.VERCEL_NODE_LABEL || 'primary').trim().toLowerCase();
+  const nodeLabel = resolveDeploymentNodeLabel(env);
   if (nodeLabel === 'mirror') {
     const allowMirror = String(env.VIP_AUTOMATION_ALLOW_MIRROR || '').trim().toLowerCase();
     return allowMirror === 'true' || allowMirror === '1';
   }
   return true;
+}
+
+const DEFAULT_PRIMARY_APP_URL = 'https://elite-occu.vercel.app';
+const PRIMARY_HEALTH_TTL_MS = 60_000;
+let primaryHealthCache: { checkedAtMs: number; healthy: boolean } | null = null;
+
+export function resetPrimaryHealthCacheForTests(): void {
+  primaryHealthCache = null;
+}
+
+/**
+ * Lightweight probe of Primary's `/api/ping` endpoint (3s timeout, 60s cache)
+ * used by Mirror deployments to avoid duplicate crons / background VIP alerts
+ * while automatically taking over if Primary is down or quota-exhausted.
+ */
+export async function isPrimaryNodeHealthy(options?: {
+  primaryUrl?: string;
+  fetchFn?: typeof fetch;
+  force?: boolean;
+  timeoutMs?: number;
+}): Promise<boolean> {
+  const now = Date.now();
+  if (!options?.force && primaryHealthCache && now - primaryHealthCache.checkedAtMs < PRIMARY_HEALTH_TTL_MS) {
+    return primaryHealthCache.healthy;
+  }
+
+  const base = String(
+    options?.primaryUrl ||
+      process.env.PRIMARY_APP_URL ||
+      process.env.APP_URL ||
+      DEFAULT_PRIMARY_APP_URL,
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  const fetcher = options?.fetchFn || globalThis.fetch;
+  const timeoutMs = options?.timeoutMs ?? 3000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  let healthy = false;
+  try {
+    const res = await fetcher(`${base}/api/ping`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller?.signal,
+    });
+    if (res && res.ok) {
+      const json: any = await res.json().catch(() => null);
+      healthy = Boolean(json && json.ok === true);
+    }
+  } catch {
+    healthy = false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  primaryHealthCache = { checkedAtMs: Date.now(), healthy };
+  return healthy;
 }
 
 export interface NotifyVipEventsResult {

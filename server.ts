@@ -52,6 +52,8 @@ import {
   verifyVipSyncEventRequest,
   getVipDischargeTargetGroups,
   shouldNodeRunBackgroundVipAutomation,
+  resolveDeploymentNodeLabel,
+  isPrimaryNodeHealthy,
 } from './server/vipDischargeNotifier.js';
 import {
   evaluateOpdAutoPurge,
@@ -10155,7 +10157,14 @@ async function reconcileAndNotifyVipEvents(params: {
 }
 
 async function reconcileAppStateVipIfChanged(source: string): Promise<void> {
-  if (!shouldNodeRunBackgroundVipAutomation()) return;
+  const autoAllowed = shouldNodeRunBackgroundVipAutomation();
+  const isMirror = resolveDeploymentNodeLabel() === 'mirror';
+  const disabledGlobally =
+    String(process.env.VIP_AUTOMATION_DISABLED || '').trim().toLowerCase() === 'true' ||
+    String(process.env.VIP_AUTOMATION_DISABLED || '').trim() === '1';
+  if (disabledGlobally) return;
+  if (!autoAllowed && !isMirror) return;
+
   const cairoToday = getCairoDateTime().dateStr;
   const sig = [
     inMemoryNodeTimestamps['state/entries'] || '',
@@ -10191,11 +10200,27 @@ async function reconcileAppStateVipIfChanged(source: string): Promise<void> {
     return !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
   });
 
+  // On Mirror (when VIP_AUTOMATION_ALLOW_MIRROR is not explicitly set), only probe Primary
+  // if there is at least one un-notified VIP candidate, and take over ONLY if Primary is down.
+  let allowMirrorFailover = autoAllowed;
+  if (isMirror && !autoAllowed) {
+    const discSet = new Set(vipDischargeNotified || []);
+    const admSet = new Set(vipAdmissionNotified || []);
+    const hasPendingVip =
+      todayDischarges.some((d) => isPatientVip(d.name) && !discSet.has(buildVipDischargeKey(d))) ||
+      todayActiveEntries.some((a) => isPatientVip(a.name) && !admSet.has(buildVipDischargeKey(a)));
+    if (!hasPendingVip) return;
+    const primaryUp = await isPrimaryNodeHealthy();
+    if (primaryUp) return;
+    console.log(`[VIP WhatsApp:${source}] Primary unreachable — mirror taking over VIP alert reconciliation.`);
+    allowMirrorFailover = true;
+  }
+
   await reconcileAndNotifyVipEvents({
     discharges: todayDischarges,
     admissions: todayActiveEntries,
     includeManualDischarges: true,
-    allowOnMirror: false,
+    allowOnMirror: allowMirrorFailover,
     source,
   });
 }
@@ -10228,6 +10253,23 @@ async function checkOpdAutoPurge(options?: { force?: boolean }): Promise<{
     const stampDate = decision.purgeStampDate || cairo.dateStr;
     const nowIso = new Date().toISOString();
 
+    // Fresh cloud guard: prevent duplicate purges if another node (e.g. Primary) already purged for this date
+    let existingMeta: Record<string, any> = {};
+    if (supabaseAdmin) {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      if (metaRow?.data && typeof metaRow.data === 'object') {
+        existingMeta = { ...(metaRow.data as any) };
+      }
+      if (!options?.force && existingMeta.lastOpdPurgeDate === stampDate) {
+        lastOpdPurgeDate = stampDate;
+        return { purged: false, targetOpdDate, reason: 'already_purged_in_cloud' };
+      }
+    }
+
     console.log(
       `[OPD Auto-Purge] Executing 9:59 PM Cairo OPD purge (reason=${decision.reason}, targetOpdDate=${targetOpdDate}, cairo=${cairo.fullStr})...`
     );
@@ -10256,13 +10298,6 @@ async function checkOpdAutoPurge(options?: { force?: boolean }): Promise<{
     invalidateOccupancyResponseCache();
 
     if (supabaseAdmin) {
-      const { data: metaRow } = await supabaseAdmin
-        .from('rtdb_nodes')
-        .select('data')
-        .eq('path', 'state/metadata')
-        .maybeSingle();
-      const existingMeta: Record<string, any> =
-        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
       const updatedMeta = {
         ...existingMeta,
         lastOpdPurgeDate: stampDate,
@@ -10348,10 +10383,27 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
     const cairo = getCairoDateTime();
     const targetDate = closingDate || cairo.dateStr;
 
-    // Concurrency & idempotency check
+    // Concurrency & idempotency check (in-memory + fresh Supabase metadata guard for multi-node Primary/Mirror safety)
     if (lastEgyptianAutoResetDate === targetDate) {
       console.log(`[Daily Rollover] Date ${targetDate} has already been snapshotted and reset.`);
       return false;
+    }
+    if (supabaseAdmin) {
+      try {
+        const { data: metaRow } = await supabaseAdmin
+          .from('rtdb_nodes')
+          .select('data')
+          .eq('path', 'state/metadata')
+          .maybeSingle();
+        const cloudResetDate = String((metaRow?.data as any)?.lastResetDate || '').trim();
+        if (cloudResetDate === targetDate) {
+          lastEgyptianAutoResetDate = cloudResetDate;
+          console.log(`[Daily Rollover] Date ${targetDate} was already reset in Supabase by another node; skipping duplicate rollover.`);
+          return false;
+        }
+      } catch (cloudCheckErr) {
+        console.warn('[Daily Rollover] Non-fatal cloud reset check warning:', cloudCheckErr);
+      }
     }
 
     // Determine the calendar date of the incoming new hospital day
@@ -10612,15 +10664,30 @@ if (!IS_VERCEL) {
 // Webhook endpoint for external schedulers (Vercel Cron, GitHub Actions, cloud crons)
 app.all('/api/cron/opd-purge', async (req, res) => {
   const cairo = getCairoDateTime();
-  console.log(`[Cron Webhook] /api/cron/opd-purge invoked at ${cairo.fullStr}`);
+  const nodeLabel = resolveDeploymentNodeLabel();
+  const force = req.query.force === '1' || req.query.force === 'true';
+  console.log(`[Cron Webhook:${nodeLabel}] /api/cron/opd-purge invoked at ${cairo.fullStr}`);
   try {
+    if (nodeLabel === 'mirror' && !force) {
+      const primaryUp = await isPrimaryNodeHealthy({ force: true });
+      if (primaryUp) {
+        return res.json({
+          success: true,
+          skipped: true,
+          reason: 'primary_healthy',
+          node: nodeLabel,
+          cairoTime: cairo.fullStr,
+        });
+      }
+      console.warn('[Cron Failover] Primary unreachable — mirror taking over /api/cron/opd-purge.');
+    }
     if (!isServerHydrated) {
       await loadData();
     }
-    const force = req.query.force === '1' || req.query.force === 'true';
     const result = await checkOpdAutoPurge({ force });
     res.json({
       success: true,
+      node: nodeLabel,
       ...result,
       cairoTime: cairo.fullStr,
       lastOpdPurgeDate,
@@ -10633,8 +10700,24 @@ app.all('/api/cron/opd-purge', async (req, res) => {
 
 app.all('/api/cron/daily-reset', async (req, res) => {
   const cairo = getCairoDateTime();
-  console.log(`[Cron Webhook] /api/cron/daily-reset invoked at ${cairo.fullStr}`);
+  const nodeLabel = resolveDeploymentNodeLabel();
+  const force = req.query.force === '1' || req.query.force === 'true';
+  console.log(`[Cron Webhook:${nodeLabel}] /api/cron/daily-reset invoked at ${cairo.fullStr}`);
   try {
+    if (nodeLabel === 'mirror' && !force) {
+      const primaryUp = await isPrimaryNodeHealthy({ force: true });
+      if (primaryUp) {
+        return res.json({
+          success: true,
+          executed: false,
+          skipped: true,
+          reason: 'primary_healthy',
+          node: nodeLabel,
+          cairoTime: cairo.fullStr,
+        });
+      }
+      console.warn('[Cron Failover] Primary unreachable — mirror taking over /api/cron/daily-reset.');
+    }
     if (!hospitalData) {
       await loadData();
     }
@@ -10654,6 +10737,7 @@ app.all('/api/cron/daily-reset', async (req, res) => {
     const success = await performDailyRollover(targetDate);
     res.json({
       success: true,
+      node: nodeLabel,
       executed: success,
       targetDate,
       cairoTime: cairo.fullStr,

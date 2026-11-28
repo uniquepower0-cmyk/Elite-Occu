@@ -226,19 +226,34 @@ def is_companion_bed(bed_str: Any) -> bool:
 
 # --- VERCEL VIP SYNC EVENT DISPATCHER (PRIMARY + MIRROR FAILOVER COMPATIBLE) ---
 DEFAULT_APP_URL: Final[str] = "https://elite-occu.vercel.app"
+DEFAULT_MIRROR_APP_URL: Final[str] = "https://elite-occu-mirror.vercel.app"
 _APP_NODE_HEALTH_CACHE: dict[str, tuple[float, bool, str]] = {}
 _APP_NODE_HEALTH_TTL_SEC: Final[float] = 60.0
 
 
+def _is_static_gateway_url(url: str) -> bool:
+    """Returns True for static Cloudflare Pages gateway URLs that redirect browsers and do not host Express APIs."""
+    low = url.strip().lower()
+    return ".pages.dev" in low
+
+
 def get_app_base_urls() -> list[str]:
-    """Returns deduplicated ordered list of Primary + Mirror app base URLs."""
+    """Returns deduplicated ordered list of Primary + Mirror app backend URLs (excluding static gateway URLs)."""
     raw_urls: list[str] = []
     primary = (os.getenv("APP_URL", "") or DEFAULT_APP_URL).strip().rstrip("/")
     if primary:
         raw_urls.append(primary)
-    mirror = os.getenv("MIRROR_APP_URL", "").strip().rstrip("/")
+
+    mirror_env = os.getenv("MIRROR_APP_URL")
+    if mirror_env is None or mirror_env.strip() == "":
+        mirror = DEFAULT_MIRROR_APP_URL
+    elif mirror_env.strip().lower() in ("none", "off", "false", "0"):
+        mirror = ""
+    else:
+        mirror = mirror_env.strip().rstrip("/")
     if mirror:
         raw_urls.append(mirror)
+
     extra = os.getenv("APP_URLS", "").strip()
     if extra:
         for part in extra.split(","):
@@ -249,6 +264,8 @@ def get_app_base_urls() -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
     for u in raw_urls:
+        if _is_static_gateway_url(u):
+            continue
         key = u.lower()
         if key not in seen:
             seen.add(key)
