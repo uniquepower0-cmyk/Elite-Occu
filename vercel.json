@@ -15,6 +15,10 @@
   },
   "crons": [
     {
+      "path": "/api/cron/opd-purge",
+      "schedule": "59 19 * * *"
+    },
+    {
       "path": "/api/cron/daily-reset",
       "schedule": "55 21 * * *"
     }

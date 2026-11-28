@@ -27,10 +27,13 @@ export interface NotifyVipDischargesParams {
   isVipFn: (name: string) => boolean;
   notifiedKeys: string[];
   paused: boolean;
+  includeManualDischarges?: boolean;
   dryRun?: boolean;
   targetGroups?: string[];
   cairoTime?: string;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (key: string) => Promise<boolean>;
+  releaseKeyFn?: (key: string) => Promise<void>;
 }
 
 export interface NotifyVipAdmissionsParams {
@@ -42,6 +45,30 @@ export interface NotifyVipAdmissionsParams {
   targetGroups?: string[];
   cairoTime?: string;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (key: string) => Promise<boolean>;
+  releaseKeyFn?: (key: string) => Promise<void>;
+}
+
+/**
+ * Determines whether the current deployment node should run background VIP WhatsApp
+ * reconciliation automatically (e.g., on Supabase hydration / read refreshes).
+ *
+ * - Disabled globally when `VIP_AUTOMATION_DISABLED=true|1`.
+ * - On mirror deployments (`VERCEL_NODE_LABEL=mirror`), skipped by default so
+ *   Primary and Mirror sharing one Supabase DB never race or double-send.
+ *   Set `VIP_AUTOMATION_ALLOW_MIRROR=true|1` to enable background alerts on mirror.
+ */
+export function shouldNodeRunBackgroundVipAutomation(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const disabled = String(env.VIP_AUTOMATION_DISABLED || '').trim().toLowerCase();
+  if (disabled === 'true' || disabled === '1') return false;
+  const nodeLabel = String(env.VERCEL_NODE_LABEL || 'primary').trim().toLowerCase();
+  if (nodeLabel === 'mirror') {
+    const allowMirror = String(env.VIP_AUTOMATION_ALLOW_MIRROR || '').trim().toLowerCase();
+    return allowMirror === 'true' || allowMirror === '1';
+  }
+  return true;
 }
 
 export interface NotifyVipEventsResult {
@@ -229,6 +256,8 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
   dryRun?: boolean;
   targetGroups?: string[];
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (key: string) => Promise<boolean>;
+  releaseKeyFn?: (key: string) => Promise<void>;
   shouldSkipItem?: (item: T) => boolean;
   formatMessage: (item: T) => string;
   label: string;
@@ -285,6 +314,20 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
       continue;
     }
 
+    let claimed = false;
+    if (params.claimKeyFn) {
+      try {
+        claimed = await params.claimKeyFn(key);
+      } catch (claimErr: any) {
+        console.warn(`[VIP WhatsApp] Claim check warning (${params.label}) for ${name}:`, claimErr?.message || claimErr);
+        continue;
+      }
+      if (!claimed) {
+        addKey(key);
+        continue;
+      }
+    }
+
     try {
       if (params.sendFn) {
         await params.sendFn(message, targetGroups);
@@ -293,6 +336,9 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
         const anySuccess = results.some((r) => r.success);
         if (!anySuccess) {
           console.error(`[VIP WhatsApp] All group sends failed (${params.label}):`, results);
+          if (claimed && params.releaseKeyFn) {
+            try { await params.releaseKeyFn(key); } catch (_) {}
+          }
           continue;
         }
       }
@@ -301,6 +347,9 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
       await sleep(300);
     } catch (err: any) {
       console.error(`[VIP WhatsApp] Non-fatal error sending VIP ${params.label} alert for ${name}:`, err?.message || err);
+      if (claimed && params.releaseKeyFn) {
+        try { await params.releaseKeyFn(key); } catch (_) {}
+      }
     }
   }
 
@@ -312,7 +361,7 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
 }
 
 /**
- * Detects Power BI auto-discharged VIP patients and sends WhatsApp alerts (or records
+ * Detects discharged VIP patients and sends WhatsApp alerts (or records
  * dedup keys cleanly when paused so resuming never replays stale historical alerts).
  */
 export async function notifyPowerBiVipDischarges(
@@ -326,8 +375,13 @@ export async function notifyPowerBiVipDischarges(
     dryRun: params.dryRun,
     targetGroups: params.targetGroups,
     sendFn: params.sendFn,
+    claimKeyFn: params.claimKeyFn,
+    releaseKeyFn: params.releaseKeyFn,
     label: 'discharge',
-    shouldSkipItem: (p) => p.dischargeType === 'manual' && p.source !== 'hmis_pending_discharge',
+    shouldSkipItem: (p) =>
+      !params.includeManualDischarges &&
+      p.dischargeType === 'manual' &&
+      p.source !== 'hmis_pending_discharge',
     formatMessage: (p) =>
       formatVipDischargeMessage({
         patientName: String(p.name || '').trim(),
@@ -352,6 +406,8 @@ export async function notifyPowerBiVipAdmissions(
     dryRun: params.dryRun,
     targetGroups: params.targetGroups,
     sendFn: params.sendFn,
+    claimKeyFn: params.claimKeyFn,
+    releaseKeyFn: params.releaseKeyFn,
     label: 'admission',
     shouldSkipItem: (p) => {
       const room = String(p.room || p.bed || '').trim();

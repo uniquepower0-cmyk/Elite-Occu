@@ -23,7 +23,7 @@ export default function handler(req: IncomingMessage, res: ServerResponse) {
   res.end(
     JSON.stringify({
       ok: true,
-      node: process.env.VERCEL_NODE_LABEL || 'primary',
+      node: process.env.NODE_LABEL || 'primary',
       ts: Date.now(),
     })
   );

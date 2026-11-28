@@ -152,9 +152,37 @@ export const ProceduresScheduleView: React.FC<ProceduresScheduleViewProps> = ({ 
     });
   }, [data, unitFilter]);
 
-  const availableDates = useMemo(() => {
-    return Array.from(new Set(combinedItems.map((c) => c.procedureDate).filter(Boolean))).sort().reverse();
-  }, [combinedItems]);
+  const availableDateEntries = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of combinedItems) {
+      if (!c.procedureDate) continue;
+      counts.set(c.procedureDate, (counts.get(c.procedureDate) || 0) + 1);
+    }
+
+    const winStart = data.cathlab?.windowStart || data.endoscopy?.windowStart || '';
+    const winEnd = data.cathlab?.windowEnd || data.endoscopy?.windowEnd || '';
+    const allDatesSet = new Set<string>(counts.keys());
+
+    // Ensure every calendar day in the loaded 14-day window (-7d .. +7d) is reachable
+    if (/^\d{4}-\d{2}-\d{2}$/.test(winStart) && /^\d{4}-\d{2}-\d{2}$/.test(winEnd) && winStart <= winEnd) {
+      const [sy, sm, sd] = winStart.split('-').map(Number);
+      const startDt = new Date(Date.UTC(sy, sm - 1, sd));
+      for (let i = 0; i < 21; i++) {
+        const cur = new Date(startDt.getTime() + i * 86_400_000);
+        const iso = cur.toISOString().slice(0, 10);
+        if (iso > winEnd) break;
+        allDatesSet.add(iso);
+      }
+    }
+
+    return Array.from(allDatesSet)
+      .sort()
+      .map((date) => ({
+        date,
+        count: counts.get(date) || 0,
+        bucket: date === referenceDate ? 'today' : date > referenceDate ? 'upcoming' : 'recent',
+      }));
+  }, [combinedItems, data.cathlab?.windowStart, data.cathlab?.windowEnd, data.endoscopy?.windowStart, data.endoscopy?.windowEnd, referenceDate]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -370,10 +398,10 @@ export const ProceduresScheduleView: React.FC<ProceduresScheduleViewProps> = ({ 
             aria-label="Filter by specific date"
             className="px-2.5 py-2 rounded-lg text-xs bg-white dark:bg-[#0f201c] border border-slate-200 dark:border-emerald-500/20 text-slate-700 dark:text-slate-200 font-mono"
           >
-            <option value="">All dates in window</option>
-            {availableDates.map((d) => (
-              <option key={d} value={d}>
-                {formatDateLabel(d)}
+            <option value="">All dates in 14d window ({combinedItems.length})</option>
+            {availableDateEntries.map((entry) => (
+              <option key={entry.date} value={entry.date}>
+                {formatDateLabel(entry.date)} · {entry.bucket === 'today' ? 'Today' : entry.bucket === 'upcoming' ? 'Future' : 'Past'} ({entry.count})
               </option>
             ))}
           </select>

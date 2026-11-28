@@ -13,9 +13,11 @@ import {
   LogOut,
   Building2,
   ShieldAlert,
+  Wallet,
 } from 'lucide-react';
 import { PatientRow, getGroup, isCashPayment } from '../logic/occupancy';
 import { InsuranceApprovalItem, PatientTransferRecord } from '../types';
+import { formatEgpAmount, type CashPatientBillingSummary } from '../utils/patientBilling';
 
 interface PatientDetailDrawerProps {
   patient: PatientRow | null;
@@ -24,6 +26,7 @@ interface PatientDetailDrawerProps {
   losMatch?: any | null;
   transferMatch?: PatientTransferRecord | null;
   approvalMatch?: InsuranceApprovalItem | null;
+  cashBilling?: CashPatientBillingSummary | null;
   isVip?: boolean;
   onCopySummary: (patient: PatientRow) => void;
   onAddVip?: (patient: PatientRow) => void;
@@ -38,6 +41,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
   losMatch,
   transferMatch,
   approvalMatch,
+  cashBilling,
   isVip,
   onCopySummary,
   onAddVip,
@@ -149,6 +153,65 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Cash Patient Financial Summary (Total & Remaining) */}
+          {cash && (
+            <div className="p-4 rounded-xl border border-teal-200/80 dark:border-teal-500/30 bg-teal-50/40 dark:bg-teal-950/20 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Wallet className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                  Cash Account Summary
+                </span>
+                {cashBilling && (
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                      cashBilling.remaining > 0
+                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                        : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    }`}
+                  >
+                    {cashBilling.remaining > 0 ? 'Balance Due' : 'Settled'}
+                  </span>
+                )}
+              </div>
+              {cashBilling ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="p-3 rounded-lg bg-white/90 dark:bg-[#0b1815] border border-slate-200/70 dark:border-emerald-500/15">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Total Bill
+                    </div>
+                    <div className="text-sm font-mono font-bold text-slate-900 dark:text-slate-50 mt-0.5 tabular-nums">
+                      {formatEgpAmount(cashBilling.total)}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-white/90 dark:bg-[#0b1815] border border-slate-200/70 dark:border-emerald-500/15">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Remaining
+                    </div>
+                    <div
+                      className={`text-sm font-mono font-bold mt-0.5 tabular-nums ${
+                        cashBilling.remaining > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {formatEgpAmount(cashBilling.remaining)}
+                    </div>
+                  </div>
+                  <div className="col-span-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-1">
+                    <span>Paid to Date</span>
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                      {formatEgpAmount(cashBilling.paid)}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  No invoice balance recorded yet for this cash patient.
+                </p>
+              )}
+            </div>
+          )}
 
           {/* ALOS Status */}
           {losMatch && (

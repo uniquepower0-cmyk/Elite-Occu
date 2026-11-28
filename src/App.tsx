@@ -116,6 +116,7 @@ import { useTheme } from './context/ThemeContext';
 import { SolarThemeToggle } from './components/ui/SolarThemeToggle';
 import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
 import { PatientDetailDrawer } from './components/PatientDetailDrawer';
+import { findCashPatientBilling } from './utils/patientBilling';
 import type { InsuranceApprovalsPayload, InsuranceApprovalItem } from './types';
 
 interface AutoFetchCountdownBadgeProps {
@@ -549,6 +550,7 @@ export default function App() {
   const [loginLogs, setLoginLogs] = useState<{ id: string; userId: string; email: string; displayName: string; timestamp: string }[]>([]);
   const [loadingLogs, setLoadingLogs] = useState<boolean>(false);
   const [losData, setLosData] = useState<any[]>([]);
+  const [debtRows, setDebtRows] = useState<any[]>([]);
   const [uploadedAt, setUploadedAt] = useState<number | null>(null);
   const [hasORList, setHasORList] = useState(false);
   const [orListCount, setOrListCount] = useState(0);
@@ -1469,6 +1471,7 @@ export default function App() {
       setDialysisRows(data.dialysisRows || []);
       setVipCount(data.vipCount || 0);
       setLosData(data.losData || []);
+      setDebtRows(data.debtRows || []);
       setUploadedAt(data.uploadedAt || null);
       setHasORList(!!data.hasORList);
       setOrListCount(data.orListCount || 0);
@@ -6290,6 +6293,11 @@ export default function App() {
             : null
         }
         approvalMatch={findApprovalForPatient(selectedPatient)}
+        cashBilling={
+          selectedPatient
+            ? findCashPatientBilling(selectedPatient, debtRows, rawOccupancyRows, isClientNameMatch)
+            : null
+        }
         isVip={selectedPatient ? isPatientVipClient(selectedPatient.name, vipCases) : false}
         onCopySummary={handleCopyPatientSummary}
         onAddVip={handleQuickAddVip}

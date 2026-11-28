@@ -51,7 +51,14 @@ import {
   buildVipDischargeKey,
   verifyVipSyncEventRequest,
   getVipDischargeTargetGroups,
+  shouldNodeRunBackgroundVipAutomation,
 } from './server/vipDischargeNotifier.js';
+import {
+  evaluateOpdAutoPurge,
+  getActiveProcedureTargetDate,
+  rolloverProcedureFeed,
+  buildEmptyOpdLivePayload,
+} from './server/procedureRollover.js';
 import { classifyInOutFallbackSafe, getORDateContextMode } from './server/orStatusHelpers.js';
 import {
   normalizeArabicNameCached,
@@ -426,6 +433,9 @@ let uploadedAt: number | null = null;
 let lastActiveDate = "";
 let lastTransfersDate = "";
 let lastEgyptianAutoResetDate = "";
+let lastOpdPurgeDate = "";
+let lastVipReconciledDataSignature = "";
+let isOpdPurging = false;
 let manuallyDischargedNames: string[] = [];
 let restoredHmisOverrides: RestoredHmisOverride[] = [];
 let vipDischargeNotified: string[] = [];
@@ -2944,6 +2954,7 @@ async function executeLoadData(force = false) {
         cumulativeTransfers = parsed.transfers || [];
         patientRoomRegistry = parsed.patientRoomRegistry || {};
         if (parsed.lastResetDate) lastEgyptianAutoResetDate = String(parsed.lastResetDate);
+        if (parsed.lastOpdPurgeDate) lastOpdPurgeDate = String(parsed.lastOpdPurgeDate);
         if (parsed.lastActiveDate) lastActiveDate = String(parsed.lastActiveDate);
         if (parsed.lastTransfersDate) lastTransfersDate = String(parsed.lastTransfersDate);
         console.log('Hospital data loaded from local disk cache.');
@@ -3164,6 +3175,7 @@ async function executeLoadData(force = false) {
         if (meta.uploadedAt) uploadedAt = typeof meta.uploadedAt === 'number' ? meta.uploadedAt : new Date(meta.uploadedAt).getTime();
         if (meta.lastDatabaseUpdatedAt && !latestNodeUpdated) lastKnownDatabaseUpdatedAt = String(meta.lastDatabaseUpdatedAt);
         if (meta.lastResetDate) lastEgyptianAutoResetDate = String(meta.lastResetDate);
+        if (meta.lastOpdPurgeDate) lastOpdPurgeDate = String(meta.lastOpdPurgeDate);
         if (meta.lastActiveDate) lastActiveDate = String(meta.lastActiveDate);
         if (meta.lastTransfersDate) lastTransfersDate = String(meta.lastTransfersDate);
         if (Array.isArray(meta.manuallyDischargedNames)) manuallyDischargedNames = meta.manuallyDischargedNames;
@@ -4119,6 +4131,7 @@ async function saveData() {
       transfers: cumulativeTransfers,
       patientRoomRegistry: patientRoomRegistry,
       lastResetDate: lastEgyptianAutoResetDate,
+      lastOpdPurgeDate: lastOpdPurgeDate,
       lastActiveDate: lastActiveDate,
       lastTransfersDate: lastTransfersDate
     };
@@ -4264,6 +4277,7 @@ async function saveData() {
         cachedMetaData === undefined ||
         normalizeEpochMs(cachedMetaData.uploadedAt) !== normalizeEpochMs(uploadedAt) ||
         cachedMetaData.lastResetDate !== lastEgyptianAutoResetDate ||
+        (cachedMetaData.lastOpdPurgeDate || '') !== (lastOpdPurgeDate || '') ||
         cachedMetaData.lastActiveDate !== lastActiveDate ||
         cachedMetaData.lastTransfersDate !== lastTransfersDate ||
         !arePayloadsEqual(cachedMetaData.manuallyDischargedNames, manuallyDischargedNames || []) ||
@@ -4288,6 +4302,7 @@ async function saveData() {
             uploadedAt: uploadedAt,
             lastDatabaseUpdatedAt: lastKnownDatabaseUpdatedAt,
             lastResetDate: lastEgyptianAutoResetDate,
+            lastOpdPurgeDate: lastOpdPurgeDate,
             lastActiveDate: lastActiveDate,
             lastTransfersDate: lastTransfersDate,
             manuallyDischargedNames: manuallyDischargedNames || [],
@@ -8511,25 +8526,13 @@ async function updateHospitalState(rows: any[][]) {
   }
 
   if (!isDifferentDay && !isNewSheetLikelyEmpty && (newAutoDischargedForAlert.length > 0 || newEntriesForAlert.length > 0)) {
-    await ensureVipCasesLoaded();
-    if (newAutoDischargedForAlert.length > 0) {
-      const vipAlertRes = await notifyPowerBiVipDischarges({
-        discharges: newAutoDischargedForAlert,
-        isVipFn: isPatientVip,
-        notifiedKeys: vipDischargeNotified,
-        paused: vipDischargeAutomationPaused,
-      });
-      vipDischargeNotified = vipAlertRes.notifiedKeys;
-    }
-    if (newEntriesForAlert.length > 0) {
-      const vipAdmRes = await notifyPowerBiVipAdmissions({
-        admissions: newEntriesForAlert,
-        isVipFn: isPatientVip,
-        notifiedKeys: vipAdmissionNotified,
-        paused: vipDischargeAutomationPaused,
-      });
-      vipAdmissionNotified = vipAdmRes.notifiedKeys;
-    }
+    await reconcileAndNotifyVipEvents({
+      discharges: newAutoDischargedForAlert,
+      admissions: newEntriesForAlert,
+      includeManualDischarges: true,
+      allowOnMirror: true,
+      source: 'manual_upload',
+    });
   }
 
   uploadedAt = Date.now();
@@ -8742,6 +8745,20 @@ app.get('/api/occupancy/data', async (req, res) => {
     }
   }
   await ensureVipCasesLoaded();
+
+  // Proactive 9:59 PM Cairo OPD auto-purge (idempotent, 0 DB calls once purged)
+  try {
+    await checkOpdAutoPurge();
+  } catch (opdPurgeErr) {
+    console.warn('[OPD Auto-Purge] Non-fatal warning in GET /api/occupancy/data:', opdPurgeErr);
+  }
+
+  // App-driven VIP WhatsApp reconciliation (bridge-independent, 0 DB calls when state unchanged)
+  try {
+    await reconcileAppStateVipIfChanged('occupancy_data_refresh');
+  } catch (vipReconcileErr) {
+    console.warn('[VIP WhatsApp] Non-fatal reconciliation warning in GET /api/occupancy/data:', vipReconcileErr);
+  }
 
   const currentEtagTs = lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : 'empty');
   const currentEtag = `"${currentEtagTs}"`;
@@ -9093,8 +9110,8 @@ app.post('/api/vip-cases', async (req, res) => {
     console.error('Failed to persist VIP cases to settings/vip_cases in Supabase:', err);
   }
 
-  // Case B: If user pastes a today-admitted patient into VIP Cases later the same day,
-  // notify once for active today-admitted VIPs not yet alerted today.
+  // Case B: If user pastes a today-admitted or today-discharged patient into VIP Cases later the same day,
+  // notify once for today's VIP admissions & discharges not yet alerted today.
   try {
     const cairoToday = getCairoDateTime().dateStr;
     const activeTodayEntries = (cumulativeEntries || []).filter((e: any) => {
@@ -9110,17 +9127,22 @@ app.post('/api/vip-cases', async (req, res) => {
       );
       return !alreadyDisc;
     });
-    if (activeTodayEntries.length > 0) {
-      const vipAdmRes = await notifyPowerBiVipAdmissions({
+    const todayDischarges = (cumulativeDischarged || []).filter((d: any) => {
+      if (!d || !d.name) return false;
+      const discDate = d.dischargeDate || d.date || '';
+      return !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
+    });
+    if (activeTodayEntries.length > 0 || todayDischarges.length > 0) {
+      await reconcileAndNotifyVipEvents({
         admissions: activeTodayEntries,
-        isVipFn: isPatientVip,
-        notifiedKeys: vipAdmissionNotified,
-        paused: vipDischargeAutomationPaused,
+        discharges: todayDischarges,
+        includeManualDischarges: true,
+        allowOnMirror: true,
+        source: 'vip_cases_update',
       });
-      vipAdmissionNotified = vipAdmRes.notifiedKeys;
     }
   } catch (vipAdmErr) {
-    console.warn('[VIP WhatsApp] Non-fatal error evaluating Case B admissions on /api/vip-cases:', vipAdmErr);
+    console.warn('[VIP WhatsApp] Non-fatal error evaluating VIP alerts on /api/vip-cases:', vipAdmErr);
   }
 
   setSaveChangeType('setting');
@@ -9167,6 +9189,7 @@ app.post('/api/pending-discharge', async (req, res) => {
 
   let matchedCount = 0;
   const processedNames: string[] = [];
+  const newlyManualDischarged: any[] = [];
 
   // Find start index dynamically matching standard Excel parsing rules
   let startIdx = 3; 
@@ -9228,6 +9251,7 @@ app.post('/api/pending-discharge', async (req, res) => {
         } else {
           cumulativeDischarged.push(discObj);
         }
+        newlyManualDischarged.push(discObj);
 
         if (!manuallyDischargedNames.some(m => isNameMatch(m, patientName))) {
           manuallyDischargedNames.push(patientName);
@@ -9281,6 +9305,7 @@ app.post('/api/pending-discharge', async (req, res) => {
       } else {
         cumulativeDischarged.push(discObj);
       }
+      newlyManualDischarged.push(discObj);
       cumulativeLOS = (cumulativeLOS || []).filter(p => !isNameMatch(p.colD, regMatch.name));
       cumulativeDialysis = (cumulativeDialysis || []).filter(p => !p.name || !isNameMatch(p.name, regMatch.name));
       cumulativeDebts = (cumulativeDebts || []).filter(p => !p.colD || !isNameMatch(p.colD, regMatch.name));
@@ -9296,6 +9321,19 @@ app.post('/api/pending-discharge', async (req, res) => {
   // Reconstruct textbox with remaining/unmatched names so user has immediate feedback! 
   pendingDischargePatientsText = remainingInputNames.join("\n");
   lastActiveDate = getCairoDateTime().dateStr;
+
+  if (newlyManualDischarged.length > 0) {
+    try {
+      await reconcileAndNotifyVipEvents({
+        discharges: newlyManualDischarged,
+        includeManualDischarges: true,
+        allowOnMirror: true,
+        source: 'manual_pending_discharge',
+      });
+    } catch (vipDiscErr) {
+      console.warn('[VIP WhatsApp] Non-fatal error sending VIP discharge alert on /api/pending-discharge:', vipDiscErr);
+    }
+  }
 
   setSaveChangeType('discharge');
   await saveData();
@@ -9949,6 +9987,359 @@ function getYesterdayCairoDateStr(): string {
   return `${yStr}-${mStr}-${dStr}`;
 }
 
+// ─── App-Owned VIP WhatsApp Reconciliation, OPD 9:59 PM Auto-Purge & Procedures 11:59 PM Rollover ───
+
+function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissionNotified') {
+  const getLocalList = () => (field === 'vipDischargeNotified' ? vipDischargeNotified : vipAdmissionNotified);
+  const setLocalList = (next: string[]) => {
+    if (field === 'vipDischargeNotified') vipDischargeNotified = next;
+    else vipAdmissionNotified = next;
+  };
+
+  const claimKeyFn = async (key: string): Promise<boolean> => {
+    if (!key) return false;
+    if (!supabaseAdmin) {
+      const local = getLocalList();
+      if (local.includes(key)) return false;
+      setLocalList([...local, key]);
+      return true;
+    }
+    try {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const metaData: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const existing: string[] = Array.isArray(metaData[field]) ? metaData[field].map(String) : [];
+      if (existing.includes(key)) {
+        setLocalList(existing);
+        return false;
+      }
+      const nextKeys = [...existing, key];
+      const nowIso = new Date().toISOString();
+      const updatedMeta = { ...metaData, [field]: nextKeys };
+      const { data: upData, error } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
+        .select('updated_at');
+      if (error) {
+        console.warn(`[VIP Claim] Supabase upsert error for ${field}:`, error.message);
+        return false;
+      }
+      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      setLocalList(nextKeys);
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = dbTs;
+      lastKnownDatabaseUpdatedAt = dbTs;
+      return true;
+    } catch (err: any) {
+      console.warn(`[VIP Claim] Exception claiming ${field}/${key}:`, err?.message || err);
+      return false;
+    }
+  };
+
+  const releaseKeyFn = async (key: string): Promise<void> => {
+    if (!key) return;
+    setLocalList(getLocalList().filter((k) => k !== key));
+    if (!supabaseAdmin) return;
+    try {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const metaData: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const existing: string[] = Array.isArray(metaData[field]) ? metaData[field].map(String) : [];
+      if (!existing.includes(key)) return;
+      const nextKeys = existing.filter((k) => k !== key);
+      const nowIso = new Date().toISOString();
+      const updatedMeta = { ...metaData, [field]: nextKeys };
+      await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso });
+      setLocalList(nextKeys);
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = nowIso;
+    } catch (err: any) {
+      console.warn(`[VIP Claim] Non-fatal error releasing ${field}/${key}:`, err?.message || err);
+    }
+  };
+
+  return { claimKeyFn, releaseKeyFn };
+}
+
+async function reconcileAndNotifyVipEvents(params: {
+  discharges?: any[];
+  admissions?: any[];
+  includeManualDischarges?: boolean;
+  allowOnMirror?: boolean;
+  source: string;
+}): Promise<{ sentDischarges: number; sentAdmissions: number }> {
+  if (!params.allowOnMirror && !shouldNodeRunBackgroundVipAutomation()) {
+    return { sentDischarges: 0, sentAdmissions: 0 };
+  }
+  await ensureVipCasesLoaded();
+  if (!vipCasesText || !vipCasesText.trim()) {
+    return { sentDischarges: 0, sentAdmissions: 0 };
+  }
+
+  const discharges = Array.isArray(params.discharges) ? params.discharges : [];
+  const admissions = Array.isArray(params.admissions) ? params.admissions : [];
+  const includeManual = Boolean(params.includeManualDischarges);
+
+  // Fast in-memory pre-check so 99.9% of calls perform 0 Supabase reads/writes
+  const discNotifiedSet = new Set(vipDischargeNotified || []);
+  const admNotifiedSet = new Set(vipAdmissionNotified || []);
+
+  const candidateDischarges = discharges.filter((p) => {
+    if (!p || !p.name) return false;
+    if (!includeManual && p.dischargeType === 'manual' && p.source !== 'hmis_pending_discharge') return false;
+    if (!isPatientVip(p.name)) return false;
+    const k = buildVipDischargeKey(p);
+    return Boolean(k && !discNotifiedSet.has(k));
+  });
+
+  const candidateAdmissions = admissions.filter((p) => {
+    if (!p || !p.name) return false;
+    if (!isPatientVip(p.name)) return false;
+    const k = buildVipDischargeKey(p);
+    return Boolean(k && !admNotifiedSet.has(k));
+  });
+
+  if (candidateDischarges.length === 0 && candidateAdmissions.length === 0) {
+    return { sentDischarges: 0, sentAdmissions: 0 };
+  }
+
+  const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
+  const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
+
+  let sentDischarges = 0;
+  let sentAdmissions = 0;
+
+  if (candidateDischarges.length > 0) {
+    const discRes = await notifyPowerBiVipDischarges({
+      discharges: candidateDischarges,
+      isVipFn: isPatientVip,
+      notifiedKeys: vipDischargeNotified,
+      paused: vipDischargeAutomationPaused,
+      includeManualDischarges: includeManual,
+      claimKeyFn: discHooks.claimKeyFn,
+      releaseKeyFn: discHooks.releaseKeyFn,
+    });
+    vipDischargeNotified = discRes.notifiedKeys;
+    sentDischarges = discRes.sentCount;
+  }
+
+  if (candidateAdmissions.length > 0) {
+    const admRes = await notifyPowerBiVipAdmissions({
+      admissions: candidateAdmissions,
+      isVipFn: isPatientVip,
+      notifiedKeys: vipAdmissionNotified,
+      paused: vipDischargeAutomationPaused,
+      claimKeyFn: admHooks.claimKeyFn,
+      releaseKeyFn: admHooks.releaseKeyFn,
+    });
+    vipAdmissionNotified = admRes.notifiedKeys;
+    sentAdmissions = admRes.sentCount;
+  }
+
+  if (sentDischarges > 0 || sentAdmissions > 0) {
+    console.log(
+      `[VIP WhatsApp:${params.source}] Auto-sent ${sentAdmissions} admission(s), ${sentDischarges} discharge(s) directly from app.`
+    );
+  }
+  return { sentDischarges, sentAdmissions };
+}
+
+async function reconcileAppStateVipIfChanged(source: string): Promise<void> {
+  if (!shouldNodeRunBackgroundVipAutomation()) return;
+  const cairoToday = getCairoDateTime().dateStr;
+  const sig = [
+    inMemoryNodeTimestamps['state/entries'] || '',
+    inMemoryNodeTimestamps['state/discharged'] || '',
+    inMemoryNodeTimestamps['settings/vip_cases'] || '',
+    cairoToday,
+    (cumulativeEntries || []).length,
+    (cumulativeDischarged || []).length,
+  ].join('|');
+
+  if (sig === lastVipReconciledDataSignature) return;
+  lastVipReconciledDataSignature = sig;
+
+  if (!vipCasesText || !vipCasesText.trim()) return;
+
+  const todayActiveEntries = (cumulativeEntries || []).filter((e: any) => {
+    if (!e || !e.name) return false;
+    const isEntryToday =
+      isToday(e.date, cairoToday) ||
+      isToday(e.rawDate, cairoToday) ||
+      isToday(String(e.date || '').split(' ')[0], cairoToday) ||
+      isToday(String(e.rawDate || '').split(' ')[0], cairoToday);
+    if (!isEntryToday) return false;
+    const alreadyDisc = (cumulativeDischarged || []).some(
+      (d: any) => isPatientMatch(d, e) || isNameMatch(d?.name, e.name)
+    );
+    return !alreadyDisc;
+  });
+
+  const todayDischarges = (cumulativeDischarged || []).filter((d: any) => {
+    if (!d || !d.name) return false;
+    const discDate = d.dischargeDate || d.date || '';
+    return !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
+  });
+
+  await reconcileAndNotifyVipEvents({
+    discharges: todayDischarges,
+    admissions: todayActiveEntries,
+    includeManualDischarges: true,
+    allowOnMirror: false,
+    source,
+  });
+}
+
+async function checkOpdAutoPurge(options?: { force?: boolean }): Promise<{
+  purged: boolean;
+  targetOpdDate: string;
+  reason: string;
+}> {
+  const cairo = getCairoDateTime();
+  const currentOpd = opdListDate || cumulativeOPDList[0]?.opdDate || '';
+  const decision = evaluateOpdAutoPurge({
+    cairoDateStr: cairo.dateStr,
+    cairoHours: cairo.hours,
+    cairoMinutes: cairo.minutes,
+    lastOpdPurgeDate: options?.force ? '' : lastOpdPurgeDate,
+    currentOpdDate: options?.force ? '' : currentOpd,
+  });
+
+  if (!decision.shouldPurge && !options?.force) {
+    return { purged: false, targetOpdDate: decision.targetOpdDate, reason: decision.reason };
+  }
+  if (isOpdPurging) {
+    return { purged: false, targetOpdDate: decision.targetOpdDate, reason: 'in_progress' };
+  }
+
+  isOpdPurging = true;
+  try {
+    const targetOpdDate = decision.targetOpdDate;
+    const stampDate = decision.purgeStampDate || cairo.dateStr;
+    const nowIso = new Date().toISOString();
+
+    console.log(
+      `[OPD Auto-Purge] Executing 9:59 PM Cairo OPD purge (reason=${decision.reason}, targetOpdDate=${targetOpdDate}, cairo=${cairo.fullStr})...`
+    );
+
+    cumulativeOPDList = [];
+    opdListDate = targetOpdDate;
+    lastOpdPurgeDate = stampDate;
+
+    const emptyOpdListNode = {
+      items: [],
+      opdDate: targetOpdDate,
+      purgedForDate: targetOpdDate,
+      hash: '',
+      source: 'app_auto_purge',
+      updatedAt: nowIso,
+    };
+    const emptyOpdLiveNode = buildEmptyOpdLivePayload(targetOpdDate, nowIso);
+
+    inMemoryStateMap['state/opd_list'] = emptyOpdListNode;
+    inMemoryNodeTimestamps['state/opd_list'] = nowIso;
+    isolatedFeedCache['feeds/opd_live'] = {
+      data: emptyOpdLiveNode,
+      updatedAt: nowIso,
+      checkedAtMs: Date.now(),
+    };
+    invalidateOccupancyResponseCache();
+
+    if (supabaseAdmin) {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const existingMeta: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const updatedMeta = {
+        ...existingMeta,
+        lastOpdPurgeDate: stampDate,
+      };
+      await supabaseAdmin.from('rtdb_nodes').upsert([
+        { path: 'state/opd_list', data: emptyOpdListNode, updated_at: nowIso },
+        { path: 'feeds/opd_live', data: emptyOpdLiveNode, updated_at: nowIso },
+        { path: 'state/metadata', data: updatedMeta, updated_at: nowIso },
+      ]);
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = nowIso;
+      lastKnownDatabaseUpdatedAt = nowIso;
+    }
+
+    return { purged: true, targetOpdDate, reason: decision.reason };
+  } finally {
+    isOpdPurging = false;
+  }
+}
+
+async function rolloverProcedureFeedNode(
+  feedPath: 'feeds/cathlab_list' | 'feeds/endoscopy_list',
+  targetRefDate: string,
+  forceRead = false,
+): Promise<{ data: any; updatedAt: string | null; rolledOver: boolean }> {
+  const { data, updatedAt } = await readIsolatedFeedNode(feedPath, forceRead);
+  if (!data) {
+    return { data: null, updatedAt, rolledOver: false };
+  }
+  const nowIso = new Date().toISOString();
+  const { changed, payload } = rolloverProcedureFeed(data, targetRefDate, nowIso);
+  if (!changed || !payload) {
+    return { data, updatedAt, rolledOver: false };
+  }
+
+  isolatedFeedCache[feedPath] = {
+    data: payload,
+    updatedAt: nowIso,
+    checkedAtMs: Date.now(),
+  };
+
+  if (supabaseAdmin) {
+    try {
+      await supabaseAdmin.from('rtdb_nodes').upsert({
+        path: feedPath,
+        data: payload,
+        updated_at: nowIso,
+      });
+      console.log(
+        `[Procedures Rollover] Auto-promoted ${feedPath} to ${payload.referenceDate} ` +
+        `(window ${payload.windowStart}..${payload.windowEnd}, today=${payload.summary?.todayCount ?? 0}, total=${payload.items?.length ?? 0}).`
+      );
+    } catch (err) {
+      console.warn(`[Procedures Rollover] Non-fatal Supabase upsert notice for ${feedPath}:`, err);
+    }
+  }
+
+  return { data: payload, updatedAt: nowIso, rolledOver: true };
+}
+
+async function rolloverAllProcedureFeeds(targetRefDate?: string): Promise<{
+  targetRefDate: string;
+  cathlabRolled: boolean;
+  endoscopyRolled: boolean;
+}> {
+  const refDate = targetRefDate || getActiveProcedureTargetDate(getCairoDateTime());
+  const [cathRes, endoRes] = await Promise.all([
+    rolloverProcedureFeedNode('feeds/cathlab_list', refDate, true),
+    rolloverProcedureFeedNode('feeds/endoscopy_list', refDate, true),
+  ]);
+  return {
+    targetRefDate: refDate,
+    cathlabRolled: cathRes.rolledOver,
+    endoscopyRolled: endoRes.rolledOver,
+  };
+}
+
 // Consolidated Daily Rollover Engine at 11:59 PM (Cairo Time)
 async function performDailyRollover(closingDate: string): Promise<boolean> {
   if (isDailyResetting) return false;
@@ -10119,6 +10510,13 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
       console.warn('[Daily Rollover] Notice updating state/or_list in database:', orClearErr);
     }
 
+    // 7.5. Roll over Endoscopy & Cath Lab feeds (14-day window [-7d..+7d], auto-promote next day to Today)
+    try {
+      await rolloverAllProcedureFeeds(newDayDateStr);
+    } catch (procRollErr) {
+      console.warn('[Daily Rollover] Notice rolling over Endoscopy/Cath Lab procedure feeds:', procRollErr);
+    }
+
     // 8. New Day Initialization: Do NOT write an empty snapshot file for newDayDateStr here.
     // Daily snapshots are dynamically built from live operations throughout the new day
     // and finalized at the next 23:59 rollover or on operational saves.
@@ -10150,6 +10548,9 @@ async function checkEgyptianDailyReset() {
   if (isDailyResetting) return;
   try {
     const cairo = getCairoDateTime();
+    // 0. Proactive 9:59 PM Cairo OPD auto-purge check (independent of Python bridge)
+    await checkOpdAutoPurge();
+
     // 1. Scheduled check at 11:59 PM (23:59) Cairo time
     if (cairo.hours === 23 && cairo.minutes === 59) {
       if (lastEgyptianAutoResetDate !== cairo.dateStr) {
@@ -10209,6 +10610,27 @@ if (!IS_VERCEL) {
 }
 
 // Webhook endpoint for external schedulers (Vercel Cron, GitHub Actions, cloud crons)
+app.all('/api/cron/opd-purge', async (req, res) => {
+  const cairo = getCairoDateTime();
+  console.log(`[Cron Webhook] /api/cron/opd-purge invoked at ${cairo.fullStr}`);
+  try {
+    if (!isServerHydrated) {
+      await loadData();
+    }
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const result = await checkOpdAutoPurge({ force });
+    res.json({
+      success: true,
+      ...result,
+      cairoTime: cairo.fullStr,
+      lastOpdPurgeDate,
+    });
+  } catch (cronErr: any) {
+    console.error('[Cron Webhook] Error executing OPD auto-purge webhook:', cronErr);
+    res.status(500).json({ error: cronErr?.message || 'Failed to execute OPD auto-purge' });
+  }
+});
+
 app.all('/api/cron/daily-reset', async (req, res) => {
   const cairo = getCairoDateTime();
   console.log(`[Cron Webhook] /api/cron/daily-reset invoked at ${cairo.fullStr}`);
@@ -10223,6 +10645,12 @@ app.all('/api/cron/daily-reset', async (req, res) => {
         ? cairo.dateStr
         : (cairo.hours < 4 ? yesterdayStr : (lastActiveDate && lastActiveDate < cairo.dateStr ? lastActiveDate : yesterdayStr))
     );
+    // Pre-rollover sweep: ensure any unsent VIP admission/discharge for closing day fires before daily reset clears counters
+    try {
+      await reconcileAppStateVipIfChanged('pre_daily_rollover');
+    } catch (vipPreErr) {
+      console.warn('[Cron Webhook] Non-fatal VIP pre-rollover sweep notice:', vipPreErr);
+    }
     const success = await performDailyRollover(targetDate);
     res.json({
       success: true,
@@ -16009,6 +16437,7 @@ app.get('/api/opd/live', async (req, res) => {
     if (!isServerHydrated) {
       try { await loadData(); } catch (_) {}
     }
+    try { await checkOpdAutoPurge(); } catch (_) {}
     const force = req.query.refresh === '1' || req.query.refresh === 'true';
     const { data, updatedAt } = await readIsolatedFeedNode('feeds/opd_live', force);
     res.setHeader('Cache-Control', force ? 'no-store' : 'public, max-age=15, s-maxage=30, stale-while-revalidate=60');
@@ -16033,9 +16462,10 @@ app.get('/api/opd/live', async (req, res) => {
 app.get('/api/procedures/data', async (req, res) => {
   try {
     const force = req.query.refresh === '1' || req.query.refresh === 'true';
+    const targetRefDate = getActiveProcedureTargetDate(getCairoDateTime());
     const [cathRes, endoRes] = await Promise.all([
-      readIsolatedFeedNode('feeds/cathlab_list', force),
-      readIsolatedFeedNode('feeds/endoscopy_list', force),
+      rolloverProcedureFeedNode('feeds/cathlab_list', targetRefDate, force),
+      rolloverProcedureFeedNode('feeds/endoscopy_list', targetRefDate, force),
     ]);
     res.setHeader('Cache-Control', force ? 'no-store' : 'public, max-age=15, s-maxage=30, stale-while-revalidate=60');
     const cathTs = cathRes.data?.updatedAt || cathRes.updatedAt;
@@ -16064,12 +16494,14 @@ async function handleProcedureRefinedDownload(
     if (!isServerHydrated) {
       try { await loadData(); } catch (_) {}
     }
-    const feedPath = unit === 'endoscopy' ? 'feeds/endoscopy_list' : 'feeds/cathlab_list';
-    const { data } = await readIsolatedFeedNode(feedPath, false);
+    const feedPath: 'feeds/endoscopy_list' | 'feeds/cathlab_list' =
+      unit === 'endoscopy' ? 'feeds/endoscopy_list' : 'feeds/cathlab_list';
+    const activeRefDate = getActiveProcedureTargetDate(getCairoDateTime());
+    const { data } = await rolloverProcedureFeedNode(feedPath, activeRefDate, false);
     const requestedDate = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date.trim())
       ? req.query.date.trim()
       : '';
-    const targetDate = requestedDate || data?.referenceDate || getCairoDateTime().dateStr;
+    const targetDate = requestedDate || data?.referenceDate || activeRefDate;
     const allItems = dedupeProcedureCases(data?.items || [], unit);
     const dayItems = allItems.filter((c) => c.procedureDate === targetDate);
 
@@ -16102,6 +16534,7 @@ app.get('/api/opd/data', async (_req, res) => {
       await loadData();
     } catch (_) {}
   }
+  try { await checkOpdAutoPurge(); } catch (_) {}
   const { getOPDSpecialtyStats } = await getOpdLogic();
   const activeDate = opdListDate || cumulativeOPDList[0]?.opdDate || getCairoDateTime().dateStr;
   const opdNode = inMemoryStateMap['state/opd_list'];
@@ -16118,6 +16551,7 @@ app.get('/api/opd/data', async (_req, res) => {
 app.post('/api/opd/sync', async (_req, res) => {
   try {
     await loadData(true);
+    try { await checkOpdAutoPurge(); } catch (_) {}
     const { getOPDSpecialtyStats } = await getOpdLogic();
     const activeDate = opdListDate || cumulativeOPDList[0]?.opdDate || getCairoDateTime().dateStr;
     const opdNode = inMemoryStateMap['state/opd_list'];
@@ -16139,16 +16573,29 @@ app.post('/api/upload-opd-list', handleUploadSingle, async (req: any, res) => {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ error: 'No OPD doctors Sheet file uploaded.' });
     }
+    if (!isServerHydrated) {
+      try { await loadData(); } catch (_) {}
+    }
+    // Run 9:59 PM purge check BEFORE ingesting the uploaded file so new uploads are never cleared
+    try { await checkOpdAutoPurge(); } catch (_) {}
+
     const { parseOPDDoctorsExcel, getOPDSpecialtyStats } = await getOpdLogic();
     const cairoNow = getCairoDateTime();
-    const parsed = parseOPDDoctorsExcel(req.file.buffer, cairoNow.dateStr);
+    const defaultOpdDate =
+      cairoNow.hours > 21 || (cairoNow.hours === 21 && cairoNow.minutes >= 59)
+        ? getNextCairoDateStr(cairoNow.dateStr)
+        : cairoNow.dateStr;
+    const parsed = parseOPDDoctorsExcel(req.file.buffer, defaultOpdDate);
     if (!parsed.items || parsed.items.length === 0) {
       return res.status(400).json({ error: 'Could not find valid OPD clinic rows in the uploaded file.' });
     }
 
-    const activeDate = parsed.opdDate || cairoNow.dateStr;
+    const activeDate = parsed.opdDate || defaultOpdDate;
     cumulativeOPDList = parsed.items;
     opdListDate = activeDate;
+    if (cairoNow.hours > 21 || (cairoNow.hours === 21 && cairoNow.minutes >= 59)) {
+      lastOpdPurgeDate = cairoNow.dateStr;
+    }
 
     const nowIso = new Date().toISOString();
     const nodeData = {
@@ -18453,12 +18900,18 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
       ? metaData.vipAdmissionNotified.map(String)
       : [];
 
+    const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
+    const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
+
     const discRes = discharges.length > 0
       ? await notifyPowerBiVipDischarges({
           discharges,
           isVipFn: isPatientVip,
           notifiedKeys: prevDiscNotified,
           paused,
+          includeManualDischarges: true,
+          claimKeyFn: discHooks.claimKeyFn,
+          releaseKeyFn: discHooks.releaseKeyFn,
         })
       : { notifiedKeys: prevDiscNotified, sentCount: 0, suppressedCount: 0 };
 
@@ -18468,6 +18921,8 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           isVipFn: isPatientVip,
           notifiedKeys: prevAdmNotified,
           paused,
+          claimKeyFn: admHooks.claimKeyFn,
+          releaseKeyFn: admHooks.releaseKeyFn,
         })
       : { notifiedKeys: prevAdmNotified, sentCount: 0, suppressedCount: 0 };
 

@@ -224,16 +224,74 @@ def is_companion_bed(bed_str: Any) -> bool:
     return bool(s and RE_COMPANION_BED.search(s))
 
 
-# --- VERCEL VIP SYNC EVENT DISPATCHER (100% VERCEL VIP ENGINE) ---
+# --- VERCEL VIP SYNC EVENT DISPATCHER (PRIMARY + MIRROR FAILOVER COMPATIBLE) ---
 DEFAULT_APP_URL: Final[str] = "https://elite-occu.vercel.app"
+_APP_NODE_HEALTH_CACHE: dict[str, tuple[float, bool, str]] = {}
+_APP_NODE_HEALTH_TTL_SEC: Final[float] = 60.0
+
+
+def get_app_base_urls() -> list[str]:
+    """Returns deduplicated ordered list of Primary + Mirror app base URLs."""
+    raw_urls: list[str] = []
+    primary = (os.getenv("APP_URL", "") or DEFAULT_APP_URL).strip().rstrip("/")
+    if primary:
+        raw_urls.append(primary)
+    mirror = os.getenv("MIRROR_APP_URL", "").strip().rstrip("/")
+    if mirror:
+        raw_urls.append(mirror)
+    extra = os.getenv("APP_URLS", "").strip()
+    if extra:
+        for part in extra.split(","):
+            cleaned = part.strip().rstrip("/")
+            if cleaned:
+                raw_urls.append(cleaned)
+
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for u in raw_urls:
+        key = u.lower()
+        if key not in seen:
+            seen.add(key)
+            ordered.append(u)
+    return ordered or [DEFAULT_APP_URL]
+
+
+def probe_app_node(base_url: str, get_fn: Optional[Any] = None, force: bool = False) -> tuple[bool, str]:
+    """Probes `{base_url}/api/ping` with 60s cache to verify node health & label ('primary' | 'mirror')."""
+    base = base_url.strip().rstrip("/")
+    now = time.time()
+    cached = _APP_NODE_HEALTH_CACHE.get(base)
+    if not force and cached and (now - cached[0]) < _APP_NODE_HEALTH_TTL_SEC:
+        return cached[1], cached[2]
+
+    fetcher = get_fn or requests.get
+    try:
+        res = fetcher(f"{base}/api/ping", timeout=3)
+        if getattr(res, "status_code", 0) == 200:
+            body = res.json() if hasattr(res, "json") else {}
+            if isinstance(body, dict) and body.get("ok") is True:
+                label = str(body.get("node") or "primary").strip() or "primary"
+                _APP_NODE_HEALTH_CACHE[base] = (now, True, label)
+                return True, label
+    except Exception:
+        pass
+
+    _APP_NODE_HEALTH_CACHE[base] = (now, False, "unknown")
+    return False, "unknown"
+
+
+def get_vip_sync_events_urls() -> list[str]:
+    """Returns ordered Primary + Mirror VIP sync event endpoint URLs for single-node failover."""
+    explicit = os.getenv("VIP_SYNC_EVENTS_URL", "").strip()
+    if explicit:
+        urls = [u.strip() for u in explicit.split(",") if u.strip()]
+        if urls:
+            return urls
+    return [f"{base}/api/whatsapp/vip-sync-events" for base in get_app_base_urls()]
 
 
 def get_vip_sync_events_url() -> str:
-    explicit = os.getenv("VIP_SYNC_EVENTS_URL", "").strip()
-    if explicit:
-        return explicit
-    base = (os.getenv("APP_URL", "") or DEFAULT_APP_URL).strip().rstrip("/")
-    return f"{base}/api/whatsapp/vip-sync-events"
+    return get_vip_sync_events_urls()[0]
 
 
 def sign_vip_sync_events_payload(raw_body: str, timestamp_sec: int, secret: str) -> str:
@@ -305,8 +363,9 @@ def dispatch_vip_sync_events_to_vercel(
     discharges: list[dict[str, Any]],
     admissions: list[dict[str, Any]],
     post_fn: Optional[Any] = None,
+    get_fn: Optional[Any] = None,
 ) -> bool:
-    """Sends newly detected Power BI/HMIS discharges & admissions to Vercel for 100%-Vercel VIP matching & WhatsApp alerting."""
+    """Sends newly detected Power BI/HMIS discharges & admissions to exactly ONE healthy app node (Primary -> Mirror failover)."""
     global _last_synced_meta_updated_at
     if not discharges and not admissions:
         return True
@@ -315,7 +374,7 @@ def dispatch_vip_sync_events_to_vercel(
         log("[VIP Sync] Missing SUPABASE_KEY/SUPABASE_SERVICE_ROLE_KEY; skipping Vercel VIP event dispatch.", level="warning")
         return False
 
-    url = get_vip_sync_events_url()
+    candidate_urls = get_vip_sync_events_urls()
     payload = {
         "discharges": [
             {
@@ -353,30 +412,60 @@ def dispatch_vip_sync_events_to_vercel(
         "X-VIP-Alert-Signature": signature,
     }
 
-    try:
-        sender = post_fn or requests.post
-        res = sender(url, data=raw_body.encode("utf-8"), headers=headers, timeout=15)
-        if getattr(res, "status_code", 0) == 200:
-            body = res.json() if hasattr(res, "json") else {}
-            if isinstance(body, dict):
-                sent_d = int(body.get("sentDischarges", 0))
-                sent_a = int(body.get("sentAdmissions", 0))
-                sup_d = int(body.get("suppressedDischarges", 0))
-                sup_a = int(body.get("suppressedAdmissions", 0))
-                paused = bool(body.get("paused", False))
-                meta_ts = str(body.get("metadataUpdatedAt") or "").strip()
-                if meta_ts:
-                    _last_synced_meta_updated_at = meta_ts
-                log(
-                    f"[VIP Sync] Dispatched {len(payload['admissions'])} admission(s) & {len(payload['discharges'])} discharge(s) to Vercel "
-                    f"-> sent={sent_a}/{sent_d}, suppressed={sup_a}/{sup_d}, paused={paused}"
-                )
-            return True
-        log(f"[VIP Sync] Vercel relay HTTP {getattr(res, 'status_code', '?')}: {str(getattr(res, 'text', ''))[:200]}", level="warning")
-        return False
-    except Exception as exc:
-        log(f"[VIP Sync] Non-fatal error dispatching VIP events to Vercel: {exc}", level="warning")
-        return False
+    # Prefer healthy nodes first when multiple URLs (Primary + Mirror) are configured
+    ordered_targets: list[tuple[str, str]] = []
+    if len(candidate_urls) > 1:
+        healthy_targets: list[tuple[str, str]] = []
+        fallback_targets: list[tuple[str, str]] = []
+        for endpoint_url in candidate_urls:
+            base = endpoint_url.split("/api/")[0] if "/api/" in endpoint_url else endpoint_url
+            ok, label = probe_app_node(base, get_fn=get_fn)
+            if ok:
+                healthy_targets.append((endpoint_url, label))
+            else:
+                fallback_targets.append((endpoint_url, label))
+        ordered_targets = healthy_targets + fallback_targets
+    else:
+        ordered_targets = [(candidate_urls[0], "primary")]
+
+    sender = post_fn or requests.post
+    for idx, (url, node_label) in enumerate(ordered_targets):
+        try:
+            res = sender(url, data=raw_body.encode("utf-8"), headers=headers, timeout=15)
+            status = getattr(res, "status_code", 0)
+            if status == 200:
+                body = res.json() if hasattr(res, "json") else {}
+                if isinstance(body, dict):
+                    sent_d = int(body.get("sentDischarges", 0))
+                    sent_a = int(body.get("sentAdmissions", 0))
+                    sup_d = int(body.get("suppressedDischarges", 0))
+                    sup_a = int(body.get("suppressedAdmissions", 0))
+                    paused = bool(body.get("paused", False))
+                    meta_ts = str(body.get("metadataUpdatedAt") or "").strip()
+                    if meta_ts:
+                        _last_synced_meta_updated_at = meta_ts
+                    log(
+                        f"[VIP Sync -> {node_label}] Dispatched {len(payload['admissions'])} admission(s) & "
+                        f"{len(payload['discharges'])} discharge(s) to {url} "
+                        f"-> sent={sent_a}/{sent_d}, suppressed={sup_a}/{sup_d}, paused={paused}"
+                    )
+                return True
+            log(
+                f"[VIP Sync -> {node_label}] Relay HTTP {status} from {url}: {str(getattr(res, 'text', ''))[:200]}",
+                level="warning",
+            )
+            # Fail over to next node (e.g. mirror) if available
+            if idx + 1 < len(ordered_targets):
+                base = url.split("/api/")[0] if "/api/" in url else url
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, node_label)
+                log(f"[VIP Sync] Failing over to next configured node ({ordered_targets[idx + 1][0]})...", level="warning")
+        except Exception as exc:
+            log(f"[VIP Sync -> {node_label}] Non-fatal error dispatching VIP events to {url}: {exc}", level="warning")
+            if idx + 1 < len(ordered_targets):
+                base = url.split("/api/")[0] if "/api/" in url else url
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, node_label)
+                log(f"[VIP Sync] Failing over to next configured node ({ordered_targets[idx + 1][0]})...", level="warning")
+    return False
 
 ARABIC_DIGITS_TRANS: Final = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
@@ -4453,6 +4542,23 @@ def purge_opd_state(target_date_str: str, error_msg: Optional[str] = None) -> bo
         return False
 
 
+def should_skip_redundant_opd_purge(existing_node: Optional[dict[str, Any]], target_date_str: str) -> bool:
+    """Returns True if state/opd_list is already purged for target_date_str (e.g. by the app's 9:59 PM auto-purge)
+    or already contains a manual upload for target_date_str so we don't wipe it before Power BI succeeds."""
+    if not isinstance(existing_node, dict):
+        return False
+    node_date = str(existing_node.get("opdDate") or existing_node.get("purgedForDate") or "").strip()
+    if not node_date or node_date < target_date_str:
+        return False
+    items = existing_node.get("items")
+    source = str(existing_node.get("source") or "").strip().lower()
+    if isinstance(items, list) and len(items) == 0:
+        return True
+    if source == "manual" and isinstance(items, list) and len(items) > 0:
+        return True
+    return False
+
+
 def fetch_powerbi_opd_and_sync(
     target_date: Optional[datetime.date] = None,
     force: bool = False,
@@ -4469,8 +4575,27 @@ def fetch_powerbi_opd_and_sync(
         now_iso = now_dt.isoformat()
 
         if purge_before_fetch and not dry_run:
-            log(f"[OPD Rollover] Purging previous OPD list before fetching {target_date_str}...")
-            purge_opd_state(target_date_str)
+            existing_opd = None
+            try:
+                if SUPABASE_KEY:
+                    session = get_supabase_session()
+                    chk = session.get(
+                        f"{SUPABASE_URL}/rest/v1/rtdb_nodes?path=eq.state/opd_list&select=data",
+                        timeout=10,
+                        verify=SUPABASE_SSL_VERIFY,
+                    )
+                    if chk.status_code == 200:
+                        rows_chk = chk.json()
+                        if isinstance(rows_chk, list) and rows_chk and isinstance(rows_chk[0], dict):
+                            existing_opd = rows_chk[0].get("data")
+            except Exception:
+                existing_opd = None
+
+            if should_skip_redundant_opd_purge(existing_opd, target_date_str):
+                log(f"[OPD Rollover] state/opd_list is already prepared for {target_date_str} (9:59 PM app purge / manual upload); skipping redundant clear.")
+            else:
+                log(f"[OPD Rollover] Purging previous OPD list before fetching {target_date_str}...")
+                purge_opd_state(target_date_str)
 
         log(f"[OPD Sync] Fetching OPD Doctors Sheet from Power BI for {target_date_str}...")
         auth = HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None
@@ -5396,9 +5521,17 @@ def parse_powerbi_procedure_excel(
     }
 
 
+def get_active_procedure_target_date(cairo_now: Optional[datetime.datetime] = None) -> datetime.date:
+    """Returns active Cairo reference date for Cath Lab & Endoscopy (advances at 23:59 Cairo to match app rollover)."""
+    now = cairo_now or get_cairo_now()
+    if now.hour == 23 and now.minute >= 59:
+        return now.date() + datetime.timedelta(days=1)
+    return now.date()
+
+
 def fetch_powerbi_procedures_and_sync(force: bool = False, dry_run: bool = False) -> bool:
     """Fetches Cath Lab & Endoscopy rolling 14-day schedules (-7d .. +7d) into feeds/cathlab_list & feeds/endoscopy_list."""
-    cairo_today = get_cairo_now().date()
+    cairo_today = get_active_procedure_target_date(get_cairo_now())
     win_start = cairo_today - datetime.timedelta(days=7)
     win_end = cairo_today + datetime.timedelta(days=7)
     ref_str = cairo_today.isoformat()

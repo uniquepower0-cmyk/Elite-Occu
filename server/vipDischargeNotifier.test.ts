@@ -8,6 +8,7 @@ import {
   notifyPowerBiVipAdmissions,
   signVipSyncEventPayload,
   verifyVipSyncEventRequest,
+  shouldNodeRunBackgroundVipAutomation,
 } from './vipDischargeNotifier.js';
 
 describe('vipDischargeNotifier', () => {
@@ -232,5 +233,77 @@ describe('vipDischargeNotifier', () => {
         nowSec,
       }).ok
     ).toBe(false);
+  });
+
+  it('sends manual VIP discharges when includeManualDischarges is true and supports claim-before-send + release on failure', async () => {
+    const claimed = new Set<string>();
+    const claimKeyFn = vi.fn(async (key: string) => {
+      if (claimed.has(key)) return false;
+      claimed.add(key);
+      return true;
+    });
+    const releaseKeyFn = vi.fn(async (key: string) => {
+      claimed.delete(key);
+    });
+
+    const failingSend = vi.fn().mockRejectedValueOnce(new Error('Green API 503')).mockResolvedValueOnce(undefined);
+    const isVipFn = (name: string) => name.includes('محمد عيد');
+    const manualVip = { name: 'محمد عيد نجا نجا', room: '409', mrn: '1003', contractor: 'Bupa', dischargeType: 'manual' };
+
+    // First attempt fails -> claim is released so next attempt retries
+    const resFail = await notifyPowerBiVipDischarges({
+      discharges: [manualVip],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      includeManualDischarges: true,
+      targetGroups: ['1203630@g.us'],
+      sendFn: failingSend,
+      claimKeyFn,
+      releaseKeyFn,
+      cairoTime: '2026-11-28 15:30',
+    });
+    expect(resFail.sentCount).toBe(0);
+    expect(releaseKeyFn).toHaveBeenCalledWith('mrn:1003');
+    expect(claimed.has('mrn:1003')).toBe(false);
+
+    // Retry succeeds and holds claim; concurrent duplicate sees claim=false and does NOT resend
+    const resOk = await notifyPowerBiVipDischarges({
+      discharges: [manualVip],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      includeManualDischarges: true,
+      targetGroups: ['1203630@g.us'],
+      sendFn: failingSend,
+      claimKeyFn,
+      releaseKeyFn,
+      cairoTime: '2026-11-28 15:31',
+    });
+    expect(resOk.sentCount).toBe(1);
+    expect(claimed.has('mrn:1003')).toBe(true);
+
+    const resConcurrent = await notifyPowerBiVipDischarges({
+      discharges: [manualVip],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      includeManualDischarges: true,
+      targetGroups: ['1203630@g.us'],
+      sendFn: failingSend,
+      claimKeyFn,
+      releaseKeyFn,
+      cairoTime: '2026-11-28 15:31',
+    });
+    expect(resConcurrent.sentCount).toBe(0);
+    expect(failingSend).toHaveBeenCalledTimes(2);
+  });
+
+  it('prevents background VIP auto-sends on mirror nodes unless explicitly allowed', () => {
+    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'primary' })).toBe(true);
+    expect(shouldNodeRunBackgroundVipAutomation({})).toBe(true);
+    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'mirror' })).toBe(false);
+    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'mirror', VIP_AUTOMATION_ALLOW_MIRROR: 'true' })).toBe(true);
+    expect(shouldNodeRunBackgroundVipAutomation({ VERCEL_NODE_LABEL: 'primary', VIP_AUTOMATION_DISABLED: 'true' })).toBe(false);
   });
 });
