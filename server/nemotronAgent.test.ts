@@ -204,8 +204,8 @@ describe('NemotronAgentService tool-calling & fallback', () => {
       status: 200,
       json: async () => ({
         data: [
-          { id: 'nvidia/llama-3.3-nemotron-super-49b-v1.5' },
-          { id: 'nvidia/nemotron-3-nano-30b-a3b' },
+          { id: 'nvidia/nemotron-3.5-super-vl-120b-a12b' },
+          { id: 'nvidia/nemotron-3.5-lightning-30b-a3b' },
         ],
       }),
     });

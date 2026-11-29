@@ -9,13 +9,14 @@ import {
 dotenv.config({ quiet: true });
 
 export const DEFAULT_NEMOTRON_BASE_URL = 'https://integrate.api.nvidia.com/v1';
-export const DEFAULT_NEMOTRON_MODEL = 'nvidia/llama-3.3-nemotron-super-49b-v1.5';
+export const DEFAULT_NEMOTRON_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 export const NEMOTRON_FALLBACK_MODELS: string[] = [
-  'nvidia/llama-3.3-nemotron-super-49b-v1.5',
-  'nvidia/llama-3.1-nemotron-ultra-253b-v1',
-  'nvidia/nemotron-3-nano-30b-a3b',
-  'nvidia/llama-3.1-nemotron-70b-instruct',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3.5-lightning-30b-a3b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  'nvidia/nemotron-3.5-bolt-e4b',
 ];
 
 export interface NemotronToolExecutors {
@@ -305,10 +306,13 @@ export class NemotronAgentService {
       const data = (await res.json()) as { data?: Array<{ id?: string }> };
       const ids = (data?.data || []).map((m) => String(m?.id || '')).filter(Boolean);
       const nemotronIds = ids.filter((id) => id.toLowerCase().includes('nemotron'));
+      const chatNemotronIds = nemotronIds.filter(
+        (id) => !/embed|safety|guard|rerank|parse/i.test(id)
+      );
       const available = ids.includes(requestedModel);
       const recommendedFallback = available
         ? undefined
-        : NEMOTRON_FALLBACK_MODELS.find((m) => ids.includes(m)) || nemotronIds[0];
+        : NEMOTRON_FALLBACK_MODELS.find((m) => ids.includes(m)) || chatNemotronIds[0];
 
       return {
         configured: true,
