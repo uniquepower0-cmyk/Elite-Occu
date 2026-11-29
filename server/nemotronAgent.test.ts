@@ -12,6 +12,8 @@ import {
   fetchReportBufferById,
   fetchGatewayPingStatus,
   queryHospitalData,
+  lookupPatientAcrossApp,
+  getFullSystemHealth,
   REPORT_CATALOG,
 } from './services/telegramDataBridge';
 
@@ -310,5 +312,87 @@ describe('telegramDataBridge in-process Express dispatch & gateway ping', () => 
     expect(cardioRes.items[0].name).toBe('Cardio Patient 1');
     expect(cardioRes.items[0].specialty).toBe('Cardiology');
     expect(cardioRes.bySpecialty).toEqual({ Cardiology: 1, 'Orthopedic Surgery': 1 });
+  });
+
+  it('covers full-app sections (medical_plans, exceeding_alos, vacant_rooms, cumulative, changelog), lookupPatientAcrossApp, and getFullSystemHealth', async () => {
+    const testApp = express();
+    testApp.get('/api/occupancy/data', (_req, res) => {
+      res.json({
+        vipCount: 1,
+        orListCount: 1,
+        rows: [[], [], [], ['ICU VIP 6', 'Shafiq', 'Dr. A', 'Khalda', '23-10-2026', '268359']],
+        losData: [
+          { room: 'ICU VIP 6', mrn: '268359', name: 'Shafiq', specialty: 'ICU', diagnosis: 'Pneumonia', los: 37, alos: 6, variance: 31 },
+          { room: '305', mrn: '102', name: 'Ahmed', specialty: 'Cardiology', diagnosis: 'ACS', los: 2, alos: 4, variance: -2 },
+        ],
+        medicalPlans: [
+          { room: 'ICU VIP 6', mrn: '268359', name: 'Shafiq', planText: 'S - Situation: Stable on HFNC', colAG: '29-11-2026' },
+        ],
+        debtRows: [{ name: 'Shafiq', remaining: 15000 }],
+        insuredDebtRows: [{ name: 'Ahmed', remaining: 5000 }],
+        companionStatus: [{ room: 'ICU VIP 6', name: 'Shafiq', companion: 'Son' }],
+        overList: [{ patientName: 'Extra OR Case' }],
+        transfers: [],
+        orList: [],
+        dischargedRows: [],
+        pendingDischargePatientsText: 'Ahmed - 305',
+      });
+    });
+    testApp.get('/api/vip-cases/formatted', (_req, res) => {
+      res.json({ text: '*Admitted VIP Cases*\n\n1- Shafiq | ICU VIP 6' });
+    });
+    testApp.get('/api/occupancy/vacant-rooms', (_req, res) => {
+      res.json({ totalVacant: 3, byCategory: { VIP: ['309'], Standard: ['301', '302'] } });
+    });
+    testApp.get('/api/occupancy/cumulative', (_req, res) => {
+      res.json({ month: '2026-11', occupancyRatePct: 78.5, totalPatientDays: 1420 });
+    });
+    testApp.get('/api/occupancy/cumulative/history', (_req, res) => {
+      res.json({ summaries: [{ month: '2026-10', occupancyRatePct: 74.0 }] });
+    });
+    testApp.get('/api/history/changelog', (_req, res) => {
+      res.json({ date: '2026-11-29', count: 1, entries: [{ cairoTime: '02:00', type: 'sync', summary: 'Auto sync' }] });
+    });
+    testApp.get('/api/approvals/data', (_req, res) => res.json({ available: true, data: { items: [] } }));
+    testApp.get('/api/procedures/data', (_req, res) => res.json({ cathlab: { items: [] }, endoscopy: { items: [] } }));
+    testApp.get('/api/whatsapp/status', (_req, res) => res.json({ configured: true, authorized: true, stateInstance: 'authorized' }));
+    testApp.get('/api/database/auto-sync-status', (_req, res) => res.json({ active: true, lastSync: '2026-11-29T01:00:00Z' }));
+    testApp.get('/api/db-status', (_req, res) => res.json({ status: 'connected', provider: 'Supabase PostgreSQL', stateRowsCount: 12 }));
+    testApp.get('/api/logins', (_req, res) => res.json([{ email: 'mohanad.md07@gmail.com', displayName: 'Dr. Mohanad', timestamp: '2026-11-29T01:00:00Z' }]));
+
+    const plans = await queryHospitalData(testApp, 'medical_plans', null, 'ICU VIP 6');
+    expect(plans.total).toBe(1);
+    expect(plans.items[0].planText).toContain('HFNC');
+
+    const alos = await queryHospitalData(testApp, 'exceeding_alos');
+    expect(alos.total).toBe(1);
+    expect(alos.items[0].name).toBe('Shafiq');
+
+    const vacant = await queryHospitalData(testApp, 'vacant_rooms', null, 'VIP');
+    expect(vacant.total).toBe(1);
+    expect(vacant.byCategory).toEqual({ VIP: ['309'] });
+
+    const mtd = await queryHospitalData(testApp, 'cumulative_occupancy');
+    expect(mtd.monthToDate.occupancyRatePct).toBe(78.5);
+
+    const cl = await queryHospitalData(testApp, 'changelog');
+    expect(cl.total).toBe(1);
+
+    const dossier = await lookupPatientAcrossApp(testApp, 'Shafiq');
+    expect(dossier.isVipMatch).toBe(true);
+    expect(dossier.medicalPlans).toHaveLength(1);
+    expect(dossier.cashDebts).toHaveLength(1);
+    expect(dossier.companions).toHaveLength(1);
+
+    const fakeFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ activeTarget: 'mirror', primary: { alive: false }, mirror: { alive: true, latencyMs: 140 } }),
+    });
+    const health = await getFullSystemHealth(testApp, { includeGateway: true, includeLogins: true }, fakeFetch as any);
+    expect(health.gateway.activeTarget).toBe('mirror');
+    expect(health.whatsapp.authorized).toBe(true);
+    expect(health.database.status).toBe('connected');
+    expect(health.recentLogins).toHaveLength(1);
   });
 });

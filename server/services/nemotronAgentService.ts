@@ -25,6 +25,12 @@ export interface NemotronToolExecutors {
     date?: string | null,
     searchQuery?: string | null
   ) => Promise<Record<string, any>>;
+  lookupPatient?: (query: string) => Promise<Record<string, any>>;
+  getSystemHealth?: (options: {
+    includeGateway?: boolean;
+    includeLogins?: boolean;
+    freshGateway?: boolean;
+  }) => Promise<Record<string, any>>;
   downloadReport: (
     reportId: string,
     date?: string | null
@@ -100,25 +106,68 @@ const AGENT_TOOLS = [
     function: {
       name: 'get_hospital_data',
       description:
-        'Fetch live or historical hospital operational data from the web app (occupancy, admissions, discharges, dialysis, debts, transfers, VIPs, OR schedule, OPD, live OPD waiting, endoscopy/cathlab procedures, insurance approvals, or sync status). Use search_query to filter by patient name, room, MRN, doctor, or contractor.',
+        'Fetch live, historical, future, or monthly hospital data from any tab in the web app: summary, occupancy (with specialty/LOS), vacant_rooms, admissions, discharges, dialysis, cash_debts, insured_debts, transfers, vip, companion_status, early_discharge, pending_discharge, medical_plans (SBAR), exceeding_alos, los_ranking, or_schedule (past/today/future), or_over_list, opd, opd_live, procedures (Cath Lab & Endoscopy), approvals, cumulative_occupancy (MTD), cumulative_or (MTD), history_dates, changelog, or sync_status.',
       parameters: {
         type: 'object',
         properties: {
           section: {
             type: 'string',
             enum: HOSPITAL_DATA_SECTIONS,
-            description: 'Which hospital dataset to query. Use "summary" for overall counts.',
+            description: 'Which hospital dataset to query. Use "summary" for overall counts and specialty breakdown.',
           },
           date: {
             type: 'string',
-            description: 'Optional YYYY-MM-DD date for historical data. Omit for live/today.',
+            description: 'Optional YYYY-MM-DD date (or YYYY-MM for cumulative_occupancy/cumulative_or). Omit for live/today.',
           },
           search_query: {
             type: 'string',
-            description: 'Optional filter text (patient name, room number, MRN, doctor, contractor, or specialty).',
+            description: 'Optional filter text (specific patient name, room number, MRN, doctor, contractor, or specialty). Leave empty for full list.',
           },
         },
         required: ['section'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'lookup_patient',
+      description:
+        '360-degree lookup for a specific patient or room across the entire app (inpatient details, specialty, diagnosis, LOS/ALOS, VIP status, SBAR medical plan, cash & insured debts, companion, transfers, OR schedule, approvals, cath lab/endoscopy, and pending discharge) in a single call.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'Patient name (Arabic or English), room number (e.g. "ICU 4", "306"), or MRN.',
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'get_system_health',
+      description:
+        'Check system & infrastructure health: Cloudflare Gateway ping (Primary & Mirror status/latency), WhatsApp Green API connection state, Power BI sync freshness, Supabase DB status, and optionally recent user login audit logs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          include_gateway: {
+            type: 'boolean',
+            description: 'Include Cloudflare Gateway primary/mirror ping data (default true).',
+          },
+          fresh_gateway: {
+            type: 'boolean',
+            description: 'Set true only if the user explicitly asks for a fresh/uncached live gateway ping.',
+          },
+          include_logins: {
+            type: 'boolean',
+            description: 'Set true if the user asks about recent logins or audit logs.',
+          },
+        },
       },
     },
   },
@@ -142,23 +191,6 @@ const AGENT_TOOLS = [
           },
         },
         required: ['report_id'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'get_gateway_ping_status',
-      description:
-        'Check the live health, active target, HTTP status, and latency (ms) of the Primary (elite-occu.vercel.app) and Mirror (elite-occu-mirror.vercel.app) websites from the Cloudflare Gateway.',
-      parameters: {
-        type: 'object',
-        properties: {
-          fresh: {
-            type: 'boolean',
-            description: 'Set true only if the user explicitly asks for a fresh/uncached live ping.',
-          },
-        },
       },
     },
   },
@@ -214,11 +246,13 @@ function getCairoDateStringNow(): string {
 
 function buildSystemPrompt(): string {
   return [
-    'You are the Elite Hospital Occupancy Assistant inside Telegram.',
+    'You are the Elite Hospital Occupancy Assistant inside Telegram with full read access to every tab and report in the hospital web app.',
     `Current Cairo date/time: ${getCairoDateStringNow()}.`,
-    'You help Dr. Mohanad and hospital staff query live/historical hospital data, download Excel sheets, check Primary/Mirror gateway health, and send WhatsApp reports.',
-    'Rules:',
-    '- Always call the appropriate tool to fetch live data or files; NEVER invent patient counts, room numbers, names, or ping latencies.',
+    'Tool routing rules:',
+    '- Always call the appropriate tool to fetch live data or files; NEVER invent patient counts, room numbers, names, SBAR plans, or ping latencies.',
+    '- For ANY question about a specific patient, room number, or MRN (including SBAR medical plan, debts, VIP status, diagnosis, LOS), call lookup_patient first.',
+    '- For system status, gateway ping, Primary/Mirror latency, WhatsApp connection, Power BI sync, DB status, or recent logins, call get_system_health.',
+    '- For department/specialty counts, vacant rooms, VIP list, OR schedule (past/today/future), OR over list, OPD, live OPD, cath lab/endoscopy, approvals, exceeding ALOS, MTD cumulative occupancy/OR, or daily changelog, call get_hospital_data.',
     '- When calling get_hospital_data: leave search_query EMPTY unless filtering for a specific patient name, room number, MRN, doctor, contractor, or medical specialty (e.g. "Cardiology", "ICU"). NEVER put words like "today", "yesterday", "all", "cases", "admitted", or "OR" in search_query.',
     '- Reply concisely in clear plain text (no complex Markdown tables). Match the user language (Arabic or English).',
     '- When you call download_report, the Excel file is automatically attached and sent to the user in Telegram; confirm briefly which sheet was sent.',
@@ -488,6 +522,18 @@ export class NemotronAgentService {
               args.date,
               args.search_query
             );
+          } else if (fnName === 'lookup_patient') {
+            toolOutput = executors.lookupPatient
+              ? await executors.lookupPatient(String(args.query || ''))
+              : await executors.getHospitalData('occupancy', null, String(args.query || ''));
+          } else if (fnName === 'get_system_health') {
+            toolOutput = executors.getSystemHealth
+              ? await executors.getSystemHealth({
+                  includeGateway: args.include_gateway !== false,
+                  includeLogins: Boolean(args.include_logins),
+                  freshGateway: Boolean(args.fresh_gateway),
+                })
+              : await executors.getGatewayPingStatus(Boolean(args.fresh_gateway));
           } else if (fnName === 'download_report') {
             const doc = await executors.downloadReport(String(args.report_id || ''), args.date);
             documents.push({

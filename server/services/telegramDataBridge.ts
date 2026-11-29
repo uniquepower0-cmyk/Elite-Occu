@@ -510,33 +510,60 @@ export async function fetchReportBufferById(
 export type HospitalDataSection =
   | 'summary'
   | 'occupancy'
+  | 'vacant_rooms'
   | 'admissions'
   | 'discharges'
   | 'dialysis'
   | 'debts'
+  | 'cash_debts'
+  | 'insured_debts'
   | 'transfers'
   | 'vip'
+  | 'companion_status'
+  | 'early_discharge'
+  | 'pending_discharge'
+  | 'medical_plans'
+  | 'exceeding_alos'
+  | 'los_ranking'
   | 'or_schedule'
+  | 'or_over_list'
   | 'opd'
   | 'opd_live'
   | 'procedures'
   | 'approvals'
+  | 'cumulative_occupancy'
+  | 'cumulative_or'
+  | 'history_dates'
+  | 'changelog'
   | 'sync_status';
 
 export const HOSPITAL_DATA_SECTIONS: HospitalDataSection[] = [
   'summary',
   'occupancy',
+  'vacant_rooms',
   'admissions',
   'discharges',
   'dialysis',
-  'debts',
+  'cash_debts',
+  'insured_debts',
   'transfers',
   'vip',
+  'companion_status',
+  'early_discharge',
+  'pending_discharge',
+  'medical_plans',
+  'exceeding_alos',
+  'los_ranking',
   'or_schedule',
+  'or_over_list',
   'opd',
   'opd_live',
   'procedures',
   'approvals',
+  'cumulative_occupancy',
+  'cumulative_or',
+  'history_dates',
+  'changelog',
   'sync_status',
 ];
 
@@ -555,7 +582,6 @@ const GENERIC_SEARCH_STOPWORDS = new Set([
   'admitted',
   'active',
   'or',
-  'vip',
   'opd',
   'sheet',
   'report',
@@ -575,12 +601,13 @@ function normalizeSearchQuery(query?: string): string {
   const raw = (query || '').trim().toLowerCase();
   if (!raw) return '';
   if (GENERIC_SEARCH_STOPWORDS.has(raw)) return '';
-  // If every word is a generic stopword or a YYYY-MM-DD date, treat as unfiltered
+  // Only discard the query if EVERY word is a generic stopword or YYYY-MM-DD date;
+  // otherwise preserve the exact phrase (e.g. "ICU VIP 6", "OR - 5") so substring matches work!
   const words = raw.split(/\s+/).filter(Boolean);
-  const meaningful = words.filter(
+  const hasMeaningfulWord = words.some(
     (w) => !GENERIC_SEARCH_STOPWORDS.has(w) && !/^\d{4}-\d{2}-\d{2}$/.test(w)
   );
-  return meaningful.join(' ').trim();
+  return hasMeaningfulWord ? raw : '';
 }
 
 function filterByQuery<T>(
@@ -640,6 +667,193 @@ export async function queryHospitalData(
   if (section === 'sync_status') {
     const syncData = await fetchInternalJson(app, '/api/database/auto-sync-status');
     return { section, syncStatus: syncData };
+  }
+
+  if (section === 'vacant_rooms') {
+    const vacant = await fetchInternalJson(app, '/api/occupancy/vacant-rooms');
+    const byCategory: Record<string, string[]> = vacant?.byCategory || vacant || {};
+    const q = normalizeSearchQuery(searchQuery || undefined);
+    if (q) {
+      const filteredByCategory: Record<string, string[]> = {};
+      let matchCount = 0;
+      for (const [cat, rooms] of Object.entries(byCategory)) {
+        if (!Array.isArray(rooms)) continue;
+        const catMatches = cat.toLowerCase().includes(q);
+        const matchingRooms = catMatches
+          ? rooms
+          : rooms.filter((r) => String(r).toLowerCase().includes(q));
+        if (matchingRooms.length > 0) {
+          filteredByCategory[cat] = matchingRooms;
+          matchCount += matchingRooms.length;
+        }
+      }
+      return {
+        section,
+        unfilteredTotal: vacant?.totalVacant ?? Object.values(byCategory).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0),
+        total: matchCount,
+        byCategory: filteredByCategory,
+      };
+    }
+    return {
+      section,
+      total: vacant?.totalVacant ?? Object.values(byCategory).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0),
+      byCategory,
+    };
+  }
+
+  if (section === 'history_dates') {
+    const [occDates, orDates, logDates] = await Promise.all([
+      fetchInternalJson(app, '/api/history/occupancy/dates').catch(() => ({ dates: [] })),
+      fetchInternalJson(app, '/api/history/or/dates').catch(() => ({ dates: [] })),
+      fetchInternalJson(app, '/api/history/changelog/dates').catch(() => ({ dates: [] })),
+    ]);
+    return {
+      section,
+      occupancyHistoryDates: (occDates?.dates || []).slice(0, 35),
+      orHistoryAndFutureDates: (orDates?.dates || []).slice(0, 45).map((d: any) =>
+        typeof d === 'string'
+          ? d
+          : { date: d.date, isFuture: Boolean(d.isFuture), totalCases: d.summary?.totalCases }
+      ),
+      changelogDates: (logDates?.dates || []).slice(0, 35),
+    };
+  }
+
+  if (section === 'changelog') {
+    const cl = await fetchInternalJson(app, `/api/history/changelog${dateSuffix}`);
+    const entries = Array.isArray(cl?.entries) ? cl.entries : [];
+    const compact = entries.map((e: any) => ({
+      time: e.cairoTime || e.timestamp,
+      type: e.type,
+      summary: e.summary || e.message || e.description,
+      details: e.details || e.diff || undefined,
+    }));
+    return {
+      section,
+      date: cl?.date || cleanDate || 'today',
+      ...filterByQuery(compact, searchQuery || undefined, 40),
+    };
+  }
+
+  if (section === 'cumulative_occupancy') {
+    const monthParam = cleanDate ? `?month=${encodeURIComponent(cleanDate.slice(0, 7))}` : '';
+    const [mtd, hist] = await Promise.all([
+      fetchInternalJson(app, `/api/occupancy/cumulative${monthParam}`),
+      fetchInternalJson(app, '/api/occupancy/cumulative/history?limit=6').catch(() => ({ summaries: [] })),
+    ]);
+    return {
+      section,
+      monthToDate: mtd,
+      recentMonths: hist?.summaries || [],
+    };
+  }
+
+  if (section === 'cumulative_or') {
+    const monthParam = cleanDate ? `?month=${encodeURIComponent(cleanDate.slice(0, 7))}` : '';
+    const [mtd, hist] = await Promise.all([
+      fetchInternalJson(app, `/api/or/cumulative${monthParam}`),
+      fetchInternalJson(app, '/api/or/cumulative/history?limit=6').catch(() => ({ summaries: [] })),
+    ]);
+    return {
+      section,
+      monthToDate: mtd,
+      recentMonths: hist?.summaries || [],
+    };
+  }
+
+  if (section === 'early_discharge') {
+    const ed = await fetchInternalJson(app, '/api/early-discharge-rooms');
+    const lines = String(ed?.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return {
+      section,
+      rawText: ed?.text || '',
+      ...filterByQuery(lines, searchQuery || undefined, 50),
+    };
+  }
+
+  if (section === 'pending_discharge') {
+    const pd = await fetchInternalJson(app, '/api/pending-discharge');
+    const lines = String(pd?.text || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return {
+      section,
+      rawText: pd?.text || '',
+      ...filterByQuery(lines, searchQuery || undefined, 50),
+    };
+  }
+
+  if (section === 'medical_plans' || section === 'exceeding_alos' || section === 'los_ranking' || section === 'insured_debts' || section === 'companion_status' || section === 'or_over_list') {
+    const occData = await fetchInternalJson(app, '/api/occupancy/data');
+
+    if (section === 'medical_plans') {
+      const plans: any[] = Array.isArray(occData?.medicalPlans) ? occData.medicalPlans : [];
+      const compact = plans.map((p) => ({
+        room: p.room || p.colB || '',
+        mrn: p.mrn || '',
+        name: p.name || p.colD || '',
+        physician: p.physician || p.colW || '',
+        specialty: p.specialty || p.colX || '',
+        contractor: p.contractor || p.colM || '',
+        updatedAt: p.colAG || '',
+        planText: String(p.planText || p.colAH || '').slice(0, 600),
+      }));
+      return {
+        section,
+        ...filterByQuery(compact, searchQuery || undefined, 15),
+      };
+    }
+
+    if (section === 'exceeding_alos' || section === 'los_ranking') {
+      const losList: any[] = Array.isArray(occData?.losData) ? occData.losData : [];
+      const mapped = losList
+        .map((p) => ({
+          room: p.room || p.colB || '',
+          mrn: p.mrn || p.colC || '',
+          name: p.name || p.colD || '',
+          physician: p.physician || p.colW || '',
+          specialty: p.specialty || p.colX || '',
+          diagnosis: p.diagnosis || p.colO || '',
+          contractor: p.contractor || p.colM || '',
+          los: Number(p.los || 0),
+          alos: Number(p.alos || 0),
+          variance: Number(p.variance ?? (Number(p.los || 0) - Number(p.alos || 0))),
+        }))
+        .filter((p) => (section === 'exceeding_alos' ? p.alos > 0 && p.los > p.alos : true))
+        .sort((a, b) => (section === 'exceeding_alos' ? b.variance - a.variance : b.los - a.los));
+      return {
+        section,
+        ...filterByQuery(mapped, searchQuery || undefined, 30),
+      };
+    }
+
+    if (section === 'insured_debts') {
+      const rows: any[] = Array.isArray(occData?.insuredDebtRows) ? occData.insuredDebtRows : [];
+      return {
+        section,
+        ...filterByQuery(rows, searchQuery || undefined, 35),
+      };
+    }
+
+    if (section === 'companion_status') {
+      const rows: any[] = Array.isArray(occData?.companionStatus) ? occData.companionStatus : [];
+      return {
+        section,
+        ...filterByQuery(rows, searchQuery || undefined, 35),
+      };
+    }
+
+    if (section === 'or_over_list') {
+      const rows: any[] = Array.isArray(occData?.overList) ? occData.overList : [];
+      return {
+        section,
+        ...filterByQuery(rows, searchQuery || undefined, 35),
+      };
+    }
   }
 
   if (section === 'vip') {
@@ -842,6 +1056,7 @@ export async function queryHospitalData(
     discharges: discharged,
     dialysis,
     debts,
+    cash_debts: debts,
     transfers,
   };
 
@@ -852,6 +1067,161 @@ export async function queryHospitalData(
     ...(section === 'occupancy' && Object.keys(bySpecialty).length > 0 ? { bySpecialty } : {}),
     ...filterByQuery(targetList, searchQuery || undefined, 40),
   };
+}
+
+/**
+ * 360° cross-app patient / room lookup combining occupancy, specialty/LOS, SBAR medical plan,
+ * VIP status, cash & insured debts, companion, transfers, OR list, approvals, procedures & pending discharge.
+ */
+export async function lookupPatientAcrossApp(
+  app: Express,
+  query: string
+): Promise<Record<string, any>> {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) {
+    return { error: 'Please provide a patient name, room number, or MRN to look up.' };
+  }
+
+  const [occData, vipFormatted, approvalsData, proceduresData] = await Promise.all([
+    fetchInternalJson(app, '/api/occupancy/data').catch(() => ({})),
+    fetchInternalJson(app, '/api/vip-cases/formatted').catch(() => ({ text: '' })),
+    fetchInternalJson(app, '/api/approvals/data').catch(() => ({})),
+    fetchInternalJson(app, '/api/procedures/data').catch(() => ({})),
+  ]);
+
+  const matches = (obj: any) => JSON.stringify(obj || '').toLowerCase().includes(q);
+
+  const losMatches = (Array.isArray(occData?.losData) ? occData.losData : [])
+    .filter(matches)
+    .slice(0, 10)
+    .map((p: any) => ({
+      room: p.room || p.colB,
+      mrn: p.mrn || p.colC,
+      name: p.name || p.colD,
+      physician: p.physician || p.colW,
+      specialty: p.specialty || p.colX,
+      diagnosis: p.diagnosis || p.colO,
+      contractor: p.contractor || p.colM,
+      admissionDate: p.date || p.colA,
+      los: p.los,
+      alos: p.alos,
+    }));
+
+  const rawRowMatches = (Array.isArray(occData?.rows) ? occData.rows.slice(3) : [])
+    .filter(matches)
+    .slice(0, 10)
+    .map((r: any[]) => ({
+      room: r[0],
+      name: r[1],
+      physician: r[2],
+      contractor: r[3],
+      admissionDate: r[4],
+      mrn: r[5],
+    }));
+
+  const medicalPlans = (Array.isArray(occData?.medicalPlans) ? occData.medicalPlans : [])
+    .filter(matches)
+    .slice(0, 5)
+    .map((p: any) => ({
+      room: p.room || p.colB,
+      name: p.name || p.colD,
+      mrn: p.mrn,
+      updatedAt: p.colAG,
+      planText: String(p.planText || p.colAH || '').slice(0, 1200),
+    }));
+
+  const vipMatches = parseFormattedVipText(vipFormatted?.text || '').filter(matches);
+  const cashDebts = (Array.isArray(occData?.debtRows) ? occData.debtRows : []).filter(matches).slice(0, 5);
+  const insuredDebts = (Array.isArray(occData?.insuredDebtRows) ? occData.insuredDebtRows : []).filter(matches).slice(0, 5);
+  const companions = (Array.isArray(occData?.companionStatus) ? occData.companionStatus : []).filter(matches).slice(0, 5);
+  const transfers = (Array.isArray(occData?.transfers) ? occData.transfers : []).filter(matches).slice(0, 5);
+  const orCases = (Array.isArray(occData?.orList) ? occData.orList : []).filter(matches).slice(0, 5);
+  const discharged = (Array.isArray(occData?.dischargedRows) ? occData.dischargedRows : []).filter(matches).slice(0, 5);
+  const approvals = (Array.isArray(approvalsData?.data?.items) ? approvalsData.data.items : []).filter(matches).slice(0, 5);
+  const cathlab = (Array.isArray(proceduresData?.cathlab?.items) ? proceduresData.cathlab.items : []).filter(matches).slice(0, 5);
+  const endoscopy = (Array.isArray(proceduresData?.endoscopy?.items) ? proceduresData.endoscopy.items : []).filter(matches).slice(0, 5);
+  const pendingDischargeLines = String(occData?.pendingDischargePatientsText || '')
+    .split(/\r?\n/)
+    .filter((l) => l.toLowerCase().includes(q));
+
+  return {
+    query,
+    inpatientDetails: losMatches.length > 0 ? losMatches : rawRowMatches,
+    isVipMatch: vipMatches.length > 0,
+    vipMatches,
+    medicalPlans,
+    cashDebts,
+    insuredDebts,
+    companions,
+    transfers,
+    orCases,
+    dischargedToday: discharged,
+    approvals,
+    cathlab,
+    endoscopy,
+    pendingDischarge: pendingDischargeLines,
+  };
+}
+
+/**
+ * Aggregates full system health: Cloudflare Gateway ping, WhatsApp Green API state,
+ * Power BI sync status, Supabase DB status, and optional recent login audit logs.
+ */
+export async function getFullSystemHealth(
+  app: Express,
+  options: { includeGateway?: boolean; includeLogins?: boolean; freshGateway?: boolean } = {},
+  fetchImpl: typeof fetch = fetch
+): Promise<Record<string, any>> {
+  const includeGateway = options.includeGateway !== false;
+  const includeLogins = Boolean(options.includeLogins);
+
+  const [gateway, whatsapp, syncStatus, dbStatus, logins] = await Promise.all([
+    includeGateway
+      ? fetchGatewayPingStatus(Boolean(options.freshGateway), fetchImpl).catch((e) => ({
+          error: e?.message || 'Gateway check failed',
+        }))
+      : Promise.resolve(undefined),
+    fetchInternalJson(app, '/api/whatsapp/status').catch((e) => ({
+      error: e?.message || 'WhatsApp status failed',
+    })),
+    fetchInternalJson(app, '/api/database/auto-sync-status').catch((e) => ({
+      error: e?.message || 'Sync status failed',
+    })),
+    fetchInternalJson(app, '/api/db-status').catch((e) => ({
+      error: e?.message || 'DB status failed',
+    })),
+    includeLogins
+      ? fetchInternalJson(app, '/api/logins').catch((e) => ({
+          error: e?.message || 'Login logs failed',
+        }))
+      : Promise.resolve(undefined),
+  ]);
+
+  const result: Record<string, any> = {
+    whatsapp,
+    syncStatus,
+    database: {
+      status: dbStatus?.status,
+      provider: dbStatus?.provider,
+      stateRowsCount: dbStatus?.stateRowsCount,
+      memoryStatus: dbStatus?.memoryStatus,
+      error: dbStatus?.error,
+    },
+  };
+
+  if (includeGateway) {
+    result.gateway = gateway;
+  }
+  if (includeLogins) {
+    const rawLogs = Array.isArray(logins) ? logins : logins?.logs || [];
+    result.recentLogins = rawLogs.slice(0, 20).map((l: any) => ({
+      email: l.email,
+      displayName: l.displayName,
+      timestamp: l.timestamp,
+      ipAddress: l.ipAddress,
+    }));
+  }
+  return result;
 }
 
 const DEFAULT_GATEWAY_CHECK_URL = 'https://elite-occu-gateway.pages.dev/api/check';

@@ -13,6 +13,8 @@ import {
   fetchReportBufferById,
   queryHospitalData,
   fetchGatewayPingStatus,
+  lookupPatientAcrossApp,
+  getFullSystemHealth,
 } from './server/services/telegramDataBridge.js';
 import { createClient } from '@supabase/supabase-js';
 import {
@@ -19409,6 +19411,8 @@ const telegramBotHandlers: TelegramBotHandlers = {
     const result = await nemotronAgentService.chat(chatId, text, {
       getHospitalData: (section, date, searchQuery) =>
         queryHospitalData(app, section, date, searchQuery),
+      lookupPatient: (query) => lookupPatientAcrossApp(app, query),
+      getSystemHealth: (opts) => getFullSystemHealth(app, opts),
       downloadReport: (reportId, date) => fetchReportBufferById(app, reportId, date),
       getGatewayPingStatus: (fresh) => fetchGatewayPingStatus(fresh),
       sendWhatsAppReport: (mode) =>
@@ -19422,6 +19426,22 @@ const telegramBotHandlers: TelegramBotHandlers = {
     };
   },
 };
+
+app.get('/api/occupancy/vacant-rooms', async (_req, res) => {
+  try {
+    if (!hospitalData || hospitalData.length === 0) {
+      await loadData();
+    }
+    const byCategory = getAvailableVacantRooms();
+    const totalVacant = Object.values(byCategory).reduce(
+      (sum, rooms) => sum + (Array.isArray(rooms) ? rooms.length : 0),
+      0
+    );
+    return res.json({ totalVacant, byCategory });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || 'Failed to compute vacant rooms' });
+  }
+});
 
 app.get('/api/telegram/nemotron-check', async (_req, res) => {
   try {
