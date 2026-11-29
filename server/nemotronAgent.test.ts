@@ -11,6 +11,7 @@ import {
   invokeExpressGet,
   fetchReportBufferById,
   fetchGatewayPingStatus,
+  queryHospitalData,
   REPORT_CATALOG,
 } from './services/telegramDataBridge';
 
@@ -250,5 +251,64 @@ describe('telegramDataBridge in-process Express dispatch & gateway ping', () => 
     const status = await fetchGatewayPingStatus(true, fakeFetch as any);
     expect(status.activeTarget).toBe('primary');
     expect(fakeFetch.mock.calls[0][0]).toContain('/api/check?fresh=1');
+  });
+
+  it('returns parsed VIP cases, Cardiology occupancy enriched from losData, and historical OR cases even with generic search_query stopwords', async () => {
+    const testApp = express();
+    testApp.get('/api/vip-cases/formatted', (_req, res) => {
+      res.json({
+        text: '*Admitted VIP Cases as of 29/11/2026*\n\n1- عمر احمد موسي قاسم | ICU 4\n2- محمد درويش | 306',
+      });
+    });
+    testApp.get('/api/history/or/detail', (req, res) => {
+      res.json({
+        date: String(req.query.date || '2026-11-28'),
+        totalCases: 2,
+        matched: 1,
+        outpatients: 1,
+        orList: [
+          { serial: '1', patientName: 'Patient A', orRoom: 'OR - 5', realStatus: 'IN' },
+          { serial: '2', patientName: 'Patient B', orRoom: 'OR - 2', realStatus: 'OUT' },
+        ],
+      });
+    });
+    testApp.get('/api/reports/refined-combined-preview', (_req, res) => {
+      res.json({
+        dateLabel: '2026-11-29',
+        activePatients: [
+          { room: 'CCU 1', name: 'Cardio Patient 1', mrn: '101', contractor: 'AXA' },
+          { room: '305', name: 'Ortho Patient 2', mrn: '102', contractor: 'Cash' },
+        ],
+        entries: [],
+        dialysis: [],
+        discharged: [],
+        debts: [],
+        transfers: [],
+      });
+    });
+    testApp.get('/api/occupancy/data', (_req, res) => {
+      res.json({
+        vipCount: 2,
+        orListCount: 2,
+        losData: [
+          { room: 'CCU 1', mrn: '101', name: 'Cardio Patient 1', specialty: 'Cardiology', diagnosis: 'ACS', los: 3 },
+          { room: '305', mrn: '102', name: 'Ortho Patient 2', specialty: 'Orthopedic Surgery', diagnosis: 'Fracture', los: 2 },
+        ],
+      });
+    });
+
+    const vipRes = await queryHospitalData(testApp, 'vip');
+    expect(vipRes.total).toBe(2);
+    expect(vipRes.items[0]).toEqual({ index: 1, name: 'عمر احمد موسي قاسم', room: 'ICU 4' });
+
+    const orRes = await queryHospitalData(testApp, 'or_schedule', '2026-11-28', 'yesterday cases');
+    expect(orRes.total).toBe(2);
+    expect(orRes.totalCases).toBe(2);
+
+    const cardioRes = await queryHospitalData(testApp, 'occupancy', null, 'Cardiology');
+    expect(cardioRes.total).toBe(1);
+    expect(cardioRes.items[0].name).toBe('Cardio Patient 1');
+    expect(cardioRes.items[0].specialty).toBe('Cardiology');
+    expect(cardioRes.bySpecialty).toEqual({ Cardiology: 1, 'Orthopedic Surgery': 1 });
   });
 });

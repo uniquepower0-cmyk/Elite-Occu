@@ -194,15 +194,37 @@ const AGENT_TOOLS = [
   },
 ];
 
-const SYSTEM_PROMPT = [
-  'You are the Elite Hospital Occupancy Assistant inside Telegram.',
-  'You help Dr. Mohanad and hospital staff query live/historical hospital data, download Excel sheets, check Primary/Mirror gateway health, and send WhatsApp reports.',
-  'Rules:',
-  '- Always call the appropriate tool to fetch live data or files; NEVER invent patient counts, room numbers, names, or ping latencies.',
-  '- Reply concisely in clear plain text (no complex Markdown tables). Match the user language (Arabic or English).',
-  '- When you call download_report, the Excel file is automatically attached and sent to the user in Telegram; confirm briefly which sheet was sent.',
-  '- When send_whatsapp_report succeeds with mode="combined_excel", reply "Sent to Mazingers". With mode="refined_images", reply "Combined Images sent to Mazingers".',
-].join('\n');
+function getCairoDateStringNow(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Cairo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(new Date());
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} (Africa/Cairo)`;
+  } catch {
+    return new Date().toISOString();
+  }
+}
+
+function buildSystemPrompt(): string {
+  return [
+    'You are the Elite Hospital Occupancy Assistant inside Telegram.',
+    `Current Cairo date/time: ${getCairoDateStringNow()}.`,
+    'You help Dr. Mohanad and hospital staff query live/historical hospital data, download Excel sheets, check Primary/Mirror gateway health, and send WhatsApp reports.',
+    'Rules:',
+    '- Always call the appropriate tool to fetch live data or files; NEVER invent patient counts, room numbers, names, or ping latencies.',
+    '- When calling get_hospital_data: leave search_query EMPTY unless filtering for a specific patient name, room number, MRN, doctor, contractor, or medical specialty (e.g. "Cardiology", "ICU"). NEVER put words like "today", "yesterday", "all", "cases", "admitted", or "OR" in search_query.',
+    '- Reply concisely in clear plain text (no complex Markdown tables). Match the user language (Arabic or English).',
+    '- When you call download_report, the Excel file is automatically attached and sent to the user in Telegram; confirm briefly which sheet was sent.',
+    '- When send_whatsapp_report succeeds with mode="combined_excel", reply "Sent to Mazingers". With mode="refined_images", reply "Combined Images sent to Mazingers".',
+  ].join('\n');
+}
 
 export class NemotronAgentService {
   private chatHistories = new Map<string, ChatHistoryEntry>();
@@ -417,7 +439,7 @@ export class NemotronAgentService {
 
     const history = this.getHistory(chatId);
     const messages: ChatMessage[] = [
-      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'system', content: buildSystemPrompt() },
       ...history.map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: userText },
     ];

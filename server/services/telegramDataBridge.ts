@@ -540,16 +540,80 @@ export const HOSPITAL_DATA_SECTIONS: HospitalDataSection[] = [
   'sync_status',
 ];
 
-function filterByQuery<T>(items: T[], query?: string, maxItems = 35): { total: number; shown: number; items: T[] } {
-  const q = (query || '').trim().toLowerCase();
+const GENERIC_SEARCH_STOPWORDS = new Set([
+  'all',
+  'today',
+  'yesterday',
+  'tomorrow',
+  'current',
+  'live',
+  'list',
+  'case',
+  'cases',
+  'patient',
+  'patients',
+  'admitted',
+  'active',
+  'or',
+  'vip',
+  'opd',
+  'sheet',
+  'report',
+  'data',
+  'status',
+  'count',
+  'total',
+  'اليوم',
+  'امس',
+  'أمس',
+  'حالات',
+  'المرضى',
+  'مرضى',
+]);
+
+function normalizeSearchQuery(query?: string): string {
+  const raw = (query || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (GENERIC_SEARCH_STOPWORDS.has(raw)) return '';
+  // If every word is a generic stopword or a YYYY-MM-DD date, treat as unfiltered
+  const words = raw.split(/\s+/).filter(Boolean);
+  const meaningful = words.filter(
+    (w) => !GENERIC_SEARCH_STOPWORDS.has(w) && !/^\d{4}-\d{2}-\d{2}$/.test(w)
+  );
+  return meaningful.join(' ').trim();
+}
+
+function filterByQuery<T>(
+  items: T[],
+  query?: string,
+  maxItems = 35
+): { unfilteredTotal: number; total: number; shown: number; items: T[] } {
+  const q = normalizeSearchQuery(query);
   const filtered = q
     ? items.filter((item) => JSON.stringify(item).toLowerCase().includes(q))
     : items;
   return {
+    unfilteredTotal: items.length,
     total: filtered.length,
     shown: Math.min(filtered.length, maxItems),
     items: filtered.slice(0, maxItems),
   };
+}
+
+function parseFormattedVipText(formattedText: string): Array<{ index: number; name: string; room: string }> {
+  const results: Array<{ index: number; name: string; room: string }> = [];
+  const lines = String(formattedText || '').split(/\r?\n/);
+  for (const line of lines) {
+    const match = line.trim().match(/^(\d+)\s*[-.)]\s*(.+?)\s*\|\s*(.+)$/);
+    if (match) {
+      results.push({
+        index: Number(match[1]),
+        name: match[2].trim(),
+        room: match[3].trim(),
+      });
+    }
+  }
+  return results;
 }
 
 async function fetchInternalJson(app: Express, urlPath: string): Promise<any> {
@@ -579,18 +643,15 @@ export async function queryHospitalData(
   }
 
   if (section === 'vip') {
-    const vipData = await fetchInternalJson(app, '/api/vip-cases');
-    const cases = Array.isArray(vipData) ? vipData : vipData?.cases || vipData?.vipCases || [];
-    const compact = cases.map((c: any) => ({
-      name: c.name || c.patientName,
-      room: c.room,
-      mrn: c.mrn,
-      physician: c.physician || c.doctor,
-      contractor: c.contractor,
-      status: c.status,
-      notes: c.notes || c.medicalPlan,
-    }));
-    return { section, ...filterByQuery(compact, searchQuery || undefined, 40) };
+    const vipFormatted = await fetchInternalJson(app, `/api/vip-cases/formatted${dateSuffix}`);
+    const formattedText = String(vipFormatted?.text || '');
+    const parsedCases = parseFormattedVipText(formattedText);
+    return {
+      section,
+      dateLabel: cleanDate || 'current',
+      formattedText,
+      ...filterByQuery(parsedCases, searchQuery || undefined, 50),
+    };
   }
 
   if (section === 'opd') {
@@ -658,19 +719,43 @@ export async function queryHospitalData(
       ? `/api/history/or/detail?date=${encodeURIComponent(cleanDate)}`
       : '/api/occupancy/data';
     const data = await fetchInternalJson(app, orPath);
-    const orList = data?.orList || data?.orData || data?.data?.orList || [];
+    const rawOrList = Array.isArray(data?.orList)
+      ? data.orList
+      : Array.isArray(data?.orData)
+      ? data.orData
+      : Array.isArray(data?.data?.orList)
+      ? data.data.orList
+      : [];
+    const compactOr = rawOrList.map((item: any) => ({
+      serial: item.serial,
+      patientName: item.patientName || item.name,
+      mrn: item.mrn || '',
+      orRoom: item.orRoom || item.room || '',
+      startTime: item.startTime || '',
+      endTime: item.endTime || '',
+      surgeonName: item.surgeonName || item.physician || '',
+      operation: item.arOperationName || item.operationName || item.operation || '',
+      contractor: item.contractorName || item.contractor || '',
+      status: item.realStatus || item.status || '',
+      admittedRoom: item.admittedRoom || item.currentRoom || '',
+    }));
     return {
       section,
-      date: cleanDate || data?.dateLabel || 'current',
-      ...filterByQuery(Array.isArray(orList) ? orList : [], searchQuery || undefined, 40),
+      date: data?.date || cleanDate || 'current',
+      totalCases: typeof data?.totalCases === 'number' ? data.totalCases : compactOr.length,
+      matchedInpatients: typeof data?.matched === 'number' ? data.matched : undefined,
+      outpatients: typeof data?.outpatients === 'number' ? data.outpatients : undefined,
+      ...filterByQuery(compactOr, searchQuery || undefined, 40),
     };
   }
 
   // Occupancy / Admissions / Discharges / Dialysis / Debts / Transfers / Summary
-  const preview = await fetchInternalJson(
-    app,
-    `/api/reports/refined-combined-preview${dateSuffix}`
-  );
+  const [preview, liveOccData] = await Promise.all([
+    fetchInternalJson(app, `/api/reports/refined-combined-preview${dateSuffix}`),
+    !cleanDate
+      ? fetchInternalJson(app, '/api/occupancy/data').catch(() => null)
+      : Promise.resolve(null),
+  ]);
 
   const activePatients = Array.isArray(preview?.activePatients) ? preview.activePatients : [];
   const entries = Array.isArray(preview?.entries) ? preview.entries : [];
@@ -678,6 +763,54 @@ export async function queryHospitalData(
   const discharged = Array.isArray(preview?.discharged) ? preview.discharged : [];
   const debts = Array.isArray(preview?.debts) ? preview.debts : [];
   const transfers = Array.isArray(preview?.transfers) ? preview.transfers : [];
+  const losData: any[] = Array.isArray(liveOccData?.losData) ? liveOccData.losData : [];
+
+  // Index losData by MRN and by normalized room+name so occupancy patients get specialty, diagnosis & LOS
+  const losByMrn = new Map<string, any>();
+  const losByRoom = new Map<string, any>();
+  const bySpecialty: Record<string, number> = {};
+  for (const item of losData) {
+    const spec = String(item?.specialty || item?.colX || '').trim();
+    if (spec) {
+      bySpecialty[spec] = (bySpecialty[spec] || 0) + 1;
+    }
+    const mrnKey = String(item?.mrn || item?.colC || '').trim();
+    if (mrnKey) losByMrn.set(mrnKey, item);
+    const roomKey = String(item?.room || item?.colB || '').trim().toLowerCase();
+    if (roomKey) losByRoom.set(roomKey, item);
+  }
+
+  const enrichedOccupancy =
+    losData.length > 0 && activePatients.length === 0
+      ? losData.map((item: any) => ({
+          room: item.room || item.colB,
+          name: item.name || item.colD,
+          mrn: item.mrn || item.colC,
+          physician: item.physician || item.colW,
+          specialty: item.specialty || item.colX || '',
+          diagnosis: item.diagnosis || item.colO || '',
+          contractor: item.contractor || item.colM || '',
+          admissionDate: item.date || item.colA || '',
+          los: item.los,
+          alos: item.alos,
+        }))
+      : activePatients.map((p: any) => {
+          const mrnKey = String(p.mrn || '').trim();
+          const roomKey = String(p.room || '').trim().toLowerCase();
+          const losMatch = (mrnKey && losByMrn.get(mrnKey)) || (roomKey && losByRoom.get(roomKey));
+          return {
+            room: p.room,
+            name: p.name,
+            mrn: p.mrn || losMatch?.mrn || '',
+            physician: p.physician || p.doctor || losMatch?.physician || '',
+            specialty: p.specialty || losMatch?.specialty || losMatch?.colX || '',
+            diagnosis: p.diagnosis || losMatch?.diagnosis || losMatch?.colO || '',
+            contractor: p.contractor || losMatch?.contractor || '',
+            admissionDate: p.date || p.admissionDate || losMatch?.date || '',
+            los: losMatch?.los,
+            alos: losMatch?.alos,
+          };
+        });
 
   if (section === 'summary') {
     const totalPositiveDebt = debts.reduce((sum: number, d: any) => {
@@ -689,6 +822,9 @@ export async function queryHospitalData(
       dateLabel: preview?.dateLabel || cleanDate || 'current',
       counts: {
         activePatients: activePatients.length,
+        inpatientsWithSpecialty: losData.length,
+        vipCount: typeof liveOccData?.vipCount === 'number' ? liveOccData.vipCount : undefined,
+        orListCount: typeof liveOccData?.orListCount === 'number' ? liveOccData.orListCount : undefined,
         todayAdmissions: entries.length,
         dialysisSessions: dialysis.length,
         todayDischarges: discharged.length,
@@ -696,19 +832,12 @@ export async function queryHospitalData(
         totalPositiveCashDebt: Number(totalPositiveDebt.toFixed(2)),
         transfers: transfers.length,
       },
+      bySpecialty,
     };
   }
 
   const sectionMap: Record<string, any[]> = {
-    occupancy: activePatients.map((p: any) => ({
-      room: p.room,
-      name: p.name,
-      mrn: p.mrn,
-      physician: p.physician || p.doctor,
-      contractor: p.contractor,
-      admissionDate: p.date || p.admissionDate,
-      diagnosis: p.diagnosis,
-    })),
+    occupancy: enrichedOccupancy,
     admissions: entries,
     discharges: discharged,
     dialysis,
@@ -720,7 +849,8 @@ export async function queryHospitalData(
   return {
     section,
     dateLabel: preview?.dateLabel || cleanDate || 'current',
-    ...filterByQuery(targetList, searchQuery || undefined, 35),
+    ...(section === 'occupancy' && Object.keys(bySpecialty).length > 0 ? { bySpecialty } : {}),
+    ...filterByQuery(targetList, searchQuery || undefined, 40),
   };
 }
 
