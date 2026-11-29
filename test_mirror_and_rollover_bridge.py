@@ -148,6 +148,71 @@ class TestMirrorAndRolloverBridge(unittest.TestCase):
         self.assertEqual(bridge.get_active_procedure_target_date(dt_at), datetime.date(2026, 11, 29))
         self.assertEqual(bridge.get_active_procedure_target_date(dt_after), datetime.date(2026, 11, 29))
 
+    def test_is_name_match_does_not_collide_repeated_arabic_tokens(self):
+        discharged_name = "احمد محمد احمد محمد"
+        innocent_patients = [
+            "احمد محمد محمد ضيف",
+            "محمد علي محمد احمد",
+            "محمود محمد احمد عبدالرحيم",
+            "محمد احمد محمد عبداللطيف",
+            "حسن احمد عبدالمنعم محمد",
+            "عزيزه احمد حسين محمد",
+        ]
+        for innocent in innocent_patients:
+            self.assertFalse(
+                bridge.is_name_match(innocent, discharged_name),
+                f"Expected NO match between {innocent!r} and {discharged_name!r}",
+            )
+            self.assertFalse(
+                bridge.is_name_match(discharged_name, innocent),
+                f"Expected NO reverse match between {discharged_name!r} and {innocent!r}",
+            )
+
+        # Exact & 3-word prefix truncation of the same person MUST still match
+        self.assertTrue(bridge.is_name_match(discharged_name, discharged_name))
+        self.assertTrue(bridge.is_name_match("احمد محمد احمد محمد", "احمد محمد احمد"))
+        self.assertTrue(bridge.is_name_match("سهير ابراهيم مصطفى صيام", "سهير ابراهيم مصطفى"))
+
+    def test_is_patient_manually_discharged_respects_conflicting_mrns(self):
+        manual_names = ["احمد محمد احمد محمد"]
+        manual_mrns = {"257306"}
+        manual_discharges = [
+            {"name": "احمد محمد احمد محمد", "mrn": "257306", "discharge_date": "28-11-2026 15:49", "room": "Bed 405 B"}
+        ]
+
+        # Actual discharged patient (matching MRN) MUST be excluded
+        self.assertTrue(
+            bridge.is_patient_manually_discharged(
+                "احمد محمد احمد محمد", "257306", manual_names, manual_mrns,
+                admission_date="28-11-2026 10:00", manual_discharges=manual_discharges,
+            )
+        )
+
+        # Different MRN even with IDENTICAL name must NEVER be excluded
+        self.assertFalse(
+            bridge.is_patient_manually_discharged(
+                "احمد محمد احمد محمد", "999999", manual_names, manual_mrns,
+                admission_date="28-11-2026 10:00", manual_discharges=manual_discharges,
+            )
+        )
+
+        # All 6 innocent patients with different MRNs must NEVER be excluded
+        for p_name, p_mrn in [
+            ("احمد محمد محمد ضيف", "273310"),
+            ("محمد علي محمد احمد", "54665"),
+            ("محمود محمد احمد عبدالرحيم", "275733"),
+            ("محمد احمد محمد عبداللطيف", "215383"),
+            ("حسن احمد عبدالمنعم محمد", "274246"),
+            ("عزيزه احمد حسين محمد", "261292"),
+        ]:
+            self.assertFalse(
+                bridge.is_patient_manually_discharged(
+                    p_name, p_mrn, manual_names, manual_mrns,
+                    admission_date="20-11-2026 10:00", manual_discharges=manual_discharges,
+                ),
+                f"Innocent patient {p_name} (MRN {p_mrn}) was falsely excluded!",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,12 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import { greenApiService } from './server/services/greenApiService.js';
 import { telegramBotService, type TelegramBotHandlers } from './server/services/telegramBotService.js';
+import { nemotronAgentService } from './server/services/nemotronAgentService.js';
+import {
+  fetchReportBufferById,
+  queryHospitalData,
+  fetchGatewayPingStatus,
+} from './server/services/telegramDataBridge.js';
 import { createClient } from '@supabase/supabase-js';
 import {
   getCairoDateTime,
@@ -19396,13 +19402,48 @@ const telegramBotHandlers: TelegramBotHandlers = {
   onImage: async () => {
     return executeSendRefinedCombinedImagesToWhatsApp(null);
   },
+  onNaturalLanguage: async (chatId, text) => {
+    if (!nemotronAgentService.isConfigured()) {
+      return null;
+    }
+    const result = await nemotronAgentService.chat(chatId, text, {
+      getHospitalData: (section, date, searchQuery) =>
+        queryHospitalData(app, section, date, searchQuery),
+      downloadReport: (reportId, date) => fetchReportBufferById(app, reportId, date),
+      getGatewayPingStatus: (fresh) => fetchGatewayPingStatus(fresh),
+      sendWhatsAppReport: (mode) =>
+        mode === 'refined_images'
+          ? executeSendRefinedCombinedImagesToWhatsApp(null)
+          : executeSendCombinedExcelToWhatsApp(null),
+    });
+    return {
+      replyText: result.replyText,
+      documents: result.documents,
+    };
+  },
 };
+
+app.get('/api/telegram/nemotron-check', async (_req, res) => {
+  try {
+    const check = await nemotronAgentService.checkModelAvailability();
+    return res.status(check.configured ? 200 : 400).json(check);
+  } catch (err: any) {
+    return res.status(500).json({
+      configured: nemotronAgentService.isConfigured(),
+      error: err?.message || 'Failed to check NVIDIA Nemotron model availability',
+    });
+  }
+});
 
 app.get('/api/telegram/status', async (_req, res) => {
   try {
     if (!telegramBotService.isConfigured()) {
       return res.json({
         configured: false,
+        nemotron: {
+          configured: nemotronAgentService.isConfigured(),
+          model: nemotronAgentService.getConfiguredModel(),
+        },
         error: 'TELEGRAM_BOT_TOKEN is not set in server environment variables.',
       });
     }
@@ -19412,6 +19453,10 @@ app.get('/api/telegram/status', async (_req, res) => {
     ]);
     return res.json({
       configured: true,
+      nemotron: {
+        configured: nemotronAgentService.isConfigured(),
+        model: nemotronAgentService.getConfiguredModel(),
+      },
       bot: me,
       webhook: webhookInfo,
     });

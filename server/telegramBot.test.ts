@@ -156,4 +156,37 @@ describe('TelegramBotService.handleUpdate', () => {
     expect(body.text).toContain('Failed to send to WhatsApp');
     expect(body.text).toContain('WhatsApp instance is not connected');
   });
+
+  it('routes natural-language messages to onNaturalLanguage while fast-path commands bypass it', async () => {
+    const onNaturalLanguage = vi.fn().mockResolvedValue({
+      replyText: 'Primary is online (140ms) and Mirror is online (205ms).',
+      documents: [
+        {
+          buffer: Buffer.from('xlsx-data'),
+          fileName: 'OR_Combined_Report.xlsx',
+          caption: 'OR Combined Report',
+        },
+      ],
+    });
+    handlers.onNaturalLanguage = onNaturalLanguage;
+
+    // 1. Fast-path "Refined" must NOT call onNaturalLanguage
+    await bot.handleUpdate(createUpdate('Refined', 55501, 70), handlers);
+    expect(onNaturalLanguage).not.toHaveBeenCalled();
+
+    // 2. Natural-language question MUST call onNaturalLanguage and deliver doc + text
+    fetchMock.mockClear();
+    const nlRes = await bot.handleUpdate(
+      createUpdate('Check gateway ping and send me the OR combined sheet', 55501, 71),
+      handlers
+    );
+    expect(nlRes).toEqual({ handled: true, command: 'natural_language' });
+    expect(onNaturalLanguage).toHaveBeenCalledWith(
+      55501,
+      'Check gateway ping and send me the OR combined sheet'
+    );
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.includes('/sendDocument'))).toBe(true);
+    expect(urls.some((u) => u.includes('/sendMessage'))).toBe(true);
+  });
 });

@@ -34,11 +34,24 @@ export interface TelegramWhatsAppResult {
   error?: string;
 }
 
+export interface TelegramNaturalLanguageResult {
+  replyText: string;
+  documents?: Array<{
+    buffer: Buffer;
+    fileName: string;
+    caption?: string;
+  }>;
+}
+
 export interface TelegramBotHandlers {
   onRefined: () => Promise<TelegramDocumentResult>;
   onDuty: () => Promise<TelegramDocumentResult>;
   onWhatsapp: () => Promise<TelegramWhatsAppResult>;
   onImage: () => Promise<TelegramWhatsAppResult>;
+  onNaturalLanguage?: (
+    chatId: number | string,
+    text: string
+  ) => Promise<TelegramNaturalLanguageResult | null>;
 }
 
 export interface SendDocumentOptions {
@@ -326,15 +339,63 @@ export class TelegramBotService {
         await this.sendMessage(
           chatId,
           [
-            'Hospital Occupancy Bot is ready. Send one of the following:',
+            'Hospital Occupancy Bot is ready. Send a quick command or chat naturally:',
             '• Refined — Get Refined Combined Sheet (.xlsx)',
             '• Duty — Get Combined Duty Manager Sheet (.xlsx)',
             '• whatsapp — Send Refined Combined Sheet (.xlsx) to WhatsApp',
             '• image — Send Refined Combined Sheet Images to WhatsApp',
+            '• Or ask anything in English/Arabic (e.g. "how many ICU patients?", "send vacant rooms sheet", "check gateway ping").',
           ].join('\n'),
           messageId
         );
         return { handled: true, command };
+      }
+
+      if (handlers.onNaturalLanguage) {
+        await this.sendChatAction(chatId, 'typing');
+        const nlResult = await handlers.onNaturalLanguage(chatId, message.text);
+        if (nlResult) {
+          const docs = nlResult.documents || [];
+          if (docs.length > 0) {
+            await this.sendChatAction(chatId, 'upload_document');
+            for (const doc of docs) {
+              await this.sendDocument({
+                chatId,
+                fileBuffer: doc.buffer,
+                fileName: doc.fileName,
+                caption: doc.caption,
+                replyToMessageId: messageId,
+              });
+            }
+          }
+
+          const replyText = (nlResult.replyText || '').trim();
+          if (replyText) {
+            const maxLen = 4000;
+            if (replyText.length <= maxLen) {
+              await this.sendMessage(chatId, replyText, messageId);
+            } else {
+              let remaining = replyText;
+              let first = true;
+              while (remaining.length > 0) {
+                let cut = remaining.length <= maxLen ? remaining.length : remaining.lastIndexOf('\n', maxLen);
+                if (cut < Math.floor(maxLen * 0.5)) {
+                  cut = remaining.lastIndexOf(' ', maxLen);
+                }
+                if (cut <= 0 || remaining.length <= maxLen) {
+                  cut = Math.min(maxLen, remaining.length);
+                }
+                const chunk = remaining.slice(0, cut).trim();
+                if (chunk) {
+                  await this.sendMessage(chatId, chunk, first ? messageId : undefined);
+                  first = false;
+                }
+                remaining = remaining.slice(cut).trim();
+              }
+            }
+          }
+          return { handled: true, command: 'natural_language' };
+        }
       }
 
       return { handled: false, command };

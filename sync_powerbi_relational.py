@@ -690,8 +690,17 @@ def normalize_arabic_name(name: Any) -> str:
     return RE_WHITESPACE.sub(" ", n).strip()
 
 
+_BABY_PREFIXES: Final[frozenset[str]] = frozenset(
+    {"ابن", "ابنة", "طفل", "طفلة", "مولود", "مولودة", "baby", "twin"}
+)
+
+
 def is_name_match(name1: Any, name2: Any) -> bool:
-    """Evaluates whether two Arabic patient names represent the same person."""
+    """Evaluates whether two Arabic patient names represent the same person.
+
+    Guards strictly against false-positive collisions from repeated common tokens
+    (e.g. 'احمد محمد احمد محمد' collapsing to {'احمد', 'محمد'} and matching unrelated patients).
+    """
     if not name1 or not name2:
         return False
     n1 = normalize_arabic_name(name1)
@@ -706,11 +715,34 @@ def is_name_match(name1: Any, name2: Any) -> bool:
     if not w1 or not w2:
         return False
 
-    s1, s2 = set(w1), set(w2)
-    common = s1 & s2
-    if len(common) >= 2 and (common == s1 or common == s2):
+    off1 = 1 if len(w1) > 1 and w1[0] in _BABY_PREFIXES else 0
+    off2 = 1 if len(w2) > 1 and w2[0] in _BABY_PREFIXES else 0
+    c1 = w1[off1:]
+    c2 = w2[off2:]
+    if not c1 or not c2:
+        return False
+
+    # First given name MUST match (prevents 'محمد علي...' or 'عزيزه احمد...' matching 'احمد محمد...')
+    if c1[0] != c2[0]:
+        return False
+
+    min_len = min(len(c1), len(c2))
+    if min_len == 1:
+        return False
+    if min_len == 2:
+        return c1[1] == c2[1]
+
+    # For 3+ word names, require >= 3 ordered positional matches OR >= 3 distinct shared tokens
+    positional_matches = sum(1 for a, b in zip(c1, c2) if a == b)
+    if positional_matches >= 3:
         return True
-    return len(common) >= 3
+
+    distinct_common = len(set(c1) & set(c2))
+    if c1[1] == c2[1] and distinct_common >= 3 and (distinct_common / min_len) >= 0.75:
+        return True
+    if distinct_common >= 3 and (distinct_common / min_len) >= 0.85:
+        return True
+    return False
 
 
 def clean_mrn_str(mrn: Any) -> str:
@@ -899,20 +931,52 @@ def is_patient_manually_discharged(
     admission_date: Optional[str] = None,
     manual_discharges: Optional[list[dict[str, str]]] = None,
 ) -> bool:
-    """Checks if a patient was manually discharged today and has NOT been re-admitted afterward."""
+    """Checks if a patient was manually discharged today and has NOT been re-admitted afterward.
+
+    When both the active patient and a manual discharge record have real MRNs and they differ,
+    they are treated as distinct patients and will NEVER collide by name.
+    """
     c_mrn = clean_mrn_str(mrn)
-    matched = bool(c_mrn and c_mrn in manual_mrns) or (
-        bool(name and manual_names) and any(is_name_match(name, m_name) for m_name in manual_names)
-    )
-    if not matched:
+    matched_by_mrn = bool(c_mrn and c_mrn in manual_mrns)
+    matched_by_name = False
+
+    if not matched_by_mrn and name:
+        if manual_discharges:
+            # Map every manual discharge name that is already bound to a specific real MRN
+            mrn_bound_norms: set[str] = set()
+            for d in manual_discharges:
+                d_mrn = clean_mrn_str(d.get("mrn") or "")
+                d_name = str(d.get("name") or "").strip()
+                if d_mrn and d_name:
+                    mrn_bound_norms.add(normalize_arabic_name(d_name))
+                # If record has NO MRN (or active patient has NO MRN), allow strict name match
+                if (not c_mrn or not d_mrn) and d_name and is_name_match(name, d_name):
+                    matched_by_name = True
+                    break
+            # Also check any bare manual_names entries that are NOT bound to a conflicting real MRN
+            if not matched_by_name and manual_names:
+                for m_name in manual_names:
+                    if c_mrn and normalize_arabic_name(m_name) in mrn_bound_norms:
+                        continue
+                    if is_name_match(name, m_name):
+                        matched_by_name = True
+                        break
+        elif manual_names:
+            matched_by_name = any(is_name_match(name, m_name) for m_name in manual_names)
+
+    if not (matched_by_mrn or matched_by_name):
         return False
 
     if admission_date and manual_discharges:
-        matching_discharges = [
-            d for d in manual_discharges
-            if (c_mrn and d.get("mrn") and d["mrn"] == c_mrn)
-            or (name and d.get("name") and is_name_match(name, d["name"]))
-        ]
+        matching_discharges = []
+        for d in manual_discharges:
+            d_mrn = clean_mrn_str(d.get("mrn") or "")
+            d_name = str(d.get("name") or "").strip()
+            if c_mrn and d_mrn:
+                if d_mrn == c_mrn:
+                    matching_discharges.append(d)
+            elif d_name and name and is_name_match(name, d_name):
+                matching_discharges.append(d)
         if matching_discharges:
             latest_disc_comp: Optional[tuple[int, int, int, int, int]] = None
             latest_disc_raw: Optional[str] = None
@@ -2340,10 +2404,21 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     admission_date=rec.admission_date, manual_discharges=manual_discharges
                 ):
                     continue
-                if (rec.clean_mrn and rec.clean_mrn in manual_mrns) or any(is_name_match(rec.name, mn) for mn in manual_names):
+                is_same_manual_mrn = bool(rec.clean_mrn and rec.clean_mrn in manual_mrns)
+                is_same_manual_unbound_name = (
+                    not rec.clean_mrn and any(is_name_match(rec.name, mn) for mn in manual_names)
+                )
+                if is_same_manual_mrn or is_same_manual_unbound_name:
                     log(f"[Sync Guard] Re-admission detected after manual discharge: {rec.name} (MRN {rec.clean_mrn or rec.mrn}, {rec.bed}, adm {rec.admission_date}) — keeping active.")
-                    manual_names = [mn for mn in manual_names if not is_name_match(rec.name, mn)]
-                    if rec.clean_mrn:
+                    if is_same_manual_unbound_name:
+                        manual_names = [mn for mn in manual_names if not is_name_match(rec.name, mn)]
+                    elif rec.clean_mrn:
+                        matched_norm_names = {
+                            normalize_arabic_name(d.get("name") or "")
+                            for d in manual_discharges
+                            if clean_mrn_str(d.get("mrn") or "") == rec.clean_mrn and d.get("name")
+                        }
+                        manual_names = [mn for mn in manual_names if normalize_arabic_name(mn) not in matched_norm_names]
                         manual_mrns.discard(rec.clean_mrn)
 
                 active_records.append(rec)

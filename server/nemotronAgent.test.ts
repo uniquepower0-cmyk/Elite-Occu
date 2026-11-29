@@ -1,0 +1,254 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import express from 'express';
+import {
+  NemotronAgentService,
+  stripThinkTags,
+  splitTelegramMessage,
+  DEFAULT_NEMOTRON_MODEL,
+  type NemotronToolExecutors,
+} from './services/nemotronAgentService';
+import {
+  invokeExpressGet,
+  fetchReportBufferById,
+  fetchGatewayPingStatus,
+  REPORT_CATALOG,
+} from './services/telegramDataBridge';
+
+describe('Nemotron helper utilities', () => {
+  it('strips <think> reasoning tags cleanly', () => {
+    expect(stripThinkTags('<think>internal reasoning\nstep 2</think>\nThere are 42 active patients.')).toBe(
+      'There are 42 active patients.'
+    );
+  });
+
+  it('splits long Telegram replies under maxLen on newline/word boundaries', () => {
+    const longText = Array.from({ length: 120 }, (_, i) => `Line ${i + 1}: Hospital status ok`).join('\n');
+    const chunks = splitTelegramMessage(longText, 500);
+    expect(chunks.length).toBeGreaterThan(2);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(500);
+    }
+  });
+});
+
+describe('NemotronAgentService tool-calling & fallback', () => {
+  const originalKey = process.env.NVIDIA_API_KEY;
+  const originalModel = process.env.NEMOTRON_MODEL;
+  let agent: NemotronAgentService;
+  let executors: NemotronToolExecutors;
+
+  beforeEach(() => {
+    process.env.NVIDIA_API_KEY = 'nvapi-test-key';
+    delete process.env.NEMOTRON_MODEL;
+    agent = new NemotronAgentService();
+    executors = {
+      getHospitalData: vi.fn().mockResolvedValue({
+        section: 'summary',
+        counts: { activePatients: 64, todayAdmissions: 12, dialysisSessions: 8 },
+      }),
+      downloadReport: vi.fn().mockResolvedValue({
+        buffer: Buffer.from('excel-bytes'),
+        fileName: 'Vacant_Rooms_By_Category.xlsx',
+        label: 'Empty Rooms by Category',
+      }),
+      getGatewayPingStatus: vi.fn().mockResolvedValue({
+        activeTarget: 'primary',
+        primary: { alive: true, latencyMs: 145 },
+        mirror: { alive: true, latencyMs: 210 },
+      }),
+      sendWhatsAppReport: vi.fn().mockResolvedValue({ success: true, sentCount: 5 }),
+    };
+  });
+
+  afterEach(() => {
+    if (originalKey === undefined) delete process.env.NVIDIA_API_KEY;
+    else process.env.NVIDIA_API_KEY = originalKey;
+    if (originalModel === undefined) delete process.env.NEMOTRON_MODEL;
+    else process.env.NEMOTRON_MODEL = originalModel;
+  });
+
+  it('executes get_hospital_data tool call and returns clean final answer', async () => {
+    const fakeFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: {
+                        name: 'get_hospital_data',
+                        arguments: JSON.stringify({ section: 'summary' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '<think>checking numbers</think>\nThere are 64 active patients and 12 admissions today.',
+                },
+              },
+            ],
+          }),
+      });
+
+    const res = await agent.chat(1001, 'How many patients are in the hospital today?', executors, fakeFetch as any);
+    expect(executors.getHospitalData).toHaveBeenCalledWith('summary', undefined, undefined);
+    expect(res.replyText).toBe('There are 64 active patients and 12 admissions today.');
+    expect(res.documents).toEqual([]);
+    expect(res.modelUsed).toBe(DEFAULT_NEMOTRON_MODEL);
+  });
+
+  it('attaches downloadable Excel reports when download_report tool is invoked', async () => {
+    const fakeFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_2',
+                      type: 'function',
+                      function: {
+                        name: 'download_report',
+                        arguments: JSON.stringify({ report_id: 'vacant_by_category' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Here is the Empty Rooms by Category Excel sheet.',
+                },
+              },
+            ],
+          }),
+      });
+
+    const res = await agent.chat(1002, 'Send me the vacant rooms by category sheet', executors, fakeFetch as any);
+    expect(executors.downloadReport).toHaveBeenCalledWith('vacant_by_category', undefined);
+    expect(res.documents).toHaveLength(1);
+    expect(res.documents[0].fileName).toBe('Vacant_Rooms_By_Category.xlsx');
+    expect(res.replyText).toBe('Here is the Empty Rooms by Category Excel sheet.');
+  });
+
+  it('falls back to the next Nemotron model if the default model returns 404 on the API key', async () => {
+    const fakeFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        text: async () => JSON.stringify({ error: { message: 'Model not found' } }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: 'Primary and mirror are both online.',
+                },
+              },
+            ],
+          }),
+      });
+
+    const res = await agent.chat(1003, 'Hello', executors, fakeFetch as any);
+    expect(res.replyText).toBe('Primary and mirror are both online.');
+    expect(res.modelUsed).not.toBe(DEFAULT_NEMOTRON_MODEL);
+  });
+
+  it('verifies model availability via checkModelAvailability()', async () => {
+    const fakeFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: [
+          { id: 'nvidia/llama-3.3-nemotron-super-49b-v1.5' },
+          { id: 'nvidia/nemotron-3-nano-30b-a3b' },
+        ],
+      }),
+    });
+
+    const check = await agent.checkModelAvailability(fakeFetch as any);
+    expect(check.configured).toBe(true);
+    expect(check.available).toBe(true);
+    expect(check.requestedModel).toBe(DEFAULT_NEMOTRON_MODEL);
+  });
+});
+
+describe('telegramDataBridge in-process Express dispatch & gateway ping', () => {
+  it('invokes Express GET route in-process and extracts Content-Disposition filename', async () => {
+    const testApp = express();
+    testApp.get('/api/reports/vacant_by_category', (_req, res) => {
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', 'attachment; filename="Vacant_Rooms_2026-11-29.xlsx"');
+      res.send(Buffer.from('PK-test-xlsx'));
+    });
+
+    const res = await invokeExpressGet(testApp, '/api/reports/vacant_by_category');
+    expect(res.statusCode).toBe(200);
+    expect(res.buffer.toString('utf-8')).toBe('PK-test-xlsx');
+
+    const report = await fetchReportBufferById(testApp, 'vacant_by_category');
+    expect(report.fileName).toBe('Vacant_Rooms_2026-11-29.xlsx');
+    expect(REPORT_CATALOG.length).toBeGreaterThanOrEqual(30);
+  });
+
+  it('fetches gateway ping status from Cloudflare Pages /api/check', async () => {
+    const fakeFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          activeTarget: 'primary',
+          primary: { alive: true, latencyMs: 120 },
+          mirror: { alive: true, latencyMs: 180 },
+        }),
+    });
+
+    const status = await fetchGatewayPingStatus(true, fakeFetch as any);
+    expect(status.activeTarget).toBe('primary');
+    expect(fakeFetch.mock.calls[0][0]).toContain('/api/check?fresh=1');
+  });
+});
