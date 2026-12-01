@@ -247,18 +247,13 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
   return (
     <div className="space-y-6 animate-fade-in" id="occupancy-history-container">
       {/* Top Banner & Cairo Schedule Indicator */}
-      <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-teal-500/10 pb-4">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-xl bg-teal-600/10 text-teal-800 flex items-center justify-center font-extrabold shadow-inner">
-              <Calendar size={26} className="text-teal-700" />
-            </div>
-            <div>
-              <h2 className="text-2xl font-extrabold text-[#0b3c34] tracking-tight">Occupancy History & Reference Archives</h2>
-              <p className="text-xs text-slate-600 font-medium mt-0.5">
-                Saved snapshots preserved by date at reset & daily auto-reset at 11:59 PM (Egyptian Time).
-              </p>
-            </div>
+      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-[#E7F0ED]">Reference archives</h2>
+            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
+              Saved snapshots preserved by date at reset and daily auto-reset at 11:59 PM (Egyptian time).
+            </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -267,17 +262,18 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
               onClick={handleTakeManualSnapshot}
               disabled={takingSnapshot}
               type="button"
-              className="px-4 py-2.5 bg-[#0b3c34] hover:bg-[#0e4e43] active:scale-95 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 disabled:opacity-50"
+              className="px-4 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <Camera size={15} />
-              {takingSnapshot ? 'Archiving Snapshot...' : 'Take Reference Snapshot Now'}
+              {takingSnapshot ? 'Archiving snapshot...' : 'Take reference snapshot now'}
             </button>
             <button
               id="refresh-occupancy-history-btn"
               onClick={() => { fetchDates(); if (selectedDate) fetchDetail(selectedDate); }}
               type="button"
-              className="p-2.5 rounded-xl border border-teal-500/20 hover:bg-teal-500/10 active:scale-95 text-teal-800 transition-all"
-              title="Refresh Dates"
+              className="p-2 rounded-md border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-100 dark:hover:bg-[#18322C] text-slate-700 dark:text-[#E7F0ED] transition-colors cursor-pointer"
+              title="Refresh dates"
+              aria-label="Refresh archive dates"
             >
               <RefreshCw size={16} />
             </button>
@@ -285,32 +281,32 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
         </div>
 
         {/* Schedule & Persistence Notice */}
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="bg-teal-50/70 border border-teal-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <Clock size={16} className="text-teal-700 shrink-0 mt-0.5" />
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-[13px]">
+          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <Clock size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-[#0b3c34]">30-Day Rolling Archive & Auto-Reset</div>
-              <div className="text-slate-600 text-[11px] mt-0.5">
+              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">30-day rolling archive and auto-reset</div>
+              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
                 Retains up to <strong>30 days</strong> of daily snapshots ({dates.length}/30 stored). Saving day 31 automatically evicts the oldest day from RTDB &amp; database.
               </div>
             </div>
           </div>
 
-          <div className="bg-emerald-50/70 border border-emerald-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <ShieldCheck size={16} className="text-emerald-700 shrink-0 mt-0.5" />
+          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <ShieldCheck size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-emerald-950">Permanent MTD Analytics &amp; VIP Cases</div>
-              <div className="text-slate-600 text-[11px] mt-0.5">
+              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">Permanent MTD analytics and VIP cases</div>
+              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
                 <strong>MTD &amp; Monthly Cumulative Analytics</strong> and <strong>VIP Cases</strong> entered in the textbox are preserved forever.
               </div>
             </div>
           </div>
 
-          <div className="bg-amber-50/70 border border-amber-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <Database size={16} className="text-amber-800 shrink-0 mt-0.5" />
+          <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <Database size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-amber-950">Current Cairo Time</div>
-              <div className="text-slate-700 text-[11px] mt-0.5 font-mono">
+              <div className="font-medium text-slate-600 dark:text-[#9FB3AC] text-[13px]">Current Cairo time</div>
+              <div className="text-slate-900 dark:text-[#E7F0ED] text-[13px] mt-1 font-mono tabular-nums font-semibold">
                 {cairoStatus?.cairoTime || 'Loading time...'}
               </div>
             </div>
@@ -319,11 +315,11 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
       </div>
 
       {/* Date Selector and Download Action Hub */}
-      <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
+      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-5">
           <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <label htmlFor="history-date-select" className="text-xs font-extrabold text-[#0b3c34] uppercase tracking-wider">
-              Select Reference Date:
+            <label htmlFor="history-date-select" className="text-[13px] font-medium text-slate-700 dark:text-[#9FB3AC]">
+              Select reference date:
             </label>
             <div className="relative">
               <select
@@ -331,7 +327,7 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
                 disabled={loadingDates || dates.length === 0}
-                className="appearance-none bg-white border border-teal-500/30 text-[#0b3c34] font-bold text-sm rounded-xl py-2.5 pl-4 pr-10 shadow-sm focus:outline-none focus:ring-2 focus:ring-teal-500 min-w-[200px]"
+                className="appearance-none bg-white dark:bg-[#0F201C] border border-slate-300 dark:border-[#1E3B33] text-slate-900 dark:text-[#E7F0ED] font-medium text-[13px] rounded-md py-2 pl-3.5 pr-9 focus:outline-none focus:ring-2 focus:ring-brand-primary min-w-[200px]"
               >
                 {dates.length === 0 ? (
                   <option value="">No historical dates found</option>
@@ -343,12 +339,12 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                   ))
                 )}
               </select>
-              <Calendar size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-teal-600 pointer-events-none" />
+              <Calendar size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-[#9FB3AC] pointer-events-none" />
             </div>
 
             {loadingDates && (
-              <span className="text-xs text-slate-500 flex items-center gap-1.5 font-medium">
-                <RefreshCw size={12} className="animate-spin text-teal-600" />
+              <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] flex items-center gap-1.5">
+                <RefreshCw size={13} className="animate-spin" />
                 Loading dates...
               </span>
             )}
@@ -366,12 +362,12 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 )}
                 disabled={!!downloading || loadingDetail}
                 type="button"
-                className="px-5 py-3 bg-gradient-to-r from-teal-700 to-[#0b3c34] hover:from-teal-800 hover:to-[#082a24] active:scale-95 text-white text-xs md:text-sm font-extrabold rounded-xl shadow-lg shadow-teal-900/15 flex items-center gap-2.5 transition-all disabled:opacity-50"
+                className="px-4 py-2.5 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
               >
-                <FileSpreadsheet size={18} />
-                {downloading === 'Refined Combined Sheet' 
-                  ? 'Generating Mohanad Combined Sheet...' 
-                  : `Download Combined Sheet (Mohanad's Sheets) [${formatDateDDMMYYYY(selectedDate)}]`}
+                <FileSpreadsheet size={16} />
+                {downloading === 'Refined Combined Sheet'
+                  ? 'Generating combined sheet...'
+                  : `Download combined sheet (${formatDateDDMMYYYY(selectedDate)})`}
               </button>
             </div>
           )}
@@ -379,9 +375,9 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
 
         {/* Other Historical Reports Dropdown / Action Grid */}
         {selectedDate && (
-          <div className="pt-4 border-t border-teal-500/10">
-            <h4 className="text-xs font-extrabold text-[#0b3c34] uppercase tracking-wider mb-3">
-              Individual Historical Sheets for {formatDateDDMMYYYY(selectedDate)}:
+          <div className="pt-4 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h4 className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mb-3">
+              Individual historical sheets for {formatDateDDMMYYYY(selectedDate)}
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
               <button
@@ -392,10 +388,10 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">Standard Combined Sheet</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">Standard combined sheet</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -406,10 +402,10 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">Formatted Occupancy Sheet</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">Formatted occupancy sheet</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -420,10 +416,10 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">Refined Grid Occupancy Sheet</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">Grid occupancy sheet</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -434,10 +430,10 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">Medical Director Combined Report</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">Medical Director combined report</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
             </div>
           </div>
@@ -457,121 +453,119 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
             />
           ) : detailData ? (
             <>
-              {/* Snapshot State Badge: Live vs Closed Archive */}
+              {/* Snapshot State Indicator: Live vs Closed Archive */}
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-slate-700 dark:text-[#E7F0ED]">
                   {detailData.isHistorical ? (
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-100 text-slate-700 border border-slate-200">
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924]">
                       <span className="w-2 h-2 rounded-full bg-slate-400"></span>
-                      Closed Archive (23:59 Snapshot)
+                      Closed archive (23:59 snapshot)
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-sm">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                      Live Operational Census (In-Progress Before Rollover)
+                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924]">
+                      <span className="w-2 h-2 rounded-full bg-[#10B981]"></span>
+                      Live operational census (before rollover)
                     </span>
                   )}
                 </div>
               </div>
 
-              {/* Stat Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                <div 
+              {/* Plain Figure Row */}
+              <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33]">
+                <button
+                  type="button"
                   onClick={() => setActiveTab('inpatients')}
-                  className={`cursor-pointer transition-all bg-white/80 backdrop-blur-md border ${
-                    activeTab === 'inpatients' 
-                      ? 'border-teal-600 ring-2 ring-teal-600/20 shadow-md' 
-                      : 'border-teal-500/20 hover:border-teal-400 shadow-sm'
-                  } rounded-xl p-4`}
+                  className={`text-left p-4 transition-colors cursor-pointer ${
+                    activeTab === 'inpatients'
+                      ? 'bg-slate-50 dark:bg-[#18322C]'
+                      : 'hover:bg-slate-50 dark:hover:bg-[#18322C]/60'
+                  }`}
                 >
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Inpatients</div>
-                  <div className="text-2xl font-black text-[#0b3c34] mt-1">{detailData.totalOccupancy || 0}</div>
-                  <div className="text-[10px] text-teal-700 font-semibold mt-0.5">Active Occupancy</div>
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Inpatients</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#10B981] mt-1 leading-tight">{detailData.totalOccupancy || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Active occupancy</div>
+                </button>
+
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Entries</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.entriesCount || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Recorded admissions</div>
                 </div>
 
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Entries</div>
-                  <div className="text-2xl font-black text-emerald-700 mt-1">{detailData.entriesCount || 0}</div>
-                  <div className="text-[10px] text-emerald-600 font-semibold mt-0.5">Recorded Admissions</div>
-                </div>
-
-                <div 
+                <button
+                  type="button"
                   onClick={() => setActiveTab('discharges')}
-                  className={`cursor-pointer transition-all bg-white/80 backdrop-blur-md border ${
-                    activeTab === 'discharges' 
-                      ? 'border-rose-600 ring-2 ring-rose-600/20 shadow-md' 
-                      : 'border-teal-500/20 hover:border-rose-300 shadow-sm'
-                  } rounded-xl p-4`}
+                  className={`text-left p-4 transition-colors cursor-pointer ${
+                    activeTab === 'discharges'
+                      ? 'bg-slate-50 dark:bg-[#18322C]'
+                      : 'hover:bg-slate-50 dark:hover:bg-[#18322C]/60'
+                  }`}
                 >
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500 flex items-center justify-between">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] flex items-center justify-between gap-1">
                     <span>Discharges</span>
-                    <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-rose-100 text-rose-800">
-                      Persistent
-                    </span>
+                    <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Persistent</span>
                   </div>
-                  <div className="text-2xl font-black text-rose-700 mt-1">{detailData.dischargesCount || dischargedList.length}</div>
-                  <div className="text-[10px] text-rose-600 font-semibold mt-0.5">
-                    Recorded Discharges
-                  </div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.dischargesCount || dischargedList.length}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Recorded discharges</div>
+                </button>
+
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Dialysis</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.dialysisCount || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Sessions</div>
                 </div>
 
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Dialysis</div>
-                  <div className="text-2xl font-black text-sky-700 mt-1">{detailData.dialysisCount || 0}</div>
-                  <div className="text-[10px] text-sky-600 font-semibold mt-0.5">Sessions</div>
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Debts</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.debtsCount || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Cash overdues</div>
                 </div>
 
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Debts</div>
-                  <div className="text-2xl font-black text-slate-800 mt-1 tabular-nums">{detailData.debtsCount || 0}</div>
-                  <div className="text-[10px] text-slate-500 font-semibold mt-0.5">Cash Overdues</div>
-                </div>
-
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Transfers</div>
-                  <div className="text-2xl font-black text-amber-700 mt-1">{detailData.transfersCount || 0}</div>
-                  <div className="text-[10px] text-amber-600 font-semibold mt-0.5">Room Changes</div>
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Transfers</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.transfersCount || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Room changes</div>
                 </div>
               </div>
 
               {/* Patient Records Preview for the Historical Date */}
-              <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4 border-b border-teal-500/10 pb-3">
+              <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-4 border-b border-slate-200 dark:border-[#1E3B33] pb-3">
                   {/* Tab Selector */}
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
                       onClick={() => setActiveTab('inpatients')}
                       type="button"
-                      className={`px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-2 ${
+                      className={`px-3.5 py-2 rounded-md text-[13px] font-semibold transition-colors flex items-center gap-2 cursor-pointer border ${
                         activeTab === 'inpatients'
-                          ? 'bg-[#0b3c34] text-white shadow-md'
-                          : 'bg-teal-50 text-[#0b3c34] hover:bg-teal-100/70 border border-teal-500/20'
+                          ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                          : 'bg-white dark:bg-[#0F201C] text-slate-700 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C]'
                       }`}
                     >
                       <Users size={15} />
-                      Active Inpatients ({filteredPatients.length} / {detailData.totalOccupancy || 0})
+                      Active inpatients ({filteredPatients.length} / {detailData.totalOccupancy || 0})
                     </button>
 
                     <button
                       onClick={() => setActiveTab('discharges')}
                       type="button"
-                      className={`px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-2 ${
+                      className={`px-3.5 py-2 rounded-md text-[13px] font-semibold transition-colors flex items-center gap-2 cursor-pointer border ${
                         activeTab === 'discharges'
-                          ? 'bg-rose-700 text-white shadow-md'
-                          : 'bg-rose-50 text-rose-800 hover:bg-rose-100/70 border border-rose-300/40'
+                          ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                          : 'bg-white dark:bg-[#0F201C] text-slate-700 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C]'
                       }`}
                     >
                       <LogOut size={15} />
-                      Discharged Cases ({filteredDischarges.length} / {dischargedList.length})
+                      Discharged cases ({filteredDischarges.length} / {dischargedList.length})
                     </button>
 
                     <button
                       onClick={() => setActiveTab('transfers')}
                       type="button"
-                      className={`px-4 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-2 ${
+                      className={`px-3.5 py-2 rounded-md text-[13px] font-semibold transition-colors flex items-center gap-2 cursor-pointer border ${
                         activeTab === 'transfers'
-                          ? 'bg-amber-600 text-white shadow-md'
-                          : 'bg-amber-50 text-amber-900 hover:bg-amber-100/70 border border-amber-300/40'
+                          ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                          : 'bg-white dark:bg-[#0F201C] text-slate-700 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C]'
                       }`}
                     >
                       <ArrowRightLeft size={15} />
@@ -582,14 +576,14 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                   {/* Search and Filters */}
                   <div className="flex items-center gap-2 flex-wrap">
                     <div className="relative w-full sm:w-64">
-                      <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                      <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-[#9FB3AC]" />
                       <input
                         type="text"
                         value={searchFilter}
                         onChange={(e) => setSearchFilter(e.target.value)}
                         placeholder="Filter by name, room, doctor..."
                         aria-label="Filter archived patients by name, room, or physician"
-                        className="w-full text-xs pl-9 pr-3 py-2 border border-teal-500/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500 bg-white/70 font-medium"
+                        className="w-full text-[13px] pl-9 pr-3 py-2 border border-slate-300 dark:border-[#1E3B33] rounded-md focus:outline-none focus:ring-2 focus:ring-brand-primary bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED]"
                       />
                     </div>
                   </div>
@@ -600,19 +594,19 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                   filteredPatients.length === 0 ? (
                     <EmptyState
                       icon={Users}
-                      title="No Matching Inpatients"
+                      title="No matching inpatients"
                       description={searchFilter.trim() ? `No active inpatients found matching "${searchFilter}".` : "No inpatients found in this snapshot archive."}
-                      action={searchFilter.trim() ? { label: "Clear Filter", onClick: () => setSearchFilter("") } : undefined}
+                      action={searchFilter.trim() ? { label: "Clear filter", onClick: () => setSearchFilter("") } : undefined}
                     />
                   ) : (
-                    <div className="overflow-x-auto custom-scrollbar border border-teal-500/10 rounded-xl max-h-[420px] overflow-y-auto">
-                      <table className="w-full text-left text-xs border-collapse min-w-[760px]">
-                        <thead className="sticky top-0 bg-[#0b3c34] text-white font-extrabold text-[11px] tracking-wide uppercase">
+                    <div className="overflow-x-auto custom-scrollbar border border-slate-200 dark:border-[#1E3B33] rounded-lg max-h-[420px] overflow-y-auto">
+                      <table className="w-full text-left text-[13px] border-collapse min-w-[760px]">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] text-slate-600 dark:text-[#9FB3AC] font-semibold text-[13px] border-b border-slate-200 dark:border-[#1E3B33]">
                           <tr>
                             <th className="py-2.5 px-3">#</th>
                             <th className="py-2.5 px-3">Room</th>
                             <th className="py-2.5 px-3">MRN</th>
-                            <th className="py-2.5 px-3">Patient Name</th>
+                            <th className="py-2.5 px-3">Patient name</th>
                             <th className="py-2.5 px-3">Physician</th>
                             <th className="py-2.5 px-3">Contractor</th>
                             <th className="py-2.5 px-3">Floor</th>
@@ -620,23 +614,23 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                             <th className="py-2.5 px-3">LOS</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#0b3c34]/5 bg-white/50 font-medium text-slate-700">
+                        <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED]">
                           {filteredPatients.map((pt: any, idx: number) => (
-                            <tr key={idx} className="hover:bg-teal-50/60 transition-colors">
-                              <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{idx + 1}</td>
-                              <td className="py-2 px-3 font-bold text-teal-900 font-mono">{pt.room}</td>
-                              <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{pt.mrn || '-'}</td>
-                              <td className="py-2 px-3 font-bold text-[#0b3c34]">
+                            <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{idx + 1}</td>
+                              <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-[#10B981] font-mono text-[13px]">{pt.room}</td>
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{pt.mrn || '-'}</td>
+                              <td className="py-2.5 px-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   <span>{pt.name}</span>
                                   {(pt.isVip || isVipFn?.(pt.name)) && <VipBadge />}
                                 </div>
                               </td>
-                              <td className="py-2 px-3 text-slate-600">{pt.doctor || '-'}</td>
-                              <td className="py-2 px-3 text-slate-600">{pt.contractor || '-'}</td>
-                              <td className="py-2 px-3 text-slate-500">{pt.floor || '-'}</td>
-                              <td className="py-2 px-3 text-slate-500">{pt.category || '-'}</td>
-                              <td className="py-2 px-3 text-slate-700 font-bold">{pt.los || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{pt.doctor || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{pt.contractor || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] text-[13px]">{pt.floor || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] text-[13px]">{pt.category || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-900 dark:text-[#E7F0ED] font-semibold font-mono tabular-nums text-[13px]">{pt.los || '-'}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -650,43 +644,41 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                   filteredDischarges.length === 0 ? (
                     <EmptyState
                       icon={LogOut}
-                      title="No Matching Discharges"
+                      title="No matching discharges"
                       description={searchFilter.trim() ? `No discharged patients found matching "${searchFilter}".` : "No discharged patient records found in this snapshot."}
-                      action={searchFilter.trim() ? { label: "Clear Filter", onClick: () => setSearchFilter("") } : undefined}
+                      action={searchFilter.trim() ? { label: "Clear filter", onClick: () => setSearchFilter("") } : undefined}
                     />
                   ) : (
-                    <div className="overflow-x-auto custom-scrollbar border border-rose-500/15 rounded-xl max-h-[420px] overflow-y-auto">
-                      <table className="w-full text-left text-xs border-collapse min-w-[680px]">
-                        <thead className="sticky top-0 bg-[#0b3c34] text-white font-extrabold text-[11px] tracking-wide uppercase">
+                    <div className="overflow-x-auto custom-scrollbar border border-slate-200 dark:border-[#1E3B33] rounded-lg max-h-[420px] overflow-y-auto">
+                      <table className="w-full text-left text-[13px] border-collapse min-w-[680px]">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] text-slate-600 dark:text-[#9FB3AC] font-semibold text-[13px] border-b border-slate-200 dark:border-[#1E3B33]">
                           <tr>
                             <th className="py-2.5 px-3">#</th>
                             <th className="py-2.5 px-3">Room</th>
-                            <th className="py-2.5 px-3">Patient Name</th>
+                            <th className="py-2.5 px-3">Patient name</th>
                             <th className="py-2.5 px-3">Physician</th>
                             <th className="py-2.5 px-3">Contractor</th>
-                            <th className="py-2.5 px-3">Admission Date</th>
-                            <th className="py-2.5 px-3">Discharge Date</th>
+                            <th className="py-2.5 px-3">Admission date</th>
+                            <th className="py-2.5 px-3">Discharge date</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#0b3c34]/5 bg-white/50 font-medium text-slate-700">
-                          {filteredDischarges.map((pt: any, idx: number) => {
-                            return (
-                              <tr key={idx} className="hover:bg-rose-50/50 transition-colors">
-                                <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{idx + 1}</td>
-                                <td className="py-2 px-3 font-bold text-teal-900 font-mono">{pt.room || '-'}</td>
-                                <td className="py-2 px-3 font-bold text-[#0b3c34]">
-                                  <div className="flex items-center gap-2">
-                                    <span>{pt.name}</span>
-                                    {(pt.isVip || isVipFn?.(pt.name)) && <VipBadge />}
-                                  </div>
-                                </td>
-                                <td className="py-2 px-3 text-slate-600">{pt.doctor || '-'}</td>
-                                <td className="py-2 px-3 text-slate-600">{pt.contractor || '-'}</td>
-                                <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{pt.admissionDate || '-'}</td>
-                                <td className="py-2 px-3 text-rose-700 font-mono text-[11px] font-bold">{pt.dischargeDate || '-'}</td>
-                              </tr>
-                            );
-                          })}
+                        <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED]">
+                          {filteredDischarges.map((pt: any, idx: number) => (
+                            <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{idx + 1}</td>
+                              <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-[#10B981] font-mono text-[13px]">{pt.room || '-'}</td>
+                              <td className="py-2.5 px-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
+                                <div className="flex items-center gap-2">
+                                  <span>{pt.name}</span>
+                                  {(pt.isVip || isVipFn?.(pt.name)) && <VipBadge />}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{pt.doctor || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{pt.contractor || '-'}</td>
+                              <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{pt.admissionDate || '-'}</td>
+                              <td className="py-2.5 px-3 text-red-700 dark:text-[#FCA5A5] font-mono tabular-nums text-[13px] font-semibold">{pt.dischargeDate || '-'}</td>
+                            </tr>
+                          ))}
                         </tbody>
                       </table>
                     </div>
@@ -698,57 +690,57 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                   filteredTransfers.length === 0 ? (
                     <EmptyState
                       icon={ArrowRightLeft}
-                      title="No Matching Transfers"
+                      title="No matching transfers"
                       description={searchFilter.trim() ? `No room transfer events found matching "${searchFilter}".` : "No room transfer records found in this snapshot."}
-                      action={searchFilter.trim() ? { label: "Clear Filter", onClick: () => setSearchFilter("") } : undefined}
+                      action={searchFilter.trim() ? { label: "Clear filter", onClick: () => setSearchFilter("") } : undefined}
                     />
                   ) : (
-                    <div className="overflow-x-auto custom-scrollbar border border-amber-500/20 rounded-xl max-h-[420px] overflow-y-auto">
-                      <table className="w-full text-left text-xs border-collapse min-w-[760px]">
-                        <thead className="sticky top-0 bg-[#0b3c34] text-white font-extrabold text-[11px] tracking-wide uppercase">
+                    <div className="overflow-x-auto custom-scrollbar border border-slate-200 dark:border-[#1E3B33] rounded-lg max-h-[420px] overflow-y-auto">
+                      <table className="w-full text-left text-[13px] border-collapse min-w-[760px]">
+                        <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] text-slate-600 dark:text-[#9FB3AC] font-semibold text-[13px] border-b border-slate-200 dark:border-[#1E3B33]">
                           <tr>
                             <th className="py-2.5 px-3">#</th>
-                            <th className="py-2.5 px-3">Patient Name</th>
-                            <th className="py-2.5 px-3">From Room</th>
-                            <th className="py-2.5 px-3">To Room</th>
-                            <th className="py-2.5 px-3">Transfer Path</th>
+                            <th className="py-2.5 px-3">Patient name</th>
+                            <th className="py-2.5 px-3">From room</th>
+                            <th className="py-2.5 px-3">To room</th>
+                            <th className="py-2.5 px-3">Transfer path</th>
                             <th className="py-2.5 px-3">Physician</th>
                             <th className="py-2.5 px-3">Contractor</th>
                             <th className="py-2.5 px-3">Date</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#0b3c34]/5 bg-white/50 font-medium text-slate-700">
+                        <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED]">
                           {filteredTransfers.map((t: any, idx: number) => {
                             const steps = Array.isArray(t.steps) && t.steps.length > 0 ? t.steps : [];
                             return (
-                              <tr key={idx} className="hover:bg-amber-50/50 transition-colors">
-                                <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{idx + 1}</td>
-                                <td className="py-2 px-3 font-bold text-[#0b3c34]">
+                              <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                                <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{idx + 1}</td>
+                                <td className="py-2.5 px-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     <span>{t.name}</span>
                                     {isVipFn?.(t.name) && <VipBadge />}
                                   </div>
                                 </td>
-                                <td className="py-2 px-3 font-mono font-bold text-slate-600">{t.originalRoom || '-'}</td>
-                                <td className="py-2 px-3 font-mono font-black text-amber-700">{t.currentRoom || '-'}</td>
-                                <td className="py-2 px-3">
+                                <td className="py-2.5 px-3 font-mono font-semibold text-slate-700 dark:text-[#9FB3AC] text-[13px]">{t.originalRoom || '-'}</td>
+                                <td className="py-2.5 px-3 font-mono font-semibold text-slate-900 dark:text-[#10B981] text-[13px]">{t.currentRoom || '-'}</td>
+                                <td className="py-2.5 px-3">
                                   {steps.length > 0 ? (
                                     <div className="flex items-center gap-1 flex-wrap">
-                                      <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] text-slate-700 font-bold">{t.originalRoom}</span>
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#18322C] font-mono text-[13px] text-slate-800 dark:text-[#E7F0ED]">{t.originalRoom}</span>
                                       {steps.map((s: any, sIdx: number) => (
                                         <React.Fragment key={sIdx}>
-                                          <span className="text-amber-500 font-bold text-[10px]">→</span>
-                                          <span className="px-1.5 py-0.5 rounded bg-amber-100 font-mono text-[10px] text-amber-900 font-bold">{s.toRoom}</span>
+                                          <span className="text-slate-500 dark:text-[#9FB3AC] text-[13px]">→</span>
+                                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#18322C] font-mono text-[13px] text-slate-900 dark:text-[#E7F0ED] font-semibold">{s.toRoom}</span>
                                         </React.Fragment>
                                       ))}
                                     </div>
                                   ) : (
-                                    <span className="font-mono text-slate-500 text-[11px]">{t.originalRoom} → {t.currentRoom}</span>
+                                    <span className="font-mono text-slate-600 dark:text-[#9FB3AC] text-[13px]">{t.originalRoom} → {t.currentRoom}</span>
                                   )}
                                 </td>
-                                <td className="py-2 px-3 text-slate-600">{t.physician || '-'}</td>
-                                <td className="py-2 px-3 text-slate-600">{t.contractor || '-'}</td>
-                                <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{t.date || '-'}</td>
+                                <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{t.physician || '-'}</td>
+                                <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{t.contractor || '-'}</td>
+                                <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{t.date || '-'}</td>
                               </tr>
                             );
                           })}
@@ -760,7 +752,7 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
               </div>
             </>
           ) : (
-            <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-8 text-center text-slate-500 text-xs font-bold">
+            <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-8 text-center text-slate-600 dark:text-[#9FB3AC] text-[13px] font-medium">
               No detailed occupancy record found for {formatDateDDMMYYYY(selectedDate)}.
             </div>
           )}

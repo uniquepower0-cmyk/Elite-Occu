@@ -22,71 +22,64 @@ export function AuditLogsView({
 }: AuditLogsViewProps) {
   return (
     <section className="space-y-6 animate-fade-in">
-      <div>
-        <div className="mb-6 pb-3 border-b border-slate-200 dark:border-emerald-500/20">
-          <h3 className="text-lg font-bold text-slate-900 dark:text-slate-50 tracking-tight">
-            User Login Audit Logs
-          </h3>
-        </div>
-      </div>
-
-      <div className="bg-white/60 backdrop-blur-md rounded-2xl border border-white/20 p-6 shadow-sm">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-100">
+      <div className="bg-white dark:bg-[#142924] rounded-lg border border-slate-200 dark:border-[#1E3B33] p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-5 pb-4 border-b border-slate-200 dark:border-[#1E3B33]">
           <div>
-            <h4 className="text-lg font-bold text-brand-primary">Active Authentication Logs</h4>
-            <p className="text-xs text-slate-500">
-              Tracks user authentication and access sessions secured through Google SSO (Limit: 100 entries)
+            <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Active authentication logs</h4>
+            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
+              Tracks user authentication and access sessions through Google SSO (limit: 100 entries).
             </p>
           </div>
           <button
+            type="button"
             onClick={onRefreshLogs}
             disabled={loadingLogs}
-            className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-brand-primary hover:text-brand-primary/80 bg-white border border-slate-200 hover:border-slate-300 rounded-xl transition duration-150 shadow-sm"
+            className="flex items-center gap-2 px-3.5 py-2 text-[13px] font-semibold text-slate-800 dark:text-[#E7F0ED] bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md transition-colors cursor-pointer"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingLogs ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 ${loadingLogs ? 'animate-spin' : ''}`} />
             Refresh logs
           </button>
         </div>
 
         {loadingLogs && loginLogs.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-12 text-slate-400">
-            <RefreshCw className="w-8 h-8 animate-spin mb-3 text-teal-600" />
-            <p className="text-sm">Loading audit logs...</p>
+          <div className="flex flex-col items-center justify-center py-12 text-slate-600 dark:text-[#9FB3AC]">
+            <RefreshCw className="w-7 h-7 animate-spin mb-3 text-brand-primary" />
+            <p className="text-[13px]">Loading audit logs...</p>
           </div>
         ) : loginLogs.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-12 text-slate-400 border-2 border-dashed border-slate-200 rounded-xl">
-            <Clock className="w-8 h-8 mb-3 text-slate-300" />
-            <p className="text-sm font-medium">No recent login records found</p>
-            <p className="text-xs text-slate-400 mt-1">Activities will be tracked here dynamically</p>
+          <div className="flex flex-col items-center justify-center py-12 text-slate-600 dark:text-[#9FB3AC] border border-dashed border-slate-300 dark:border-[#1E3B33] rounded-lg">
+            <Clock className="w-7 h-7 mb-3 text-slate-500 dark:text-[#9FB3AC]" />
+            <p className="text-[14px] font-medium text-slate-900 dark:text-[#E7F0ED]">No recent login records found</p>
+            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Activities will be tracked here dynamically.</p>
           </div>
         ) : (
-          <div className="overflow-auto max-h-[500px] border border-slate-100 rounded-xl custom-scrollbar">
-            <table className="w-full text-left text-xs border-collapse min-w-[560px]">
-              <thead className="sticky top-0 bg-white/95 backdrop-blur z-10 shadow-[0_1px_0_0_rgba(226,232,240,1)]">
-                <tr className="text-brand-primary/70 uppercase tracking-wider font-extrabold text-[10px]">
-                  <th className="py-3 pl-4">User (Display Name)</th>
-                  <th className="py-3">Email Address</th>
-                  <th className="py-3">Session Date & Time</th>
+          <div className="overflow-auto max-h-[520px] border border-slate-200 dark:border-[#1E3B33] rounded-lg custom-scrollbar">
+            <table className="w-full text-left text-[13px] border-collapse min-w-[560px]">
+              <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] z-10 border-b border-slate-200 dark:border-[#1E3B33]">
+                <tr className="text-slate-600 dark:text-[#9FB3AC] font-semibold text-[13px]">
+                  <th className="py-3 pl-4">User (display name)</th>
+                  <th className="py-3">Email address</th>
+                  <th className="py-3">Session date &amp; time</th>
                   <th className="py-3 text-right pr-4">Security ID</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33]">
                 {loginLogs.map((log) => {
                   const d = new Date(log.timestamp);
                   const localDate = !isNaN(d.getTime()) ? d.toLocaleString('en-GB', { timeZone: 'Africa/Cairo' }) : (log.timestamp || new Date().toLocaleString('en-GB', { timeZone: 'Africa/Cairo' }));
                   return (
-                    <tr key={log.id} className="hover:bg-slate-50/50 transition-colors">
-                      <td className="py-3.5 pl-4 font-semibold text-slate-800 flex items-center gap-2">
-                        <div className="w-6 h-6 rounded-full bg-teal-50 text-teal-700 flex items-center justify-center text-[10px] font-extrabold shadow-sm shrink-0">
+                    <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                      <td className="py-3 pl-4 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2.5">
+                        <div className="w-7 h-7 rounded-md bg-slate-100 dark:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] flex items-center justify-center text-[13px] font-semibold shrink-0">
                           {log.displayName ? log.displayName.charAt(0).toUpperCase() : (log.email ? log.email.charAt(0).toUpperCase() : '?')}
                         </div>
-                        <span className="truncate max-w-[160px]" title={log.displayName || 'Unnamed User'}>
+                        <span className="truncate max-w-[180px]" title={log.displayName || 'Unnamed User'}>
                           {log.displayName || 'Unnamed User'}
                         </span>
                       </td>
-                      <td className="py-3.5 text-slate-600 font-mono text-xs">{log.email}</td>
-                      <td className="py-3.5 text-slate-500 font-medium">{localDate}</td>
-                      <td className="py-3.5 text-right pr-4 font-mono text-[9px] text-slate-400 select-all">{log.id}</td>
+                      <td className="py-3 text-slate-700 dark:text-[#9FB3AC] font-mono text-[13px]">{log.email}</td>
+                      <td className="py-3 text-slate-700 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{localDate}</td>
+                      <td className="py-3 text-right pr-4 font-mono text-[13px] text-slate-600 dark:text-[#9FB3AC] select-all">{log.id}</td>
                     </tr>
                   );
                 })}

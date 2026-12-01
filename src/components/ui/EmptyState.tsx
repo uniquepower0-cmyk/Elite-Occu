@@ -22,18 +22,16 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   return (
     <div
       role="status"
-      className={`flex flex-col items-center justify-center p-8 text-center bg-white/50 backdrop-blur-sm rounded-2xl border border-dashed border-teal-500/20 my-4 ${className}`}
+      className={`flex flex-col items-center justify-center p-8 text-center bg-white dark:bg-[#142924] rounded-lg border border-dashed border-slate-300 dark:border-[#1E3B33] my-4 ${className}`}
     >
-      <div className="w-12 h-12 rounded-2xl bg-teal-50 text-teal-700 flex items-center justify-center mb-3 shadow-inner">
-        <Icon className="w-6 h-6 text-teal-700" aria-hidden="true" />
-      </div>
-      <h4 className="text-sm font-extrabold text-[#0b3c34] mb-1">{title}</h4>
-      <p className="text-xs text-slate-500 max-w-sm mb-4 leading-relaxed font-medium">{description}</p>
+      <Icon className="w-6 h-6 text-slate-500 dark:text-[#9FB3AC] mb-2.5" aria-hidden="true" />
+      <h4 className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED] mb-1">{title}</h4>
+      <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] max-w-sm mb-4 leading-relaxed">{description}</p>
       {action && (
         <button
           type="button"
           onClick={action.onClick}
-          className="px-4 py-2 text-xs font-bold text-teal-900 bg-teal-100 hover:bg-teal-200 rounded-xl transition-all shadow-xs active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+          className="px-4 py-2 text-[13px] font-semibold text-slate-900 dark:text-[#E7F0ED] bg-slate-100 dark:bg-[#18322C] hover:bg-slate-200 dark:hover:bg-[#1E3B33] border border-slate-200 dark:border-[#1E3B33] rounded-md transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary"
         >
           {action.label}
         </button>

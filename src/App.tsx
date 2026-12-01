@@ -46,7 +46,8 @@ import {
   HeartPulse,
   ShieldAlert,
   Pause,
-  Play
+  Play,
+  Settings
 } from 'lucide-react';
 import { createVipMatcher } from './logic/vip';
 import { VipBadge } from './components/ui/VipBadge';
@@ -66,9 +67,10 @@ import {
   XAxis, 
   YAxis, 
   CartesianGrid, 
-  Tooltip, 
-  ResponsiveContainer, 
+  Tooltip,
+  ResponsiveContainer,
   Cell,
+  LabelList,
   PieChart,
   Pie
 } from 'recharts';
@@ -146,8 +148,8 @@ const AutoFetchCountdownBadge = React.memo(function AutoFetchCountdownBadge({ ra
   if (rate !== '30m') return null;
 
   return (
-    <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-50 text-emerald-800 border border-emerald-200/80 rounded-xl text-xs font-bold font-mono" title="Time remaining until next 30m fetch">
-      <Clock className="h-3 w-3 text-emerald-600" />
+    <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-100 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium font-mono tabular-nums" title="Time remaining until next 30m fetch">
+      <Clock className="h-3.5 w-3.5 text-brand-primary" />
       <span>
         {Math.floor(countdown / 60)}:{(countdown % 60).toString().padStart(2, '0')}
       </span>
@@ -156,15 +158,58 @@ const AutoFetchCountdownBadge = React.memo(function AutoFetchCountdownBadge({ ra
 });
 
 const ViewLoadingFallback = () => (
-  <div className="flex flex-col items-center justify-center min-h-[300px] p-8 text-slate-500 gap-3" role="status" aria-live="polite">
-    <RefreshCw className="w-7 h-7 animate-spin text-brand-primary" />
-    <span className="text-xs font-bold uppercase tracking-wider font-mono text-slate-600">Loading module...</span>
+  <div className="flex flex-col items-center justify-center min-h-[300px] p-8 text-slate-600 dark:text-[#9FB3AC] gap-3" role="status" aria-live="polite">
+    <RefreshCw className="w-6 h-6 animate-spin text-brand-primary" />
+    <span className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Loading module...</span>
   </div>
 );
 
 type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance';
 type MohanadSubTab = 'downloads' | 'inputs' | 'transfers';
 type PaymentFilter = 'all' | 'cash' | 'insured' | 'vip';
+
+const VIEW_META: Record<View, { title: string; subtitle: string }> = {
+  dashboard: {
+    title: 'Dashboard',
+    subtitle: 'Current bed census, operating room list, outpatient clinics, and procedure schedules.',
+  },
+  patients: {
+    title: 'Patient Registry',
+    subtitle: 'Active inpatients grouped by ward with room, payer, attending physician, and admission date.',
+  },
+  'medical-director': {
+    title: 'Medical Director & Inpatient Manager',
+    subtitle: 'Combined inpatient workbooks and structured SBAR medical plans.',
+  },
+  'duty-manager': {
+    title: 'Duty Manager',
+    subtitle: 'Shift handover occupancy workbooks and SBAR medical plans.',
+  },
+  approvals: {
+    title: 'Approvals',
+    subtitle: 'Inpatient insurance approval requests, rejections, and post-admission updates.',
+  },
+  'mohanad-sheets': {
+    title: "Mohanad's Sheets",
+    subtitle: 'Hospital Excel workbooks, VIP and discharge matchers, and room transfer records.',
+  },
+  'occupancy-history': {
+    title: 'Occupancy History',
+    subtitle: 'Daily occupancy snapshots archived at 11:59 PM Cairo time for the past 30 days.',
+  },
+  'or-history': {
+    title: 'OR Dashboard History',
+    subtitle: 'Daily operating room schedules and case snapshots saved by date.',
+  },
+  'audit-logs': {
+    title: 'User Login Audit Logs',
+    subtitle: 'Recent Google sign-in sessions recorded for this workspace.',
+  },
+  maintenance: {
+    title: 'Automated Sync',
+    subtitle: 'Background sync runner status, database parity checks, and manual sync controls.',
+  },
+};
 
 export function getCairoDateString(): string {
   try {
@@ -571,8 +616,40 @@ export default function App() {
   const [dialysisCount, setDialysisCount] = useState<number>(0);
   const [dialysisRows, setDialysisRows] = useState<any[]>([]);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
+  const [isSettingsMenuOpen, setIsSettingsMenuOpen] = useState(false);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 640 : false
+  );
   const [selectedPatient, setSelectedPatient] = useState<PatientRow | null>(null);
   const [zoneFilter, setZoneFilter] = useState<string>('all');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const onChange = (e: MediaQueryListEvent) => setIsMobileViewport(e.matches);
+    setIsMobileViewport(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isSettingsMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (settingsMenuRef.current && !settingsMenuRef.current.contains(e.target as Node)) {
+        setIsSettingsMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsSettingsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [isSettingsMenuOpen]);
   const [emptyRoomCategoryFilter, setEmptyRoomCategoryFilter] = useState<string>('all');
   const [reportsSearchQuery, setReportsSearchQuery] = useState('');
 
@@ -3033,84 +3110,69 @@ export default function App() {
       { id: 'act-sync', label: 'Sync Now with Database', category: 'Action', keywords: 'refresh reload', icon: <RefreshCw className="w-4 h-4" />, onSelect: () => { fetchData({ force: true }); setOccupancyHistoryRefreshKey(k => k + 1); } },
       { id: 'act-copy-vip', label: 'Copy Formatted VIP Cases', category: 'Action', icon: <Crown className="w-4 h-4" />, onSelect: handleCopyFormattedVips },
       { id: 'act-copy-alos', label: 'Copy Exceeding ALOS Patients', category: 'Action', icon: <Copy className="w-4 h-4" />, onSelect: copyExceedingALOSPatients },
-      { id: 'rep-combined-ref', label: 'Download Refined Combined Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadRefinedCombinedReport },
-      { id: 'rep-occ-ref', label: 'Download Refined Occupancy Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadGridOccupancyReport },
+      { id: 'rep-combined-ref', label: 'Download Combined Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadRefinedCombinedReport },
+      { id: 'rep-occ-ref', label: 'Download Occupancy Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadGridOccupancyReport },
       { id: 'rep-alos', label: 'Download Exceeding ALOS Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadExceedingALOSReport },
       { id: 'rep-transfers', label: 'Download Patient Transfers Sheet', category: 'Report', icon: <FileSpreadsheet className="w-4 h-4" />, onSelect: downloadTransfersReport },
-      { id: 'rep-whatsapp-img', label: 'Send Refined Combined Images to WhatsApp', category: 'Report', icon: <Send className="w-4 h-4" />, onSelect: handleSendRefinedCombinedToWhatsApp },
+      { id: 'rep-whatsapp-img', label: 'Send Combined Images to WhatsApp', category: 'Report', icon: <Send className="w-4 h-4" />, onSelect: handleSendRefinedCombinedToWhatsApp },
     ],
     [handleCopyFormattedVips, copyExceedingALOSPatients]
   );
 
   if (!isAuthenticated) {
     return (
-      <div 
-        className={`w-full min-h-screen flex items-center justify-center p-6 relative transition-colors duration-300 ${
-          isDark ? 'bg-[#081210] text-slate-100' : 'bg-slate-100 text-slate-900'
+      <div
+        className={`w-full min-h-dvh flex items-center justify-center p-6 relative overflow-hidden transition-colors duration-200 ${
+          isDark ? 'bg-[#0F201C] text-[#E7F0ED]' : 'bg-[#F6F8F7] text-slate-900'
         }`}
-        style={{
-          backgroundImage: isDark
-            ? `linear-gradient(135deg, rgba(6,17,15,0.94) 0%, rgba(10,24,21,0.96) 60%, rgba(4,31,26,0.94) 100%), url('${hasHeaderBg ? `/api/header-background?t=${bgTimestamp}` : '/header_bg.webp'}')`
-            : `linear-gradient(135deg, rgba(228,242,240,0.85) 0%, rgba(241,245,249,0.85) 60%, rgba(204,251,241,0.85) 100%), url('${hasHeaderBg ? `/api/header-background?t=${bgTimestamp}` : '/header_bg.webp'}')`,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          backgroundRepeat: 'no-repeat',
-        }}
       >
+        <img
+          src="/elite_logo_transparent.png"
+          alt=""
+          aria-hidden="true"
+          className="pointer-events-none select-none fixed bottom-6 right-6 w-56 h-auto opacity-[0.05] z-0"
+        />
         <div className="absolute top-4 right-4 z-20">
           <SolarThemeToggle />
         </div>
-        <div className="absolute inset-0 bg-white/20 dark:bg-black/40 backdrop-blur-sm pointer-events-none z-0"></div>
-        <motion.div 
-          initial={{ opacity: 0, scale: 0.95 }}
-          animate={{ opacity: 1, scale: 1 }}
-          className="max-w-md w-full bg-white/95 dark:bg-[#0f1d1a]/95 backdrop-blur-md p-10 rounded-3xl shadow-2xl border border-white/60 dark:border-emerald-500/20 text-center relative z-10 shadow-emerald-950/5 dark:text-slate-100"
-        >
-          <div className="flex justify-center mb-8">
-            <div className="w-[76px] h-[76px] bg-white border border-teal-100/80 rounded-2xl shadow-md p-2 flex items-center justify-center overflow-hidden">
-              {logoLoadFailed ? (
-                <div className="flex flex-col items-center justify-center text-center">
-                  <svg viewBox="0 0 100 100" className="w-10 h-10 text-brand-primary opacity-90">
-                    <path fill="currentColor" d="M50,15 C42,25 32,35 20,40 C32,45 40,55 45,72 C48,55 56,45 68,40 C56,35 48,25 50,15 Z" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
-                  </svg>
-                  <span className="text-[10px] uppercase font-black tracking-widest text-brand-primary font-mono leading-none mt-1">ELITE</span>
-                </div>
-              ) : (
-                <img 
-                  src={useAlternativeLogo ? `/elite_logo.png` : `/elite_logo_transparent.png`} 
-                  alt="Elite Logo" 
-                  className="w-full h-full object-contain"
-                  referrerPolicy="no-referrer"
-                  onError={() => {
-                    if (!useAlternativeLogo) {
-                      setUseAlternativeLogo(true);
-                    } else {
-                      setLogoLoadFailed(true);
-                    }
-                  }}
-                />
-              )}
-            </div>
+        <div className="max-w-md w-full bg-white dark:bg-[#142924] p-8 sm:p-9 rounded-lg border border-slate-200 dark:border-[#1E3B33] text-center relative z-10 text-slate-900 dark:text-[#E7F0ED]">
+          <div className="flex items-center justify-center gap-[10px] mb-6">
+            {logoLoadFailed ? (
+              <svg viewBox="0 0 100 100" className="h-9 w-auto text-brand-primary" aria-hidden="true">
+                <path fill="currentColor" d="M50,15 C42,25 32,35 20,40 C32,45 40,55 45,72 C48,55 56,45 68,40 C56,35 48,25 50,15 Z" />
+              </svg>
+            ) : (
+              <img
+                src="/elite_logo_transparent.png"
+                alt="Elite Hospital"
+                className="h-10 w-auto object-contain shrink-0"
+                referrerPolicy="no-referrer"
+                onError={() => setLogoLoadFailed(true)}
+              />
+            )}
           </div>
-          <h1 className="text-2xl font-extrabold mb-3 tracking-tight text-brand-primary">Mohanad's Elite Unified Dashboard</h1>
-          <p className="text-slate-600 text-xs mb-6 leading-relaxed font-semibold">
-            Please sign in to access your administrative hospital workspace.
+          <h1 className="text-xl font-semibold mb-2 text-slate-900 dark:text-[#E7F0ED]">
+            Elite Hospital Occupancy Manager
+          </h1>
+          <p className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mb-6 leading-relaxed">
+            Sign in to access your hospital occupancy workspace.
           </p>
 
           {authError && (
-            <div className="mb-6 p-4 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl text-left leading-relaxed font-medium shadow-sm flex flex-col gap-2">
-              <div className="flex items-center gap-2 font-bold text-amber-800">
-                <svg className="w-4 h-4 shrink-0" fill="currentColor" viewBox="0 0 20 20">
+            <div className="mb-6 p-4 bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/40 text-amber-900 dark:text-[#FCD34D] text-[13px] rounded-lg text-left leading-relaxed flex flex-col gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <svg className="w-4 h-4 shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
                   <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
                 </svg>
-                Sign-In Window Problem
+                Sign-in window problem
               </div>
               <p>{authError}</p>
-              <div className="mt-1 flex items-center justify-between gap-3 border-t border-amber-200/60 pt-2 text-[10px] text-amber-700/80 font-bold uppercase tracking-wider font-mono">
+              <div className="mt-1 flex items-center justify-between gap-3 border-t border-amber-300/60 dark:border-amber-500/30 pt-2 text-[13px]">
                 <span>Iframe sandbox helper</span>
-                <button 
+                <button
+                  type="button"
                   onClick={() => setAuthError(null)}
-                  className="bg-amber-100 hover:bg-amber-200 px-2 py-0.5 rounded text-amber-900 normal-case font-mono transition-colors"
+                  className="bg-white dark:bg-[#0F201C] border border-amber-300 dark:border-amber-500/40 px-2.5 py-1 rounded-md text-[13px] font-medium cursor-pointer"
                 >
                   Dismiss
                 </button>
@@ -3118,15 +3180,16 @@ export default function App() {
             </div>
           )}
 
-          <button 
+          <button
+            type="button"
             onClick={handleLogin}
             disabled={loading}
-            className="w-full py-4 bg-brand-primary hover:bg-brand-hover text-white rounded-xl font-extrabold flex items-center justify-center gap-3 transition-all hover:shadow-lg hover:shadow-teal-900/10 active:scale-95 disabled:opacity-50 shadow-md text-sm cursor-pointer"
+            className="w-full py-3 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] rounded-md font-semibold flex items-center justify-center gap-2.5 transition-colors disabled:opacity-50 text-[14px] cursor-pointer"
           >
             {loading ? (
-              <RefreshCw className="w-5 h-5 animate-spin text-emerald-400" />
+              <RefreshCw className="w-4 h-4 animate-spin" />
             ) : (
-              <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="Google" className="w-5 h-5 bg-white p-0.5 rounded-full" />
+              <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="Google" className="w-4 h-4 bg-white keep-white p-0.5 rounded-sm" />
             )}
             Sign in with Gmail
           </button>
@@ -3145,105 +3208,92 @@ export default function App() {
                 sessionStorage.setItem('elite_auth_session_logged', 'admin-mohanad');
                 checkDataStatus();
               }}
-              className="w-full mt-3 py-2.5 px-4 bg-slate-100 hover:bg-slate-200/80 text-slate-700 border border-slate-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              className="w-full mt-3 py-2.5 px-4 bg-slate-100 dark:bg-[#0F201C] hover:bg-slate-200 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium transition-colors cursor-pointer"
             >
               Local Preview Sign-In (localhost only)
             </button>
           )}
 
-          <div className="mt-8 pt-8 border-t border-slate-200/50 text-[10px] text-brand-primary/70 font-bold uppercase tracking-widest font-mono">
-            Elite Hospital Management Systems
-          </div>
-        </motion.div>
+          <footer className="mt-7 pt-5 border-t border-slate-200 dark:border-[#1E3B33] text-[12px] text-slate-600 dark:text-[#9FB3AC]">
+            All rights reserved to Dr. Mohand El Ma'moun - Duty manager
+          </footer>
+        </div>
       </div>
     );
   }
 
   if (!isDataLoaded) {
     return (
-      <div 
-        className="w-full min-h-screen flex items-center justify-center p-6 relative"
-        style={{
-          backgroundImage: `url('${hasHeaderBg ? `/api/header-background?t=${bgTimestamp}` : '/header_bg.webp'}'), linear-gradient(135deg, #e4f2f0 0%, #f1f5f9 60%, #ccfbf1 100%)`,
-          backgroundSize: 'cover',
-          backgroundPosition: 'center',
-          backgroundRepeat: 'no-repeat',
-        }}
+      <div
+        className={`w-full min-h-dvh flex items-center justify-center p-6 relative overflow-hidden ${
+          isDark ? 'bg-[#0F201C] text-[#E7F0ED]' : 'bg-[#F6F8F7] text-slate-900'
+        }`}
       >
-        <div className="absolute inset-0 bg-white/20 backdrop-blur-sm pointer-events-none z-0"></div>
-        <motion.div 
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="max-w-md w-full bg-white/95 backdrop-blur-md p-10 rounded-3xl shadow-2xl border border-white/60 text-center relative z-10 shadow-emerald-950/5"
-        >
-          <div className="flex justify-center mb-8">
-            <div className="w-[76px] h-[76px] bg-white border border-teal-100/80 rounded-2xl shadow-md p-2 flex items-center justify-center overflow-hidden">
-              {logoLoadFailed ? (
-                <div className="flex flex-col items-center justify-center text-center">
-                  <svg viewBox="0 0 100 100" className="w-10 h-10 text-brand-primary opacity-90">
-                    <path fill="currentColor" d="M50,15 C42,25 32,35 20,40 C32,45 40,55 45,72 C48,55 56,45 68,40 C56,35 48,25 50,15 Z" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
-                  </svg>
-                  <span className="text-[10px] uppercase font-black tracking-widest text-brand-primary font-mono leading-none mt-1">ELITE</span>
-                </div>
-              ) : (
-                <img 
-                  src={useAlternativeLogo ? `/elite_logo.png` : `/elite_logo_transparent.png`} 
-                  alt="Elite Logo" 
-                  className="w-full h-full object-contain"
-                  referrerPolicy="no-referrer"
-                  onError={() => {
-                    if (!useAlternativeLogo) {
-                      setUseAlternativeLogo(true);
-                    } else {
-                      setLogoLoadFailed(true);
-                    }
-                  }}
-                />
-              )}
-            </div>
+        <img
+          src="/elite_logo_transparent.png"
+          alt=""
+          aria-hidden="true"
+          className="pointer-events-none select-none fixed bottom-6 right-6 w-56 h-auto opacity-[0.05] z-0"
+        />
+        <div className="max-w-md w-full bg-white dark:bg-[#142924] p-8 sm:p-9 rounded-lg border border-slate-200 dark:border-[#1E3B33] text-center relative z-10">
+          <div className="flex justify-center mb-6">
+            {logoLoadFailed ? (
+              <svg viewBox="0 0 100 100" className="h-9 w-auto text-brand-primary" aria-hidden="true">
+                <path fill="currentColor" d="M50,15 C42,25 32,35 20,40 C32,45 40,55 45,72 C48,55 56,45 68,40 C56,35 48,25 50,15 Z" />
+              </svg>
+            ) : (
+              <img
+                src="/elite_logo_transparent.png"
+                alt="Elite Hospital"
+                className="h-10 w-auto object-contain"
+                referrerPolicy="no-referrer"
+                onError={() => setLogoLoadFailed(true)}
+              />
+            )}
           </div>
-          <h1 className="text-2xl font-extrabold mb-8 tracking-tight text-brand-primary">Mohanad's Elite Unified Dashboard</h1>
-          
+          <h1 className="text-xl font-semibold mb-6 text-slate-900 dark:text-[#E7F0ED]">
+            Elite Hospital Occupancy Manager
+          </h1>
+
           <label className="block group cursor-pointer">
-            <div className={`w-full py-12 px-6 border-2 border-dashed rounded-2xl transition-all flex flex-col items-center justify-center gap-4 ${
-              loading 
-                ? 'bg-teal-50/50 border-teal-300' 
-                : 'bg-white border-teal-200/80 group-hover:border-brand-primary group-hover:bg-teal-50/20 shadow-inner'
+            <div className={`w-full py-10 px-6 border border-dashed rounded-lg transition-colors flex flex-col items-center justify-center gap-3 ${
+              loading
+                ? 'bg-slate-50 dark:bg-[#0F201C] border-brand-primary'
+                : 'bg-slate-50 dark:bg-[#0F201C] border-slate-300 dark:border-[#1E3B33] group-hover:border-brand-primary'
             }`}>
               {loading ? (
-                <RefreshCw className="w-10 h-10 text-brand-primary animate-spin" />
+                <RefreshCw className="w-8 h-8 text-brand-primary animate-spin" />
               ) : (
                 <>
-                  <div className="w-12 h-12 bg-teal-50 text-brand-primary rounded-full flex items-center justify-center border border-teal-100">
-                    <Download className="w-6 h-6" />
-                  </div>
+                  <Upload className="w-6 h-6 text-slate-600 dark:text-[#9FB3AC]" />
                   <div className="text-center">
-                    <span className="block text-sm font-extrabold text-slate-850">Select Recent Unified Sheet</span>
-                    <span className="block text-xs text-slate-400 italic mt-1 font-semibold">.xlsx, .xls, .csv supported</span>
+                    <span className="block text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Select unified sheet</span>
+                    <span className="block text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">.xlsx .xls .csv</span>
                   </div>
                 </>
               )}
             </div>
-            <input 
-              type="file" 
-              accept=".xlsx,.xls,.csv" 
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv"
               aria-label="Upload unified occupancy spreadsheet (.xlsx, .xls, .csv)"
-              className="hidden" 
+              className="hidden"
               onChange={handleFileUpload}
               disabled={loading}
             />
           </label>
 
-          <div className="mt-10 pt-8 border-t border-slate-200/50 flex flex-col items-center gap-6">
-            <button 
+          <div className="mt-8 pt-6 border-t border-slate-200 dark:border-[#1E3B33] flex flex-col items-center gap-4">
+            <button
+              type="button"
               onClick={handleLogout}
-              className="flex items-center gap-2 text-xs font-bold text-slate-400 hover:text-red-600 transition-colors uppercase tracking-widest font-mono"
+              className="flex items-center gap-2 text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] hover:text-red-600 dark:hover:text-[#FCA5A5] transition-colors cursor-pointer"
             >
-              <LogOut className="w-3 h-3" />
-              Sign Out
+              <LogOut className="w-4 h-4" />
+              Sign out
             </button>
           </div>
-        </motion.div>
+        </div>
       </div>
     );
   }
@@ -3256,18 +3306,18 @@ export default function App() {
       };
 
       return (
-        <div className="flex flex-col gap-6 h-full">
+        <div className="flex flex-col gap-3.5 h-full">
           <div>
-            <h3 className="text-[10px] font-extrabold text-brand-primary/70 uppercase tracking-widest mb-3 px-3">Main View</h3>
-            <nav className="space-y-1.5">
-              <NavItem 
-                active={currentView === 'dashboard'} 
+            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Main view</h3>
+            <nav className="space-y-0.5">
+              <NavItem
+                active={currentView === 'dashboard'}
                 onClick={() => handleNav('dashboard')}
                 icon={<LayoutDashboard />}
                 label="Dashboard"
               />
-              <NavItem 
-                active={currentView === 'patients'} 
+              <NavItem
+                active={currentView === 'patients'}
                 onClick={() => handleNav('patients')}
                 icon={<Users />}
                 label="Patient Registry"
@@ -3275,17 +3325,17 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="pt-2 border-t border-white/10">
-            <h3 className="text-[10px] font-extrabold text-brand-primary/70 uppercase tracking-widest mb-3 px-3">Management</h3>
-            <nav className="space-y-1.5">
-              <NavItem 
-                active={currentView === 'medical-director'} 
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Management</h3>
+            <nav className="space-y-0.5">
+              <NavItem
+                active={currentView === 'medical-director'}
                 onClick={() => handleNav('medical-director')}
                 icon={<ShieldCheck />}
-                label="Medical Director & Inpatient manager"
+                label="Medical Director & Inpatient Manager"
               />
-              <NavItem 
-                active={currentView === 'duty-manager'} 
+              <NavItem
+                active={currentView === 'duty-manager'}
                 onClick={() => handleNav('duty-manager')}
                 icon={<Clock />}
                 label="Duty Manager"
@@ -3298,173 +3348,173 @@ export default function App() {
                 badge={
                   approvalsData?.summary?.patientsWithBottlenecks
                     ? `${approvalsData.summary.patientsWithBottlenecks}`
-                    : 'LIVE'
+                    : undefined
                 }
               />
-              <NavItem 
-                active={currentView === 'mohanad-sheets'} 
+              <NavItem
+                active={currentView === 'mohanad-sheets'}
                 onClick={() => handleNav('mohanad-sheets', () => setMohanadSubTab('downloads'))}
                 icon={<FileSpreadsheet />}
                 label="Mohanad's Sheets"
-                highlighted={user?.email?.toLowerCase() === 'mohanad.md07@gmail.com'}
               />
             </nav>
           </div>
 
-          <div className="pt-2 border-t border-white/10">
-            <h3 className="text-[10px] font-extrabold text-brand-primary/70 uppercase tracking-widest mb-3 px-3">History & Archives</h3>
-            <nav className="space-y-1.5">
-              <NavItem 
-                active={currentView === 'occupancy-history'} 
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">History &amp; archives</h3>
+            <nav className="space-y-0.5">
+              <NavItem
+                active={currentView === 'occupancy-history'}
                 onClick={() => handleNav('occupancy-history')}
                 icon={<Calendar />}
                 label="Occupancy History"
-                badge="11:59 PM"
               />
-              <NavItem 
-                active={currentView === 'or-history'} 
+              <NavItem
+                active={currentView === 'or-history'}
                 onClick={() => handleNav('or-history')}
                 icon={<Activity />}
                 label="OR Dashboard History"
-                badge="OR"
               />
             </nav>
           </div>
 
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Upload data</h3>
+            <div className="space-y-1.5">
+              <label className={`w-full flex items-center gap-2.5 px-2.5 py-2 bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-slate-600 dark:text-[#9FB3AC] shrink-0" /> : <Upload className="w-4 h-4 text-slate-600 dark:text-[#9FB3AC] shrink-0" />}
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div className="text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED]">Unified sheet</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">.xlsx .xls .csv</div>
+                </div>
+                <input
+                  type="file"
+                  className="hidden"
+                  accept=".xlsx, .xls, .csv"
+                  aria-label="Upload recent unified occupancy spreadsheet (.xlsx, .xls, .csv)"
+                  onChange={(e) => {
+                    handleFileUpload(e);
+                    if (onItemSelect) onItemSelect();
+                  }}
+                  disabled={loading}
+                />
+              </label>
+              <label className={`w-full flex items-center gap-2.5 px-2.5 py-2 bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-slate-600 dark:text-[#9FB3AC] shrink-0" /> : <Upload className="w-4 h-4 text-slate-600 dark:text-[#9FB3AC] shrink-0" />}
+                <div className="min-w-0 flex-1 leading-tight">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED]">OR list upload</span>
+                    {hasORList && (
+                      <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums shrink-0">
+                        {orListCount} cases
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">.xlsx .xls .csv</div>
+                </div>
+                <input
+                  type="file"
+                  className="hidden"
+                  accept=".xlsx, .xls, .csv"
+                  aria-label="Upload operating room schedule spreadsheet (.xlsx, .xls, .csv)"
+                  onChange={(e) => {
+                    handleORListUpload(e);
+                    if (onItemSelect) onItemSelect();
+                  }}
+                  disabled={loading}
+                />
+              </label>
+            </div>
+          </div>
+
           {user?.email?.toLowerCase() === 'mohanad.md07@gmail.com' && (
-            <div className="pt-2 border-t border-white/10">
-              <h3 className="text-[10px] font-extrabold text-brand-primary/70 uppercase tracking-widest mb-3 px-3">Support</h3>
-              <nav className="space-y-1.5">
-                <NavItem 
-                  active={currentView === 'audit-logs'} 
+            <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
+              <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Support</h3>
+              <nav className="space-y-0.5">
+                <NavItem
+                  active={currentView === 'audit-logs'}
                   onClick={() => handleNav('audit-logs')}
                   icon={<Clock />}
                   label="User Login Audit Logs"
-                  highlighted={true}
                 />
-                <NavItem 
-                  active={currentView === 'maintenance'} 
+                <NavItem
+                  active={currentView === 'maintenance'}
                   onClick={() => handleNav('maintenance')}
                   icon={<Activity />}
-                  label="Automated Sync Script Status"
-                  badge="SYNC"
-                  highlighted={true}
+                  label="Automated Sync"
                 />
               </nav>
             </div>
           )}
 
-          <div className="pt-3 border-t border-slate-200/80 dark:border-emerald-500/15">
-             <h3 className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest mb-2.5 px-3">Data Sync</h3>
-             <div className="space-y-2">
-                <label className={`w-full min-h-[38px] flex items-center gap-2.5 px-3 py-2 bg-white dark:bg-[#0f201c] hover:bg-slate-50 dark:hover:bg-[#142924] border border-slate-200 dark:border-emerald-500/20 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer active:scale-[0.98]'}`}>
-                  {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-600" /> : <Database className="w-3.5 h-3.5 text-teal-600 dark:text-emerald-400" />}
-                  <span className="truncate">Unified Sheet</span>
-                  <input 
-                    type="file" 
-                    className="hidden" 
-                    accept=".xlsx, .xls, .csv" 
-                    aria-label="Upload recent unified occupancy spreadsheet (.xlsx, .xls, .csv)"
-                    onChange={(e) => {
-                      handleFileUpload(e);
-                      if (onItemSelect) onItemSelect();
-                    }} 
-                    disabled={loading}
-                  />
-                </label>
-                <label className={`w-full min-h-[38px] flex items-center gap-2.5 px-3 py-2 bg-white dark:bg-[#0f201c] hover:bg-slate-50 dark:hover:bg-[#142924] border border-slate-200 dark:border-emerald-500/20 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer active:scale-[0.98]'}`}>
-                  {loading ? <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600" /> : <Upload className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />}
-                  <span className="truncate">OR List Upload</span>
-                  {hasORList && <span className="ml-auto text-[10px] bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 px-1.5 py-0.5 rounded font-mono font-bold">{orListCount}</span>}
-                  <input 
-                    type="file" 
-                    className="hidden" 
-                    accept=".xlsx, .xls, .csv" 
-                    aria-label="Upload operating room schedule spreadsheet (.xlsx, .xls, .csv)"
-                    onChange={(e) => {
-                      handleORListUpload(e);
-                      if (onItemSelect) onItemSelect();
-                    }} 
-                    disabled={loading}
-                  />
-                </label>
-             </div>
-          </div>
-
-          <div>
-            <h3 className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-widest mb-2.5 px-3">Configuration</h3>
+          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Configuration</h3>
             <div className="space-y-2">
-              <div className="p-3 bg-slate-50 dark:bg-[#142924] border border-slate-200/80 dark:border-emerald-500/15 rounded-xl">
-                <p className="text-[9px] font-bold text-slate-400 dark:text-slate-500 mb-1 uppercase tracking-wider">EXCLUSION KEYWORDS</p>
-                <p className="text-[11px] font-mono leading-tight text-slate-600 dark:text-slate-300">homecare, dialysis, wellbaby...</p>
+              <div className="p-2.5 bg-slate-50 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-md">
+                <p className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mb-0.5">Exclusion keywords</p>
+                <p className="text-[13px] font-mono leading-snug text-slate-800 dark:text-[#E7F0ED]">homecare, dialysis, wellbaby...</p>
               </div>
-              <div className="p-3 bg-slate-50 dark:bg-[#142924] border border-slate-200/80 dark:border-emerald-500/15 rounded-xl">
-                <p className="text-[9px] font-bold text-slate-400 dark:text-slate-500 mb-1 uppercase tracking-wider">SYNC STATUS</p>
-                <div className="flex items-center gap-2">
-                  <div className="w-2 h-2 rounded-full bg-emerald-500"></div>
-                  <span className="text-[11px] font-mono text-slate-700 dark:text-emerald-300 font-semibold">Live Connection</span>
-                </div>
+              <div className="p-2.5 bg-slate-50 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-md flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-[#10B981] shrink-0"></div>
+                <span className="text-[13px] text-slate-800 dark:text-[#E7F0ED] font-medium">
+                  {realtimeConnected ? 'Sync status: live' : 'Sync status: polling'}
+                </span>
               </div>
             </div>
           </div>
-
         </div>
       );
     };
 
     return (
-      <div 
-        className={`w-full max-w-full min-h-dvh flex flex-col font-sans transition-colors duration-200 overflow-x-hidden relative ${
-          isDark ? 'bg-[#07110f] text-slate-100' : 'bg-[#f4f6f8] text-slate-900'
+      <div
+        className={`w-full max-w-full min-h-dvh flex flex-col font-sans transition-colors duration-150 overflow-x-hidden relative ${
+          isDark ? 'bg-[#0F201C] text-[#E7F0ED]' : 'bg-[#F6F8F7] text-slate-900'
         }`}
       >
         {/* Top Navigation Bar */}
-        <header className="h-16 bg-white dark:bg-[#0b1815] border-b border-slate-200/90 dark:border-emerald-500/20 flex items-center justify-between gap-2 px-3 sm:px-6 shrink-0 z-20 relative w-full max-w-full">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
-            <button 
+        <header className="h-14 bg-white dark:bg-[#0F201C] border-b border-slate-200 dark:border-[#1E3B33] flex items-center justify-between gap-2 px-3 sm:px-5 shrink-0 z-20 relative w-full max-w-full">
+          <div className="flex items-center gap-[10px] min-w-0 flex-1">
+            <button
               type="button"
               onClick={() => setIsMobileMenuOpen(true)}
-              className="lg:hidden p-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-brand-primary dark:text-emerald-400 hover:bg-slate-100 dark:hover:bg-emerald-950/50 rounded-xl transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 cursor-pointer"
+              className="lg:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-700 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#142924] rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
               aria-label="Open navigation menu"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="w-10 h-10 bg-white dark:bg-[#142924] border border-slate-200 dark:border-emerald-500/25 rounded-xl p-1.5 flex items-center justify-center overflow-hidden shrink-0">
-              <img 
-                alt="Elite Logo" 
-                className="w-full h-full object-contain" 
-                referrerPolicy="no-referrer" 
-                src="/elite_logo.png" 
-              />
-            </div>
+            <img
+              alt="Elite Hospital"
+              className="h-7 w-auto object-contain shrink-0"
+              referrerPolicy="no-referrer"
+              src="/elite_logo_transparent.png"
+            />
             <div className="min-w-0 flex-1">
-              <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate max-w-[135px] sm:max-w-none">
-                Elite Hospital Occupancy Manager
+              <h1 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap leading-none">
+                <span className="sm:hidden">Elite Occupancy</span>
+                <span className="hidden sm:inline">Elite Hospital Occupancy Manager</span>
               </h1>
-              <p className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 font-medium leading-none mt-0.5 truncate">
-                All rights reserved to Dr. Mohand El Ma'moun - Duty manager
-              </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-[#142924] hover:bg-slate-200/70 dark:hover:bg-emerald-950/70 border border-slate-200/80 dark:border-emerald-500/20 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
-              title="Quick Search & Command Palette (Cmd+K)"
+              className="hidden md:flex items-center gap-2 px-3 py-1.5 min-h-[38px] rounded-md bg-slate-50 dark:bg-[#142924] hover:bg-slate-100 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium text-slate-700 dark:text-[#9FB3AC] transition-colors cursor-pointer"
+              title="Quick search (Cmd+K)"
             >
-              <Search className="w-3.5 h-3.5 text-slate-400" />
+              <Search className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC]" />
               <span>Quick search...</span>
-              <kbd className="ml-2 px-1.5 py-0.5 text-[10px] font-mono font-bold bg-white dark:bg-[#0b1815] text-slate-500 dark:text-slate-300 rounded border border-slate-200 dark:border-emerald-500/20 flex items-center gap-0.5">
-                <Command className="w-2.5 h-2.5" />K
+              <kbd className="ml-1.5 px-1.5 py-0.5 text-[13px] font-mono bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] rounded border border-slate-200 dark:border-[#1E3B33] flex items-center gap-0.5 leading-none">
+                <Command className="w-3 h-3" />K
               </kbd>
             </button>
 
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="md:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl bg-slate-100 dark:bg-[#142924] text-slate-600 dark:text-slate-300 cursor-pointer"
+              className="hidden sm:flex md:hidden p-2 min-w-[38px] min-h-[38px] items-center justify-center rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-700 dark:text-[#E7F0ED] cursor-pointer"
               aria-label="Open quick search"
             >
               <Search className="w-4 h-4" />
@@ -3472,9 +3522,61 @@ export default function App() {
 
             <SolarThemeToggle />
 
+            {/* Settings Menu (contains destructive Reset data behind confirm dialog) */}
+            <div className="relative" ref={settingsMenuRef}>
+              <button
+                type="button"
+                onClick={() => setIsSettingsMenuOpen((prev) => !prev)}
+                aria-expanded={isSettingsMenuOpen}
+                aria-haspopup="menu"
+                aria-label="Settings"
+                title="Settings"
+                className="p-2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-700 dark:text-[#E7F0ED] hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+              {isSettingsMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Workspace settings"
+                  className="absolute right-0 mt-2 w-60 rounded-lg bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] p-1.5 z-50"
+                >
+                  <div className="px-2.5 py-1.5 text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] border-b border-slate-200 dark:border-[#1E3B33] mb-1">
+                    Data management
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={loading}
+                    onClick={() => {
+                      setIsSettingsMenuOpen(false);
+                      handleOpenResetModal('occupancy');
+                    }}
+                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] font-medium text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <span>Reset today's data</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={loading || !!processing}
+                    onClick={() => {
+                      setIsSettingsMenuOpen(false);
+                      handleOpenResetModal('or');
+                    }}
+                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] font-medium text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <span>Reset OR list data</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
             <div className="hidden xl:flex flex-col items-end text-right pl-1">
-              <span className="text-xs font-bold text-slate-800 dark:text-emerald-400 uppercase tracking-wider">MOHANAD M.D.</span>
-              <span className="text-[10px] font-mono font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="text-[13px] font-semibold text-slate-900 dark:text-[#E7F0ED] leading-tight">Mohanad M.D.</span>
+              <span className="text-[13px] font-mono text-slate-600 dark:text-[#9FB3AC] tabular-nums leading-tight">
                 {(() => {
                   const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
                   return `${now.getDate()}-${now.getMonth() + 1}-${now.getFullYear()}`;
@@ -3482,18 +3584,18 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:pl-2.5 sm:border-l sm:border-slate-200 dark:sm:border-emerald-500/20">
-              <button 
-                 type="button"
-                 onClick={handleLogout}
-                 className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-400 hover:text-red-600 transition-colors hover:bg-slate-100 dark:hover:bg-emerald-950/50 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 cursor-pointer"
-                 title="Logout"
-                 aria-label="Sign out"
+            <div className="flex items-center gap-1.5 sm:pl-2 sm:border-l sm:border-slate-200 dark:sm:border-[#1E3B33]">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="hidden sm:flex p-2 min-w-[38px] min-h-[38px] items-center justify-center text-slate-600 dark:text-[#9FB3AC] hover:text-red-700 dark:hover:text-[#FCA5A5] transition-colors hover:bg-slate-100 dark:hover:bg-[#142924] rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
+                title="Sign out"
+                aria-label="Sign out"
               >
-                 <LogOut className="w-4 h-4" />
+                <LogOut className="w-4 h-4" />
               </button>
-              <div className="w-8 h-8 rounded-full bg-brand-primary text-white flex items-center justify-center font-bold text-xs shrink-0">
-                 M
+              <div className="w-8 h-8 rounded-full bg-brand-primary text-white dark:text-[#062019] flex items-center justify-center font-semibold text-[13px] shrink-0">
+                M
               </div>
             </div>
           </div>
@@ -3508,35 +3610,33 @@ export default function App() {
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 onClick={() => setIsMobileMenuOpen(false)}
-                className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs z-50 lg:hidden"
+                className="fixed inset-0 bg-slate-950/50 z-50 lg:hidden"
                 aria-hidden="true"
               />
               <motion.div
                 initial={{ x: '-100%' }}
                 animate={{ x: 0 }}
                 exit={{ x: '-100%' }}
-                transition={{ type: 'spring', damping: 25, stiffness: 300 }}
-                className="fixed inset-y-0 left-0 w-80 max-w-[85vw] bg-white dark:bg-[#0b1815] border-r border-slate-200 dark:border-emerald-500/20 p-6 flex flex-col gap-6 z-50 overflow-y-auto shadow-2xl lg:hidden"
+                transition={{ duration: 0.2, ease: 'easeOut' }}
+                className="fixed inset-y-0 left-0 w-[290px] max-w-[85vw] bg-white dark:bg-[#0F201C] border-r border-slate-200 dark:border-[#1E3B33] p-4 flex flex-col gap-4 z-50 overflow-y-auto lg:hidden"
                 role="dialog"
                 aria-modal="true"
                 aria-label="Navigation Menu"
               >
-                <div className="flex items-center justify-between pb-3 border-b border-slate-200/80 dark:border-emerald-500/20">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 bg-white dark:bg-[#142924] border border-slate-200 dark:border-emerald-500/25 rounded-xl p-1 flex items-center justify-center overflow-hidden shrink-0">
-                      <img
-                        alt="Elite Logo"
-                        className="w-full h-full object-contain"
-                        referrerPolicy="no-referrer"
-                        src="/elite_logo.png"
-                      />
-                    </div>
-                    <span className="font-bold text-sm text-slate-900 dark:text-slate-50 tracking-tight leading-snug">Elite Hospital Occupancy Manager</span>
+                <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-[#1E3B33]">
+                  <div className="flex items-center gap-[10px]">
+                    <img
+                      alt="Elite Hospital"
+                      className="h-7 w-auto object-contain shrink-0"
+                      referrerPolicy="no-referrer"
+                      src="/elite_logo_transparent.png"
+                    />
+                    <span className="font-semibold text-[15px] text-slate-900 dark:text-[#E7F0ED]">Elite Occupancy</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setIsMobileMenuOpen(false)}
-                    className="p-2 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white rounded-lg hover:bg-slate-100 dark:hover:bg-emerald-950/60 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 cursor-pointer"
+                    className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED] rounded-md hover:bg-slate-100 dark:hover:bg-[#142924] transition-colors cursor-pointer"
                     aria-label="Close navigation menu"
                   >
                     <X className="w-5 h-5" />
@@ -3550,36 +3650,32 @@ export default function App() {
 
         <div className="flex-1 flex min-w-0 overflow-hidden">
           {/* Desktop Sidebar */}
-          <aside className="hidden lg:flex w-64 bg-white dark:bg-[#0b1815] border-r border-slate-200/90 dark:border-emerald-500/20 p-5 flex-col gap-5 shrink-0 overflow-y-auto z-10 custom-scrollbar">
+          <aside className="hidden lg:flex w-[268px] bg-white dark:bg-[#0F201C] border-r border-slate-200 dark:border-[#1E3B33] p-3.5 flex-col shrink-0 overflow-y-auto z-10 custom-scrollbar">
             {renderSidebarNavContent()}
           </aside>
 
           {/* Main Dashboard Content */}
-          <main className="flex-1 min-w-0 w-full p-4 sm:p-6 lg:p-8 overflow-y-auto overflow-x-hidden flex flex-col relative z-0 custom-scrollbar">
-            <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6 shrink-0">
-              <div>
-                <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 dark:text-slate-50 tracking-tight capitalize">
-                  {currentView.replace(/-/g, ' ')}
+          <main className="flex-1 min-w-0 w-full p-4 sm:p-6 lg:p-7 overflow-y-auto overflow-x-hidden flex flex-col relative z-0 custom-scrollbar">
+            <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6 shrink-0 relative">
+              <img
+                src="/elite_logo_transparent.png"
+                alt=""
+                aria-hidden="true"
+                className="pointer-events-none select-none hidden sm:block absolute -top-2 right-0 w-16 h-auto opacity-[0.05] z-0"
+              />
+              <div className="relative z-10 min-w-0">
+                <h2 className="text-xl sm:text-2xl font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                  {VIEW_META[currentView].title}
                 </h2>
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mt-1">
-                  Live operational overview of your hospital infrastructure
+                <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                  {VIEW_META[currentView].subtitle}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-                <button 
-                  type="button"
-                  onClick={() => handleOpenResetModal('occupancy')}
-                  disabled={loading}
-                  className="flex items-center gap-2 px-3.5 py-2 min-h-[40px] border rounded-xl text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 bg-white dark:bg-[#0f201c] border-slate-200 dark:border-emerald-500/20 hover:border-red-300 text-slate-700 dark:text-slate-200 hover:text-red-700 hover:bg-red-50/60 cursor-pointer"
-                  title="Purge today's live occupancy census"
-                >
-                  <Trash2 className={`w-3.5 h-3.5 text-slate-500 ${loading ? 'animate-spin' : ''}`} />
-                  {loading ? 'Processing...' : 'Reset Data'}
-                </button>
+              <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto relative z-10">
                 <div className="relative flex-1 sm:flex-none">
-                  <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input 
-                    type="text" 
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 dark:text-[#9FB3AC]" />
+                  <input
+                    type="text"
                     placeholder="Filter patients / rooms..."
                     value={searchQuery}
                     onChange={(e) => {
@@ -3589,7 +3685,7 @@ export default function App() {
                       }
                     }}
                     aria-label="Patient and room search"
-                    className="w-full sm:w-64 pl-10 pr-4 py-2 min-h-[40px] bg-white dark:bg-[#0f201c] border border-slate-200 dark:border-emerald-500/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-brand-primary/30 focus:border-brand-primary text-xs font-medium transition-colors text-slate-900 dark:text-slate-100 placeholder-slate-400"
+                    className="w-full sm:w-64 pl-9 pr-3.5 py-2 min-h-[38px] bg-white dark:bg-[#142924] border border-slate-300 dark:border-[#1E3B33] rounded-md focus:outline-none focus:ring-2 focus:ring-brand-primary text-[13px] text-slate-900 dark:text-[#E7F0ED]"
                   />
                 </div>
               </div>
@@ -3618,7 +3714,7 @@ export default function App() {
                 <div
                   role="tablist"
                   aria-label="Operational dashboards"
-                  className="flex items-center overflow-x-auto custom-scrollbar border-b border-teal-600/10 dark:border-emerald-500/20 pb-px gap-5 sm:gap-6 px-1 shrink-0"
+                  className="flex items-center overflow-x-auto custom-scrollbar border-b border-slate-200 dark:border-[#1E3B33] pb-px gap-5 sm:gap-6 px-1 shrink-0"
                 >
                   <button
                     type="button"
@@ -3627,17 +3723,17 @@ export default function App() {
                     aria-selected={dashboardTab === 'hospital'}
                     aria-controls="dashboard-panel-hospital"
                     onClick={() => setDashboardTab('hospital')}
-                    className={`min-h-[44px] pb-3 pt-2 text-sm font-extrabold tracking-tight transition-all relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-lg ${
+                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
                       dashboardTab === 'hospital'
-                        ? 'text-brand-primary dark:text-emerald-400'
-                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
                     }`}
                   >
                     Hospital Occupancy Dashboard
                     {dashboardTab === 'hospital' && (
-                      <motion.div 
-                        layoutId="activeSubDashboardTab" 
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-brand-primary dark:bg-emerald-400" 
+                      <motion.div
+                        layoutId="activeSubDashboardTab"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
                       />
                     )}
                   </button>
@@ -3648,22 +3744,22 @@ export default function App() {
                     aria-selected={dashboardTab === 'or-list'}
                     aria-controls="dashboard-panel-or-list"
                     onClick={() => setDashboardTab('or-list')}
-                    className={`min-h-[44px] pb-3 pt-2 text-sm font-extrabold tracking-tight transition-all relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-lg ${
+                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
                       dashboardTab === 'or-list'
-                        ? 'text-brand-primary dark:text-emerald-400'
-                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
                     }`}
                   >
                     OR Dashboard
                     {(orListCount > 0 || orOccupancyPatients.length > 0) && (
-                      <span className="px-1.5 py-0.5 bg-brand-primary/10 dark:bg-emerald-500/20 text-brand-primary dark:text-emerald-300 text-[10px] font-bold rounded-full font-mono">
+                      <span className="px-2 py-0.5 bg-slate-100 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium rounded-full font-mono tabular-nums">
                         {orListCount > 0 ? orListCount : orOccupancyPatients.length}
                       </span>
                     )}
                     {dashboardTab === 'or-list' && (
-                      <motion.div 
-                        layoutId="activeSubDashboardTab" 
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-brand-primary dark:bg-emerald-400" 
+                      <motion.div
+                        layoutId="activeSubDashboardTab"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
                       />
                     )}
                   </button>
@@ -3674,23 +3770,23 @@ export default function App() {
                     aria-selected={dashboardTab === 'opd'}
                     aria-controls="dashboard-panel-opd"
                     onClick={() => setDashboardTab('opd')}
-                    className={`min-h-[44px] pb-3 pt-2 text-sm font-extrabold tracking-tight transition-all relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-lg ${
+                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
                       dashboardTab === 'opd'
-                        ? 'text-brand-primary dark:text-emerald-400'
-                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
                     }`}
                   >
                     <Stethoscope className="w-4 h-4 shrink-0" />
                     OPD Dashboard
                     {opdList.length > 0 && (
-                      <span className="px-1.5 py-0.5 bg-brand-primary/10 dark:bg-emerald-500/20 text-brand-primary dark:text-emerald-300 text-[10px] font-bold rounded-full font-mono">
+                      <span className="px-2 py-0.5 bg-slate-100 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium rounded-full font-mono tabular-nums">
                         {opdList.length}
                       </span>
                     )}
                     {dashboardTab === 'opd' && (
-                      <motion.div 
-                        layoutId="activeSubDashboardTab" 
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-brand-primary dark:bg-emerald-400" 
+                      <motion.div
+                        layoutId="activeSubDashboardTab"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
                       />
                     )}
                   </button>
@@ -3701,18 +3797,18 @@ export default function App() {
                     aria-selected={dashboardTab === 'procedures'}
                     aria-controls="dashboard-panel-procedures"
                     onClick={() => setDashboardTab('procedures')}
-                    className={`min-h-[44px] pb-3 pt-2 text-sm font-extrabold tracking-tight transition-all relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-lg ${
+                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
                       dashboardTab === 'procedures'
-                        ? 'text-brand-primary dark:text-emerald-400'
-                        : 'text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+                        ? 'text-[#047857] dark:text-[#10B981]'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
                     }`}
                   >
                     <HeartPulse className="w-4 h-4 shrink-0" />
                     Cath Lab &amp; Endoscopy
                     {dashboardTab === 'procedures' && (
-                      <motion.div 
-                        layoutId="activeSubDashboardTab" 
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-brand-primary dark:bg-emerald-400" 
+                      <motion.div
+                        layoutId="activeSubDashboardTab"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
                       />
                     )}
                   </button>
@@ -3725,14 +3821,14 @@ export default function App() {
                       initial={{ opacity: 0, y: -10 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -10 }}
-                      className="bg-emerald-600 text-white px-4 py-2.5 rounded-xl flex items-center justify-between shadow-md text-xs font-semibold gap-3 w-full max-w-4xl"
+                      className="bg-emerald-700 dark:bg-[#142924] border border-emerald-700 dark:border-[#10B981]/50 text-white dark:text-[#E7F0ED] px-4 py-2.5 rounded-lg flex items-center justify-between text-[13px] font-medium gap-3 w-full max-w-4xl"
                     >
                       <div className="flex items-center gap-2">
-                        <Zap className="h-4 w-4 text-amber-300" />
+                        <Zap className="h-4 w-4 text-amber-300 dark:text-[#10B981] shrink-0" />
                         <span>{dbUpdateMessage}</span>
                       </div>
-                      <span className="bg-emerald-700/80 px-2 py-0.5 rounded-md text-[10px] uppercase font-mono tracking-wider">
-                        Live Supabase Realtime
+                      <span className="bg-emerald-800 dark:bg-[#0F201C] px-2.5 py-0.5 rounded-md text-[13px] font-mono">
+                        Live Supabase realtime
                       </span>
                     </motion.div>
                   )}
@@ -3740,128 +3836,96 @@ export default function App() {
 
                 {/* Auto-Fetch Schedule & Cloud Sync Bar with Dual Timestamps (Inpatient & OR only) */}
                 {(dashboardTab === 'hospital' || dashboardTab === 'or-list') && (
-                <div className="bg-white/95 border border-emerald-900/10 text-slate-800 p-4 rounded-2xl flex flex-col 2xl:flex-row 2xl:items-center 2xl:justify-between gap-4 shadow-xs w-full">
-                  <div className="flex flex-wrap items-center gap-3">
-                    {/* Live Realtime State Pill */}
-                    <div className="flex items-center gap-2 px-3 py-2 bg-slate-100/80 border border-slate-200/80 rounded-xl">
-                      <div className="relative flex h-2.5 w-2.5">
-                        <div className={`animate-ping absolute inline-flex h-full w-full rounded-full ${isDbUpdatePulsing ? "bg-amber-400 opacity-90" : "bg-emerald-400 opacity-75"}`}></div>
-                        <div className={`relative inline-flex rounded-full h-2.5 w-2.5 ${isDbUpdatePulsing ? "bg-amber-500" : "bg-emerald-600"}`}></div>
-                      </div>
-                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-950 flex items-center gap-1.5">
-                        <Radio className="h-3.5 w-3.5 text-emerald-600" />
-                        {realtimeConnected ? "Realtime DB Live" : "DB Polling Mode"}
-                      </span>
+                <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-900 dark:text-[#E7F0ED] p-4 rounded-lg flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 w-full">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5 min-w-0">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] shrink-0">
+                      <span className={`inline-flex rounded-full h-2.5 w-2.5 ${isDbUpdatePulsing ? 'bg-[#F59E0B]' : 'bg-[#10B981]'}`} />
+                      <span>{realtimeConnected ? 'Realtime DB live' : 'DB polling mode'}</span>
                     </div>
 
-                    <div className="h-5 w-px bg-slate-200 hidden sm:block"></div>
+                    <div className="hidden sm:block h-8 w-px bg-slate-200 dark:bg-[#1E3B33] shrink-0" />
 
-                    {/* Timestamp 1: Last Manual Sheet Upload */}
-                    <div 
-                      className="flex items-center gap-2.5 px-3.5 py-2 bg-slate-50 border border-slate-200/90 rounded-xl shadow-2xs hover:bg-slate-100/70 transition-colors"
-                      title={uploadedAtFormatted ? `Manual sheet uploaded on ${uploadedAtFormatted.full} (Africa/Cairo)` : 'No manual sheet uploaded yet'}
-                    >
-                      <div className="p-1.5 bg-blue-100/90 text-blue-700 rounded-lg shrink-0">
-                        <FileSpreadsheet className="h-4 w-4" />
-                      </div>
-                      <div className="flex flex-col min-w-0">
-                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                          Last Manual Sheet Upload
-                        </span>
-                        <span className="text-xs font-bold text-slate-800 font-mono tracking-tight">
-                          {uploadedAtFormatted ? (
-                            <>
-                              <strong className="text-slate-900 font-bold">{uploadedAtFormatted.date}</strong>
-                              <span className="text-slate-400 mx-1.5 font-sans font-normal">at</span>
-                              <strong className="text-blue-900 font-bold">{uploadedAtFormatted.time}</strong>
-                            </>
-                          ) : (
-                            <span className="text-slate-400 font-normal italic text-[11px]">No sheet uploaded yet</span>
-                          )}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Timestamp 2: Cloud Database Update */}
-                    <div 
-                      className={`flex items-center gap-2.5 px-3.5 py-2 bg-slate-50 border rounded-xl shadow-2xs transition-all ${
-                        isDbUpdatePulsing ? "border-amber-400/80 bg-amber-50/50 ring-2 ring-amber-400/20" : "border-slate-200/90 hover:bg-slate-100/70"
-                      }`}
-                      title={cloudDbFormatted ? `Cloud database last updated on ${cloudDbFormatted.full} (Africa/Cairo)` : 'In sync with Supabase Cloud DB'}
-                    >
-                      <div className={`p-1.5 rounded-lg shrink-0 transition-colors ${isDbUpdatePulsing ? "bg-amber-200 text-amber-800" : "bg-emerald-100/90 text-emerald-700"}`}>
-                        <Database className="h-4 w-4" />
-                      </div>
-                      <div className="flex flex-col min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
-                            Cloud Database Update
+                    <div className="flex flex-col gap-1 text-[13px] min-w-0">
+                      <div
+                        className="flex flex-wrap items-baseline gap-1.5"
+                        title={uploadedAtFormatted ? `Last sheet upload: ${uploadedAtFormatted.full} (Africa/Cairo)` : 'No sheet uploaded yet'}
+                      >
+                        <span className="text-slate-600 dark:text-[#9FB3AC] font-medium whitespace-nowrap">Last sheet upload:</span>
+                        {uploadedAtFormatted ? (
+                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap">
+                            {uploadedAtFormatted.date} {uploadedAtFormatted.time}
                           </span>
-                          {isDbUpdatePulsing && (
-                            <span className="inline-flex items-center px-1.5 py-0.2 bg-amber-200 text-amber-900 text-[9px] font-bold rounded-full animate-pulse">
-                              Syncing...
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-xs font-bold text-slate-800 font-mono tracking-tight">
-                          {cloudDbFormatted ? (
-                            <>
-                              <strong className="text-slate-900 font-bold">{cloudDbFormatted.date}</strong>
-                              <span className="text-slate-400 mx-1.5 font-sans font-normal">at</span>
-                              <strong className="text-emerald-900 font-bold">{cloudDbFormatted.time}</strong>
-                            </>
-                          ) : (
-                            <span className="text-emerald-700 font-semibold text-[11px] flex items-center gap-1">
-                              <CheckCircle2 className="h-3 w-3" /> Live In Sync with Supabase
-                            </span>
-                          )}
-                        </span>
+                        ) : (
+                          <span className="text-slate-600 dark:text-[#9FB3AC] whitespace-nowrap">Not uploaded yet</span>
+                        )}
+                      </div>
+
+                      <div
+                        className="flex flex-wrap items-baseline gap-1.5"
+                        title={cloudDbFormatted ? `Database updated: ${cloudDbFormatted.full} (Africa/Cairo)` : 'In sync with Supabase'}
+                      >
+                        <span className="text-slate-600 dark:text-[#9FB3AC] font-medium whitespace-nowrap">Database updated:</span>
+                        {cloudDbFormatted ? (
+                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap">
+                            {cloudDbFormatted.date} {cloudDbFormatted.time}
+                          </span>
+                        ) : (
+                          <span className="text-[#047857] dark:text-[#10B981] font-medium whitespace-nowrap">In sync</span>
+                        )}
                       </div>
                     </div>
                   </div>
 
-                  {/* Auto-Fetch Schedule Controls & Sync Button */}
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <div className="flex items-center bg-slate-100/90 p-1 rounded-xl border border-slate-200/80 text-xs">
-                      <span className="px-2 text-slate-500 font-semibold text-[11px] flex items-center gap-1">
-                        <Timer className="h-3 w-3 text-slate-600" />
-                        Schedule:
+                  {/* Sync Now & Sync Schedule Controls */}
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await fetchData({ force: true });
+                        setOccupancyHistoryRefreshKey(k => k + 1);
+                      }}
+                      disabled={loading}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-brand-primary hover:bg-brand-hover disabled:opacity-50 text-white dark:text-[#062019] text-[13px] font-semibold rounded-md cursor-pointer transition-colors"
+                      title="Force immediate database sync"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                      Sync now
+                    </button>
+
+                    <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-[#0F201C] p-1 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px]">
+                      <span className="px-2 text-slate-600 dark:text-[#9FB3AC] font-medium">
+                        Sync schedule
                       </span>
                       <button
                         type="button"
                         onClick={() => handleUpdateScheduleRate('off')}
-                        className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition cursor-pointer ${autoFetchScheduleRate === 'off' ? 'bg-white text-emerald-800 shadow-xs ring-1 ring-emerald-600/20' : 'text-slate-600 hover:text-slate-900'}`}
-                        title="Instant Realtime on DB change only (Default)"
+                        className={`px-2.5 py-1 rounded-md font-medium text-[13px] transition-colors cursor-pointer ${
+                          autoFetchScheduleRate === 'off'
+                            ? 'bg-brand-primary text-white dark:text-[#062019]'
+                            : 'text-slate-700 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
+                        }`}
+                        title="Instant realtime on DB change only"
                       >
-                        Instant Only
+                        Instant only
                       </button>
                       <button
                         type="button"
                         onClick={() => handleUpdateScheduleRate('30m')}
-                        className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition cursor-pointer ${autoFetchScheduleRate === '30m' ? 'bg-white text-emerald-800 shadow-xs ring-1 ring-emerald-600/20' : 'text-slate-600 hover:text-slate-900'}`}
+                        className={`px-2.5 py-1 rounded-md font-medium text-[13px] transition-colors cursor-pointer ${
+                          autoFetchScheduleRate === '30m'
+                            ? 'bg-brand-primary text-white dark:text-[#062019]'
+                            : 'text-slate-700 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
+                        }`}
                         title="Auto-fetch every 30 minutes"
                       >
                         Every 30m
                       </button>
                     </div>
 
-                    <AutoFetchCountdownBadge 
-                      rate={autoFetchScheduleRate} 
-                      onFetch={handleSilentFetch} 
+                    <AutoFetchCountdownBadge
+                      rate={autoFetchScheduleRate}
+                      onFetch={handleSilentFetch}
                     />
-
-                    <button
-                      onClick={async () => {
-                        await fetchData({ force: true });
-                        setOccupancyHistoryRefreshKey(k => k + 1);
-                      }}
-                      disabled={loading}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:bg-slate-400 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs focus:outline-hidden"
-                      title="Force immediate database sync"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-                      Sync Now
-                    </button>
                   </div>
                 </div>
                 )}
@@ -3871,30 +3935,28 @@ export default function App() {
                     role="tabpanel"
                     id="dashboard-panel-hospital"
                     aria-labelledby="dashboard-tab-hospital"
-                    className="space-y-8"
+                    className="space-y-6"
                   >
 
-                {/* Metrics Matrix: 4 Clinical Domains */}
+                {/* Metrics Matrix: 4 Clinical Domains (Plain Figure Rows) */}
                 <div className="space-y-5 shrink-0">
-                  {/* Domain 1: Capacity & Census */}
+                  {/* Domain 1: Capacity & census */}
                   <div>
-                    <div className="flex items-center justify-between mb-2.5 px-0.5">
-                      <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Capacity &amp; Census
+                    <div className="flex items-center justify-between mb-2 px-0.5">
+                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC]">
+                        Capacity &amp; census
                       </h3>
-                      <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                        Total Rate: {totalOccupancyRate}%
+                      <span className="text-[13px] font-mono text-slate-600 dark:text-[#9FB3AC] tabular-nums">
+                        Total rate: {totalOccupancyRate}%
                       </span>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
                       <StatCard
-                        label="Inpatient Occupancy Rate"
+                        label="Inpatient occupancy rate"
                         value={`${inpatientOccupancyRate}%`}
-                        subValue={`${inpatientOccupied} / ${inpatientTotalSlots} Inpatient Beds`}
+                        subValue={`${inpatientOccupied} / ${inpatientTotalSlots} inpatient beds`}
                         icon={<Percent />}
-                        color="teal"
                         highlighted={true}
-                        progress={parseFloat(inpatientOccupancyRate)}
                         onClick={() => {
                           setZoneFilter('all');
                           setPaymentFilter('all');
@@ -3902,12 +3964,10 @@ export default function App() {
                         }}
                       />
                       <StatCard
-                        label="Total Occupied"
+                        label="Total occupied"
                         value={`${totalOccupied} / ${totalSlots}`}
                         subValue="Active patient beds"
                         icon={<Users />}
-                        color="indigo"
-                        progress={totalSlots > 0 ? (totalOccupied / totalSlots) * 100 : 0}
                         onClick={() => {
                           setZoneFilter('all');
                           setPaymentFilter('all');
@@ -3919,57 +3979,50 @@ export default function App() {
                         value={`${generalAvailableRoomsCount}`}
                         subValue="General ward rooms"
                         icon={<Building2 />}
-                        color="emerald"
                       />
                       <StatCard
-                        label="Cumulative Occupancy"
+                        label="Cumulative occupancy"
                         value={cumulativeBedData ? `${cumulativeBedData.inpatient.rate.toFixed(1)}%` : '—'}
-                        subValue={cumulativeBedData ? `MTD · ${cumulativeBedData.inpatient.patientDays.toLocaleString()} pt-days · Tot ${cumulativeBedData.total.rate.toFixed(1)}%` : 'Month-to-Date Rate'}
+                        subValue={cumulativeBedData ? `MTD · ${cumulativeBedData.inpatient.patientDays.toLocaleString()} pt-days · Tot ${cumulativeBedData.total.rate.toFixed(1)}%` : 'Month-to-date rate'}
                         icon={<TrendingUp />}
-                        color="emerald"
                         highlighted={true}
-                        progress={cumulativeBedData ? cumulativeBedData.inpatient.rate : undefined}
                       />
                     </div>
                   </div>
 
-                  {/* Domain 2 & 3: Daily Flow + Financial Payer Mix */}
+                  {/* Domain 2 & 3: Daily flow + Financial payer mix */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-                    <div className="lg:col-span-7 space-y-2.5 min-w-0">
-                      <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-0.5">
-                        Daily Flow &amp; Throughput
+                    <div className="lg:col-span-7 space-y-2 min-w-0">
+                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                        Daily flow &amp; throughput
                       </h3>
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                        <StatCard label="Today's Entries" value={`${todaysEntries}`} subValue="Admitted today" icon={<Calendar />} color="blue" />
-                        <StatCard label="Discharged" value={`${dischargedPatients.length}`} subValue="Sync difference" icon={<LogOut />} color="pink" />
-                        <StatCard label="Dialysis Cases" value={`${dialysisCount}`} subValue="Daily sessions" icon={<Activity />} color="sky" />
+                      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                        <StatCard label="Today's entries" value={`${todaysEntries}`} subValue="Admitted today" icon={<Calendar />} />
+                        <StatCard label="Discharged" value={`${dischargedPatients.length}`} subValue="Sync difference" icon={<LogOut />} />
+                        <StatCard label="Dialysis cases" value={`${dialysisCount}`} subValue="Daily sessions" icon={<Activity />} />
                       </div>
                     </div>
 
-                    <div className="lg:col-span-5 space-y-2.5 min-w-0">
-                      <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-0.5">
-                        Financial Payer Mix
+                    <div className="lg:col-span-5 space-y-2 min-w-0">
+                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                        Financial payer mix
                       </h3>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
                         <StatCard
-                          label="Cash Cases"
+                          label="Cash cases"
                           value={`${cashCount}`}
                           subValue="Self-pay mode"
                           icon={<CreditCard />}
-                          color="teal"
-                          progress={totalOccupied > 0 ? (cashCount / totalOccupied) * 100 : 0}
                           onClick={() => {
                             setPaymentFilter('cash');
                             setCurrentView('patients');
                           }}
                         />
                         <StatCard
-                          label="Insured Cases"
+                          label="Insured cases"
                           value={`${insuredCount}`}
                           subValue="Insurance covered"
                           icon={<ShieldCheck />}
-                          color="sky"
-                          progress={totalOccupied > 0 ? (insuredCount / totalOccupied) * 100 : 0}
                           onClick={() => {
                             setPaymentFilter('insured');
                             setCurrentView('patients');
@@ -3979,39 +4032,39 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Domain 4: Clinical Watchlist & Escalations */}
-                  <div className="space-y-2.5 min-w-0">
-                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 px-0.5">
-                      Clinical Watchlist &amp; Escalations
+                  {/* Domain 4: Clinical watchlist & escalations */}
+                  <div className="space-y-2 min-w-0">
+                    <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                      Clinical watchlist &amp; escalations
                     </h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
                       <StatCard
-                        label="Critical Zones"
+                        label="Critical zones"
                         value={`${criticalZonesCount}`}
                         subValue="> 80% capacity"
                         icon={<AlertCircle />}
-                        color="amber"
+                        color={criticalZonesCount > 0 ? 'amber' : undefined}
                       />
                       <StatCard
-                        label="VIP Cases"
+                        label="VIP cases"
                         value={`${vipCount}`}
                         subValue="Active VIP cases"
                         icon={<Crown />}
-                        color="yellow"
                         onClick={() => {
                           setCurrentView('patients');
                           setPaymentFilter('vip');
                         }}
                         onCopy={handleCopyFormattedVips}
-                        copyLabel="Copy Formatted VIP Cases"
+                        copyLabel="Copy formatted VIP cases"
                       />
                       <StatCard
-                        label="Patients Exceeding ALOS"
+                        label="Patients exceeding ALOS"
                         value={`${exceedingALOSPatients.length}`}
                         subValue="Exceeds threshold limits"
                         icon={<AlertCircle />}
-                        color="amber"
+                        color={exceedingALOSPatients.length > 0 ? 'amber' : undefined}
                         onCopy={copyExceedingALOSPatients}
+                        copyLabel="Copy patients list"
                       />
                     </div>
                   </div>
@@ -4024,60 +4077,186 @@ export default function App() {
                   error={cumulativeBedError}
                 />
 
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                  <div className="lg:col-span-2 space-y-8">
-                    <div className="bg-white dark:bg-[#0f201c] p-6 sm:p-7 rounded-2xl border border-slate-200/90 dark:border-emerald-500/20 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                      <div className="flex justify-between items-center mb-6">
-                        <h3 className="font-bold text-slate-900 dark:text-slate-50 tracking-tight">Occupancy Distribution</h3>
-                        <div className="text-[10px] font-bold text-teal-700 dark:text-emerald-300 uppercase tracking-widest bg-teal-50 dark:bg-emerald-950/70 border border-teal-200/70 dark:border-emerald-500/25 px-2.5 py-1 rounded-md">Live Metrics</div>
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                  <div className="lg:col-span-2 space-y-6 min-w-0">
+                    {/* Occupancy Distribution Chart */}
+                    <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33]">
+                      <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
+                        <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Occupancy distribution</h3>
+                        <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">
+                          Percent of bed capacity (0–100% scale)
+                        </span>
                       </div>
-                      <div className="h-80 w-full min-w-0" style={{ minHeight: 320 }}>
-                        <ResponsiveContainer width="100%" height={320} minWidth={0}>
-                          <BarChart data={stats}>
-                            <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="rgba(148, 163, 184, 0.22)" />
-                            <XAxis dataKey="name" fontSize={10} tickLine={false} axisLine={false} tick={{ fill: isDark ? '#94a3b8' : '#475569', fontWeight: 600 }} />
-                            <YAxis hide />
-                            <Tooltip
-                              cursor={{ fill: isDark ? 'rgba(16, 185, 129, 0.12)' : 'rgba(15, 23, 42, 0.05)' }}
-                              content={({ active, payload }) => {
-                                if (!active || !payload || !payload.length) return null;
-                                const entry = payload[0].payload as ZoneStats;
-                                const pct = entry.total > 0 ? ((entry.occupied / entry.total) * 100).toFixed(1) : '0.0';
-                                return (
-                                  <div className="bg-slate-900 dark:bg-[#081210] text-slate-50 px-3.5 py-2.5 rounded-xl border border-slate-700 dark:border-emerald-500/35 shadow-xl text-xs space-y-1">
-                                    <div className="font-bold text-emerald-400">{entry.name}</div>
-                                    <div className="font-mono tabular-nums text-slate-200">
-                                      Occupied: <strong className="text-white">{entry.occupied} / {entry.total}</strong> ({pct}%)
-                                    </div>
-                                  </div>
-                                );
-                              }}
-                            />
-                            <Bar dataKey="occupied" radius={[6, 6, 0, 0]} barSize={28}>
-                               {stats.map((entry, index) => (
-                                <Cell key={`cell-${index}`} fill={entry.occupied / entry.total > 0.8 ? '#ef4444' : '#0d9488'} />
-                              ))}
-                            </Bar>
-                          </BarChart>
-                        </ResponsiveContainer>
-                      </div>
+                      {(() => {
+                        const chartStats = stats.map((s) => {
+                          const rawPct = s.total > 0 ? Number(((s.occupied / s.total) * 100).toFixed(1)) : 0;
+                          const plotPct = Math.min(100, rawPct);
+                          return {
+                            ...s,
+                            rawPct,
+                            plotPct,
+                            isOver100: rawPct > 100,
+                            displayLabel: rawPct > 100 ? `▲ ${rawPct}%` : `${rawPct}%`,
+                          };
+                        });
+                        const overCapZones = chartStats.filter((z) => z.isOver100);
+                        const tickColor = isDark ? '#E7F0ED' : '#1E293B';
+                        const mutedTick = isDark ? '#9FB3AC' : '#475569';
+                        const gridStroke = isDark ? '#1E3B33' : '#E2E8F0';
+                        const mobileChartHeight = Math.max(320, chartStats.length * 36 + 32);
+
+                        return (
+                          <>
+                            {overCapZones.length > 0 && (
+                              <div className="mb-3 px-3 py-2 rounded-md border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/15 text-[13px] text-red-800 dark:text-[#FCA5A5] font-medium">
+                                Above 100% capacity (capped at plot top):{' '}
+                                {overCapZones.map((z) => `${z.name} ${z.rawPct}% (${z.occupied}/${z.total})`).join(', ')}
+                              </div>
+                            )}
+                            <div
+                              className="w-full min-w-0"
+                              style={{ height: isMobileViewport ? mobileChartHeight : 330 }}
+                            >
+                              <ResponsiveContainer width="100%" height={isMobileViewport ? mobileChartHeight : 330} minWidth={0}>
+                                {isMobileViewport ? (
+                                  <BarChart
+                                    data={chartStats}
+                                    layout="vertical"
+                                    margin={{ top: 6, right: 56, left: 4, bottom: 8 }}
+                                    barSize={18}
+                                  >
+                                    <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke={gridStroke} />
+                                    <XAxis
+                                      type="number"
+                                      domain={[0, 100]}
+                                      ticks={[0, 25, 50, 75, 100]}
+                                      tickFormatter={(v) => `${v}%`}
+                                      tick={{ fill: mutedTick, fontSize: 13 }}
+                                      axisLine={{ stroke: gridStroke }}
+                                      tickLine={false}
+                                    />
+                                    <YAxis
+                                      type="category"
+                                      dataKey="name"
+                                      width={88}
+                                      interval={0}
+                                      tick={{ fill: tickColor, fontSize: 13, fontWeight: 500 }}
+                                      axisLine={false}
+                                      tickLine={false}
+                                    />
+                                    <Tooltip
+                                      cursor={{ fill: isDark ? 'rgba(16, 185, 129, 0.08)' : 'rgba(15, 23, 42, 0.04)' }}
+                                      content={({ active, payload }) => {
+                                        if (!active || !payload || !payload.length) return null;
+                                        const entry = payload[0].payload;
+                                        return (
+                                          <div className="bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] px-3 py-2 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px] space-y-1">
+                                            <div className="font-semibold">{entry.name}</div>
+                                            <div className="font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC]">
+                                              Occupied: <strong className="text-slate-900 dark:text-[#E7F0ED]">{entry.occupied} / {entry.total}</strong> ({entry.rawPct}%)
+                                            </div>
+                                          </div>
+                                        );
+                                      }}
+                                    />
+                                    <Bar dataKey="plotPct" radius={[0, 4, 4, 0]} isAnimationActive={false}>
+                                      {chartStats.map((entry, index) => (
+                                        <Cell
+                                          key={`cell-m-${index}`}
+                                          fill={entry.rawPct > 80 ? '#EF4444' : '#10B981'}
+                                        />
+                                      ))}
+                                      <LabelList
+                                        dataKey="displayLabel"
+                                        position="right"
+                                        offset={6}
+                                        fill={tickColor}
+                                        fontSize={13}
+                                        fontWeight={600}
+                                      />
+                                    </Bar>
+                                  </BarChart>
+                                ) : (
+                                  <BarChart
+                                    data={chartStats}
+                                    margin={{ top: 26, right: 12, left: 0, bottom: 24 }}
+                                  >
+                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
+                                    <XAxis
+                                      dataKey="name"
+                                      interval={0}
+                                      height={44}
+                                      angle={-22}
+                                      textAnchor="end"
+                                      dy={4}
+                                      tickLine={false}
+                                      axisLine={{ stroke: gridStroke }}
+                                      tick={{ fill: tickColor, fontSize: 13, fontWeight: 500 }}
+                                    />
+                                    <YAxis
+                                      domain={[0, 100]}
+                                      ticks={[0, 25, 50, 75, 100]}
+                                      tickFormatter={(v) => `${v}%`}
+                                      width={48}
+                                      tickLine={false}
+                                      axisLine={false}
+                                      tick={{ fill: mutedTick, fontSize: 13 }}
+                                    />
+                                    <Tooltip
+                                      cursor={{ fill: isDark ? 'rgba(16, 185, 129, 0.08)' : 'rgba(15, 23, 42, 0.04)' }}
+                                      content={({ active, payload }) => {
+                                        if (!active || !payload || !payload.length) return null;
+                                        const entry = payload[0].payload;
+                                        return (
+                                          <div className="bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] px-3 py-2 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px] space-y-1">
+                                            <div className="font-semibold">{entry.name}</div>
+                                            <div className="font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC]">
+                                              Occupied: <strong className="text-slate-900 dark:text-[#E7F0ED]">{entry.occupied} / {entry.total}</strong> ({entry.rawPct}%)
+                                            </div>
+                                          </div>
+                                        );
+                                      }}
+                                    />
+                                    <Bar dataKey="plotPct" radius={[4, 4, 0, 0]} barSize={30} isAnimationActive={false}>
+                                      {chartStats.map((entry, index) => (
+                                        <Cell
+                                          key={`cell-${index}`}
+                                          fill={entry.rawPct > 80 ? '#EF4444' : '#10B981'}
+                                        />
+                                      ))}
+                                      <LabelList
+                                        dataKey="displayLabel"
+                                        position="top"
+                                        offset={6}
+                                        fill={tickColor}
+                                        fontSize={13}
+                                        fontWeight={600}
+                                      />
+                                    </Bar>
+                                  </BarChart>
+                                )}
+                              </ResponsiveContainer>
+                            </div>
+                          </>
+                        );
+                      })()}
                     </div>
 
-                    {/* Empty Rooms Panel */}
-                    <div className="bg-white dark:bg-[#0f201c] p-6 sm:p-7 rounded-2xl border border-slate-200/90 dark:border-emerald-500/20 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 border-b border-slate-200/80 dark:border-emerald-500/15 pb-3.5">
-                        <h3 className="font-bold text-slate-900 dark:text-slate-50 tracking-tight flex items-center gap-2">
-                          <CheckCircle2 className="w-5 h-5 text-teal-600 dark:text-emerald-400" />
-                          Empty Rooms Dashboard ({emptyRoomsList.filter(r => !/(ICU|CCU|VIP|PICU|NICU|SICU)/i.test(r)).length})
+                    {/* Empty Rooms Panel (no inner scroll, uniform neutral chips) */}
+                    <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33]">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-4 border-b border-slate-200 dark:border-[#1E3B33] pb-3">
+                        <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2">
+                          <CheckCircle2 className="w-4 h-4 text-brand-primary" />
+                          Empty rooms ({emptyRoomsList.filter(r => !/(ICU|CCU|VIP|PICU|NICU|SICU)/i.test(r)).length})
                         </h3>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                          Click any room pill to copy room number
+                        <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">
+                          Click any room to copy its number
                         </span>
                       </div>
                       {emptyRoomsList.filter(r => !/(ICU|CCU|VIP|PICU|NICU|SICU)/i.test(r)).length === 0 ? (
                         <EmptyState
                           icon={Hotel}
-                          title="No Vacant Inpatient Rooms"
+                          title="No vacant inpatient rooms"
                           description="All standard inpatient rooms are currently occupied (100% capacity in general units)."
                         />
                       ) : (
@@ -4105,17 +4284,6 @@ export default function App() {
                               }
                             });
 
-                            const categoryColorClasses: { [key: string]: { header: string, pill: string } } = {
-                              "مميز شمالي": { header: "text-teal-800 bg-teal-100/70 border-teal-200", pill: "bg-teal-50 text-teal-900 border-teal-200 hover:bg-teal-100" },
-                              "مميز جنوبي": { header: "text-blue-800 bg-blue-100/70 border-blue-200", pill: "bg-blue-50 text-blue-900 border-blue-200 hover:bg-blue-100" },
-                              "أولي عاديه": { header: "text-amber-800 bg-amber-100/70 border-amber-200", pill: "bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100" },
-                              "جونيور سويت": { header: "text-slate-800 bg-slate-100 border-slate-300", pill: "bg-slate-50 text-slate-900 border-slate-200 hover:bg-slate-100" },
-                              "امبريال سويت": { header: "text-indigo-800 bg-indigo-100/70 border-indigo-200", pill: "bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100" },
-                              "رويال سويت": { header: "text-rose-800 bg-rose-100/70 border-rose-200", pill: "bg-rose-50 text-rose-900 border-rose-200 hover:bg-rose-100" },
-                              "بانوراما": { header: "text-emerald-800 bg-emerald-100/70 border-emerald-200", pill: "bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100" },
-                              "Day Case": { header: "text-slate-600 bg-slate-100 border-slate-200", pill: "bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100" }
-                            };
-
                             const nonEmptyCategories = Object.entries(grouped).filter(([_, rooms]) => rooms.length > 0);
                             const visibleCategories = emptyRoomCategoryFilter === 'all'
                               ? nonEmptyCategories
@@ -4123,14 +4291,14 @@ export default function App() {
 
                             return (
                               <>
-                                <div className="flex flex-wrap gap-1.5 pb-1">
+                                <div className="flex flex-wrap gap-1.5">
                                   <button
                                     type="button"
                                     onClick={() => setEmptyRoomCategoryFilter('all')}
-                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                                    className={`px-2.5 py-1 rounded-md text-[13px] font-medium border transition-colors cursor-pointer ${
                                       emptyRoomCategoryFilter === 'all'
-                                        ? 'bg-brand-primary text-white'
-                                        : 'bg-slate-100 dark:bg-[#142924] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70'
+                                        ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                                        : 'bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                                     }`}
                                   >
                                     All ({inpatientRooms.length})
@@ -4140,83 +4308,77 @@ export default function App() {
                                       key={cat}
                                       type="button"
                                       onClick={() => setEmptyRoomCategoryFilter(cat)}
-                                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                                      className={`px-2.5 py-1 rounded-md text-[13px] font-medium border transition-colors cursor-pointer ${
                                         emptyRoomCategoryFilter === cat
-                                          ? 'bg-brand-primary text-white'
-                                          : 'bg-slate-100 dark:bg-[#142924] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70'
+                                          ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                                          : 'bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                                       }`}
                                     >
                                       {cat === "Day Case" ? "Day Case" : cat} ({rooms.length})
                                     </button>
                                   ))}
                                 </div>
-                                <div className="space-y-3 max-h-80 overflow-y-auto pr-1 custom-scrollbar">
-                                  {visibleCategories.map(([cat, rooms]) => {
-                                    const styles = categoryColorClasses[cat] || categoryColorClasses["Day Case"];
-                                    return (
-                                      <div key={cat} className="p-3.5 rounded-xl border border-slate-200/80 dark:border-emerald-500/15 bg-slate-50/60 dark:bg-[#142924]/70">
-                                        <div className="flex justify-between items-center mb-2.5">
-                                          <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${styles.header}`}>
-                                            {cat === "Day Case" ? "Day Case / اليوم الواحد" : cat}
-                                          </span>
-                                          <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono font-bold tabular-nums">
-                                            {rooms.length} vacant room{rooms.length > 1 ? 's' : ''}
-                                          </span>
-                                        </div>
-                                        <div className="flex flex-wrap gap-1.5">
-                                          {rooms.map((room) => (
-                                            <button
-                                              type="button"
-                                              key={room}
-                                              onClick={async () => {
-                                                const ok = await copyToClipboard(room);
-                                                if (ok) toast.success(`Copied room ${room}`);
-                                              }}
-                                              className={`px-2.5 py-1 border rounded-lg text-xs font-mono font-semibold tracking-wide cursor-pointer transition-colors active:scale-[0.97] ${styles.pill}`}
-                                              title={`Copy room ${room}`}
-                                            >
-                                              {room}
-                                            </button>
-                                          ))}
-                                        </div>
+                                <div className="divide-y divide-slate-200 dark:divide-[#1E3B33] border border-slate-200 dark:border-[#1E3B33] rounded-lg">
+                                  {visibleCategories.map(([cat, rooms]) => (
+                                    <div key={cat} className="p-3.5 bg-white dark:bg-[#142924]">
+                                      <div className="flex justify-between items-center mb-2.5 gap-2">
+                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-md text-[13px] font-medium border bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]">
+                                          {cat === "Day Case" ? "Day Case / اليوم الواحد" : cat}
+                                        </span>
+                                        <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums">
+                                          {rooms.length} vacant room{rooms.length > 1 ? 's' : ''}
+                                        </span>
                                       </div>
-                                    );
-                                  })}
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {rooms.map((room) => (
+                                          <button
+                                            type="button"
+                                            key={room}
+                                            onClick={async () => {
+                                              const ok = await copyToClipboard(room);
+                                              if (ok) toast.success(`Copied room ${room}`);
+                                            }}
+                                            className="px-2.5 py-1 border border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C] hover:border-brand-primary text-slate-900 dark:text-[#E7F0ED] rounded-md text-[13px] font-mono font-medium cursor-pointer transition-colors"
+                                            title={`Copy room ${room}`}
+                                          >
+                                            {room}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ))}
                                 </div>
                               </>
                             );
                           })()}
                         </div>
                       )}
-                      <p className="text-[10px] text-slate-400 font-semibold uppercase mt-4 text-right">
-                        * Intensive Care Rooms are hidden from visual grid
+                      <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-3.5">
+                        Intensive care rooms are hidden from this visual grid.
                       </p>
                     </div>
 
                     {/* Detected New Admissions Panel */}
-                    <div className="bg-white/60 backdrop-blur-md p-8 rounded-2xl border border-white/40 shadow-sm space-y-6">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-teal-600/10 pb-4">
-                        <div className="flex items-center gap-3">
-                          <div className="p-2.5 bg-blue-500/10 text-blue-600 rounded-xl">
-                            <UserPlus className="w-6 h-6" />
-                          </div>
-                          <div>
-                            <h3 className="font-extrabold text-brand-primary text-lg tracking-tight flex items-center gap-2">
-                              Detected New Admissions ({entryRows.length})
-                            </h3>
-                            <p className="text-xs text-slate-500 font-semibold mt-1">
-                              Patients admitted today, detected dynamically from all uploaded occupancy source sheets.
-                            </p>
-                          </div>
+                    <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-[#1E3B33] pb-3.5">
+                        <div>
+                          <h3 className="font-semibold text-slate-900 dark:text-[#E7F0ED] text-[15px] flex items-center gap-2">
+                            <UserPlus className="w-4 h-4 text-slate-600 dark:text-[#9FB3AC]" />
+                            Detected new admissions ({entryRows.length})
+                          </h3>
+                          <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
+                            Patients admitted today from uploaded occupancy sheets.
+                          </p>
                         </div>
                         <div className="flex gap-2 shrink-0">
                           {entryRows.length > 0 && (
                             <button
+                              type="button"
                               onClick={copyFormattedEntries}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-brand-primary hover:bg-[#155a4e] text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer hover:scale-[1.02]"
+                              className="inline-flex items-center gap-1.5 px-3 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md transition-colors cursor-pointer"
                             >
                               <Copy className="w-3.5 h-3.5" />
-                              Copy WhatsApp Format
+                              Copy WhatsApp format
                             </button>
                           )}
                         </div>
@@ -4224,19 +4386,20 @@ export default function App() {
 
                       {entryRows.length > 0 && (
                         <div className="relative">
-                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 dark:text-[#9FB3AC]" />
                           <input
                             type="text"
                             placeholder="Search new admissions by patient name, room, physician or contractor..."
                             value={entrySearchQuery}
                             onChange={(e) => setEntrySearchQuery(e.target.value)}
                             aria-label="Search new admissions by patient name, room, physician or contractor"
-                            className="w-full pl-9 pr-10 py-2.5 min-h-[40px] bg-white/50 border border-slate-200 rounded-xl text-xs font-medium text-slate-800 placeholder-slate-400 focus:outline-hidden focus:border-brand-primary transition-all"
+                            className="w-full pl-9 pr-10 py-2 min-h-[38px] bg-white dark:bg-[#0F201C] border border-slate-300 dark:border-[#1E3B33] rounded-md text-[13px] text-slate-900 dark:text-[#E7F0ED] focus:outline-none focus:ring-2 focus:ring-brand-primary"
                           />
                           {entrySearchQuery && (
                             <button
+                              type="button"
                               onClick={() => setEntrySearchQuery('')}
-                              className="absolute right-2 top-1/2 -translate-y-1/2 w-8 h-8 flex items-center justify-center hover:bg-slate-200 text-slate-500 hover:text-slate-700 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-[#18322C] text-slate-600 dark:text-[#9FB3AC] rounded-md cursor-pointer"
                               aria-label="Clear admissions search"
                             >
                               <X className="w-3.5 h-3.5" />
@@ -4257,17 +4420,17 @@ export default function App() {
 
                         if (filtered.length === 0) {
                           return (
-                            <div className="text-center py-10 bg-slate-50/50 border border-dashed border-slate-200 rounded-2xl flex flex-col items-center justify-center">
-                              <UserPlus className="w-10 h-10 text-slate-300 mb-2" />
-                              <p className="text-xs text-slate-500 font-extrabold">
-                                {entryRows.length === 0 ? "No new admissions detected today." : `No admissions matched your search query "${entrySearchQuery}".`}
+                            <div className="text-center py-8 bg-slate-50 dark:bg-[#0F201C] border border-dashed border-slate-300 dark:border-[#1E3B33] rounded-lg flex flex-col items-center justify-center">
+                              <UserPlus className="w-7 h-7 text-slate-500 dark:text-[#9FB3AC] mb-2" />
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-medium">
+                                {entryRows.length === 0 ? "No new admissions detected today." : `No admissions matched "${entrySearchQuery}".`}
                               </p>
                             </div>
                           );
                         }
 
                         return (
-                          <div className="max-h-96 overflow-y-auto border border-teal-500/10 rounded-2xl divide-y divide-brand-primary/5 bg-white/30 shadow-2xs">
+                          <div className="max-h-96 overflow-y-auto border border-slate-200 dark:border-[#1E3B33] rounded-lg divide-y divide-slate-200 dark:divide-[#1E3B33] bg-white dark:bg-[#142924] custom-scrollbar">
                             {filtered.map((entry, idx) => {
                               const isOnORList = isPatientOnORList(entry, orList);
 
@@ -4287,36 +4450,34 @@ export default function App() {
                                     };
                                     setSelectedPatient(matched);
                                   }}
-                                  className="w-full text-left p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-teal-50/70 dark:hover:bg-emerald-950/50 transition-colors cursor-pointer"
+                                  className="w-full text-left p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors cursor-pointer"
                                 >
-                                  <div className="space-y-1.5 min-w-0">
+                                  <div className="space-y-1 min-w-0">
                                     <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="text-xs font-black text-brand-primary">{entry.name}</span>
+                                      <span className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED]">{entry.name}</span>
                                       {isVipMatcher(entry.name) && <VipBadge />}
-                                      <span className="px-2 py-0.5 rounded-md bg-blue-500/10 text-blue-800 font-mono text-[10px] font-extrabold uppercase tracking-wider">
+                                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] font-mono text-[13px] font-medium">
                                         Room {entry.room}
                                       </span>
                                       {isOnORList && (
-                                        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 border border-amber-500/20 font-sans text-[10px] font-black uppercase tracking-wider">
-                                          On the List
+                                        <span className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-500/15 text-amber-900 dark:text-[#FBBF24] border border-amber-300 dark:border-amber-500/40 text-[13px] font-medium">
+                                          On the list
                                         </span>
                                       )}
                                     </div>
-                                  <div className="text-[10px] text-slate-500 font-extrabold flex flex-wrap gap-x-4 gap-y-1">
-                                    <span className="flex items-center gap-1">
-                                      <span className="text-slate-500">Dr:</span> {entry.physician || 'N/A'}
-                                    </span>
-                                    <span className="flex items-center gap-1">
-                                      <span className="text-slate-500">Class:</span> {entry.contractor || 'N/A'}
+                                    <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] flex flex-wrap gap-x-4 gap-y-1">
+                                      <span>Dr: {entry.physician || 'N/A'}</span>
+                                      <span>Class: {entry.contractor || 'N/A'}</span>
+                                    </div>
+                                  </div>
+                                  <div className="sm:text-right shrink-0 flex items-center sm:flex-col sm:items-end gap-1.5 sm:gap-0.5">
+                                    <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Admitted</span>
+                                    <span className="text-[13px] font-mono tabular-nums font-medium text-slate-900 dark:text-[#E7F0ED]">
+                                      {entry.date || 'Today'}
                                     </span>
                                   </div>
-                                </div>
-                                <div className="text-right shrink-0 flex items-center sm:flex-col gap-1 sm:gap-0">
-                                  <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider block">Admitted On</span>
-                                  <span className="text-[11px] font-mono font-bold text-teal-800 bg-teal-500/10 px-2 py-0.5 rounded-md">{entry.date || 'Today'}</span>
-                                </div>
-                              </button>
-                            );
+                                </button>
+                              );
                             })}
                           </div>
                         );
@@ -4324,90 +4485,51 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="bg-white/60 backdrop-blur-md p-8 rounded-2xl border border-white/40 shadow-sm flex flex-col">
-                    <div className="flex justify-between items-center mb-6">
-                      <h3 className="font-extrabold text-brand-primary tracking-tight">Resource Health</h3>
-                      <div className="px-3 py-1 bg-brand-primary/10 text-brand-primary rounded-full text-[10px] font-bold uppercase tracking-wider border border-teal-400/20">
-                        Inpatient: {inpatientOccupancyRate}% | Total: {totalOccupancyRate}%
-                      </div>
+                  {/* Resource Health (single unified floor & unit list) */}
+                  <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col self-start">
+                    <div className="flex flex-wrap justify-between items-baseline gap-2 mb-4 pb-3 border-b border-slate-200 dark:border-[#1E3B33]">
+                      <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Resource health</h3>
+                      <span className="text-[13px] font-mono tabular-nums text-slate-600 dark:text-[#9FB3AC]">
+                        Inpatient {inpatientOccupancyRate}% · Total {totalOccupancyRate}%
+                      </span>
                     </div>
 
-                    <div className="space-y-6 flex-1 overflow-y-auto pr-2">
-                      {/* Total Inpatient Summary */}
-                      <div className="p-4 bg-white/30 rounded-xl border border-white/20 mb-2">
-                        <div className="flex justify-between items-end mb-2">
-                          <div>
-                            <p className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">Inpatient Occupancy Rate (Excl. Closed Units)</p>
-                            <p className="text-xl font-bold text-slate-800">{inpatientOccupancyRate}%</p>
-                          </div>
-                          <p className="text-[11px] font-bold text-slate-500">{inpatientOccupied} / {inpatientTotalSlots} Inpatient Beds</p>
-                        </div>
-                        <div className="h-2 bg-slate-200 rounded-full overflow-hidden">
-                          <motion.div 
-                            initial={{ width: 0 }}
-                            animate={{ width: `${inpatientOccupancyRate}%` }}
-                            className="h-full bg-teal-600 rounded-full"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Floor Summaries */}
-                      {(() => {
-                        const firstFloor = stats.find(s => s.name === "1st Floor");
-                        const zoneA = stats.find(s => s.name === "Zone A");
-                        const zoneB = stats.find(s => s.name === "Zone B");
-                        const zoneC = stats.find(s => s.name === "Zone C");
-                        const fourthFloor = stats.find(s => s.name === "4th Floor");
-                        
-                        const thirdFloorOccupied = (zoneA?.occupied || 0) + (zoneB?.occupied || 0) + (zoneC?.occupied || 0);
-                        const thirdFloorTotal = (zoneA?.total || 0) + (zoneB?.total || 0) + (zoneC?.total || 0);
-                        const thirdFloorPerc = thirdFloorTotal > 0 ? ((thirdFloorOccupied / thirdFloorTotal) * 100).toFixed(1) : "0";
-
+                    <div className="divide-y divide-slate-200 dark:divide-[#1E3B33]">
+                      {stats.map((s) => {
+                        const pct = s.total > 0 ? (s.occupied / s.total) * 100 : 0;
+                        const cappedWidth = Math.min(100, pct);
                         return (
-                          <div className="grid grid-cols-1 gap-4 py-3 border-y border-white/25">
-                             <div className="flex justify-between items-center bg-brand-primary/10 p-3.5 rounded-xl border border-teal-400/10">
-                               <span className="text-[11px] font-bold text-brand-primary uppercase">1st Floor</span>
-                               <span className="text-xs font-mono font-bold text-teal-700">{firstFloor ? ((firstFloor.occupied/firstFloor.total)*100).toFixed(1) : 0}%</span>
-                             </div>
-                             <div className="flex justify-between items-center bg-brand-primary/10 p-3.5 rounded-xl border border-teal-400/10">
-                               <span className="text-[11px] font-bold text-brand-primary uppercase">3rd Floor (Zone A+B+C)</span>
-                               <span className="text-xs font-mono font-bold text-teal-700">{thirdFloorPerc}%</span>
-                             </div>
-                             <div className="flex justify-between items-center bg-brand-primary/10 p-3.5 rounded-xl border border-teal-400/10">
-                               <span className="text-[11px] font-bold text-brand-primary uppercase">4th Floor</span>
-                               <span className="text-xs font-mono font-bold text-teal-700">{fourthFloor ? ((fourthFloor.occupied/fourthFloor.total)*100).toFixed(1) : 0}%</span>
-                             </div>
-                          </div>
-                        );
-                      })()}
-
-                      {stats.map(s => (
-                        <button
-                          type="button"
-                          key={s.name}
-                          onClick={() => {
-                            setZoneFilter(s.name);
-                            setPaymentFilter('all');
-                            setCurrentView('patients');
-                          }}
-                          className="w-full text-left space-y-2 p-2 -mx-2 rounded-lg hover:bg-slate-100/80 dark:hover:bg-emerald-950/50 transition-colors cursor-pointer"
-                          title={`Filter Patient Registry to ${s.name}`}
-                        >
-                          <div className="flex justify-between text-[11px] font-bold uppercase tracking-wide">
-                            <span className="text-brand-primary">{s.name}</span>
-                            <div className="flex gap-2 tabular-nums">
-                              <span className="text-teal-700 font-mono">{((s.occupied / s.total) * 100).toFixed(1)}%</span>
-                              <span className="text-slate-400 font-normal">({s.occupied} / {s.total})</span>
+                          <button
+                            type="button"
+                            key={s.name}
+                            onClick={() => {
+                              setZoneFilter(s.name);
+                              setPaymentFilter('all');
+                              setCurrentView('patients');
+                            }}
+                            className="w-full text-left py-3 first:pt-1 last:pb-1 space-y-1.5 hover:bg-slate-50 dark:hover:bg-[#18322C] -mx-2 px-2 rounded-md transition-colors cursor-pointer"
+                            title={`Filter Patient Registry to ${s.name}`}
+                          >
+                            <div className="flex justify-between items-baseline gap-2 text-[13px]">
+                              <span className="font-medium text-slate-900 dark:text-[#E7F0ED]">{s.name}</span>
+                              <div className="flex items-baseline gap-2 font-mono tabular-nums shrink-0">
+                                <span className={`font-semibold ${pct > 80 ? 'text-red-700 dark:text-[#FCA5A5]' : 'text-[#047857] dark:text-[#10B981]'}`}>
+                                  {pct.toFixed(1)}%
+                                </span>
+                                <span className="text-slate-600 dark:text-[#9FB3AC]">
+                                  ({s.occupied} / {s.total})
+                                </span>
+                              </div>
                             </div>
-                          </div>
-                          <div className="h-1.5 bg-slate-200/70 rounded-full overflow-hidden">
-                            <div
-                              style={{ width: `${(s.occupied / s.total) * 100}%` }}
-                              className={`h-full rounded-full transition-all duration-300 ${s.occupied / s.total > 0.8 ? 'bg-red-500' : 'bg-teal-600'}`}
-                            />
-                          </div>
-                        </button>
-                      ))}
+                            <div className="h-1.5 bg-slate-200 dark:bg-[#0F201C] rounded-full overflow-hidden">
+                              <div
+                                style={{ width: `${cappedWidth}%` }}
+                                className={`h-full rounded-full ${pct > 80 ? 'bg-[#EF4444]' : 'bg-[#10B981]'}`}
+                              />
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -4423,13 +4545,14 @@ export default function App() {
                     className="space-y-8"
                   >
                     {(!hasORList || orList.length === 0) && orOccupancyPatients.length === 0 ? (
-                      <div className="flex flex-col items-center justify-center p-16 bg-white/60 backdrop-blur-md rounded-2xl border border-white/40 shadow-sm text-center">
-                        <FileSpreadsheet className="w-16 h-16 text-indigo-300 mb-4 animate-pulse" />
-                        <h3 className="text-lg font-extrabold text-slate-800 tracking-tight">No OR Schedule Data Loaded</h3>
-                        <p className="text-sm text-slate-500 max-w-md mt-2">
-                          Please upload the latest Operating Room List spreadsheet to generate elegant high-fidelity analytics, room schedules, filters, and downloads.
+                      <div className="flex flex-col items-center justify-center p-12 bg-white dark:bg-[#142924] rounded-lg border border-slate-200 dark:border-[#1E3B33] text-center">
+                        <FileSpreadsheet className="w-10 h-10 text-slate-500 dark:text-[#9FB3AC] mb-3" />
+                        <h3 className="text-[16px] font-semibold text-slate-900 dark:text-[#E7F0ED]">No OR schedule data loaded</h3>
+                        <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] max-w-md mt-2">
+                          Upload the latest operating room schedule spreadsheet to view room timelines, case counts, and exportable sheets.
                         </p>
                         <button
+                          type="button"
                           onClick={() => {
                             const input = document.createElement('input');
                             input.type = 'file';
@@ -4439,10 +4562,10 @@ export default function App() {
                             };
                             input.click();
                           }}
-                          className="mt-6 flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 rounded-xl text-xs font-bold text-white transition-all cursor-pointer shadow-sm active:scale-95"
+                          className="mt-5 flex items-center gap-2 px-4 py-2 bg-brand-primary hover:bg-brand-hover rounded-md text-[13px] font-semibold text-white dark:text-[#062019] transition-colors cursor-pointer"
                         >
                           <Upload className="w-4 h-4" />
-                          Upload OR Sheet
+                          Upload OR sheet
                         </button>
                       </div>
                     ) : (
@@ -4451,27 +4574,25 @@ export default function App() {
                           const times = getORListStartAndEndTimes(orList);
                           if (times.start || times.end) {
                             return (
-                              <div className="bg-gradient-to-r from-slate-800 to-indigo-950 text-white p-5 rounded-2xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shadow-md border border-slate-700/50">
+                              <div className="bg-white dark:bg-[#142924] text-slate-900 dark:text-[#E7F0ED] p-4 rounded-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 border border-slate-200 dark:border-[#1E3B33]">
                                 <div className="flex items-center gap-3">
-                                  <div className="p-2.5 bg-indigo-500/20 text-indigo-300 rounded-xl">
-                                    <Clock className="w-5 h-5 animate-pulse" />
-                                  </div>
+                                  <Clock className="w-4 h-4 text-brand-primary shrink-0" />
                                   <div>
-                                    <h4 className="text-sm font-extrabold tracking-tight">Operating Room Scheduled Operating Hours / ساعات عمل غرف العمليات المقررة</h4>
-                                    <p className="text-[10px] text-indigo-200 mt-0.5 font-medium">Derived dynamically from the uploaded source OR list spreadsheet</p>
+                                    <h4 className="text-[14px] font-semibold">Operating room scheduled hours / ساعات عمل غرف العمليات المقررة</h4>
+                                    <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">Derived from the uploaded OR schedule spreadsheet</p>
                                   </div>
                                 </div>
-                                <div className="flex items-center gap-4 text-xs font-mono font-bold">
+                                <div className="flex flex-wrap items-center gap-3 text-[13px] font-mono tabular-nums">
                                   {times.start && (
-                                    <div className="bg-white/10 px-3.5 py-2 rounded-xl border border-white/10 flex items-center gap-2">
-                                      <span className="text-indigo-300 uppercase tracking-wider text-[10px]">Start Time / البدء:</span>
-                                      <span className="text-sm tracking-tight text-white">{times.start}</span>
+                                    <div className="bg-slate-50 dark:bg-[#0F201C] px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E3B33] flex items-center gap-2">
+                                      <span className="text-slate-600 dark:text-[#9FB3AC]">Start / البدء:</span>
+                                      <span className="font-semibold text-slate-900 dark:text-[#E7F0ED]">{times.start}</span>
                                     </div>
                                   )}
                                   {times.end && (
-                                    <div className="bg-white/10 px-3.5 py-2 rounded-xl border border-white/10 flex items-center gap-2">
-                                      <span className="text-indigo-300 uppercase tracking-wider text-[10px]">End Time / الانتهاء:</span>
-                                      <span className="text-sm tracking-tight text-white">{times.end}</span>
+                                    <div className="bg-slate-50 dark:bg-[#0F201C] px-3 py-1.5 rounded-md border border-slate-200 dark:border-[#1E3B33] flex items-center gap-2">
+                                      <span className="text-slate-600 dark:text-[#9FB3AC]">End / الانتهاء:</span>
+                                      <span className="font-semibold text-slate-900 dark:text-[#E7F0ED]">{times.end}</span>
                                     </div>
                                   )}
                                 </div>
@@ -4481,80 +4602,77 @@ export default function App() {
                           return null;
                         })()}
 
-                        {/* Stats Section with elegant cards */}
-                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-                          <StatCard 
-                            label=" Formal TOTAL OR List" 
-                            value={`${orStats.total}`} 
-                            subValue="Total scheduled cases" 
-                            icon={<Users className="text-indigo-600" />} 
-                            color="indigo" 
-                          />
-                          <StatCard 
-                            label="Doctor Case (DC)" 
-                            value={`${orStats.dcCount}`} 
-                            subValue="Doctor Case surgery" 
-                            icon={<Clock className="text-amber-600" />} 
-                            color="yellow" 
-                          />
-                          <StatCard 
-                            label="Hospital Case (HC)" 
-                            value={`${orStats.hcCount}`} 
-                            subValue="Hospital Case" 
-                            icon={<Building2 className="text-purple-600" />} 
-                            color="purple" 
-                          />
-                          <StatCard 
-                            label="IN Patients" 
-                            value={`${orStats.inCount}`} 
-                            subValue="Currently Admitted Patients" 
-                            icon={<ShieldCheck className="text-blue-600" />} 
-                            color="sky" 
-                          />
-                          <StatCard 
-                            label="OUT Patients" 
-                            value={`${orStats.outCount}`} 
-                            subValue="Not Currently Admitted Patients" 
-                            icon={<CheckCircle2 className="text-emerald-600" />} 
-                            color="teal" 
-                          />
-                          <StatCard 
-                            label="Cumulative OR Time Use" 
-                            value={cumulativeORData ? `${cumulativeORData.timeUtilization.toFixed(1)}%` : '—'} 
-                            subValue={cumulativeORData ? `MTD 24h · ${Math.round(cumulativeORData.bookedMinutes / 60)}h booked · ${cumulativeORData.daysRecorded}/${cumulativeORData.daysInMonth}d` : 'Month-to-Date 24h'} 
-                            icon={<Clock className="text-indigo-600" />} 
-                            color="indigo" 
-                            highlighted={true}
-                          />
-                          <StatCard 
-                            label="Cumulative OR Room Use" 
-                            value={cumulativeORData ? `${cumulativeORData.roomUtilization.toFixed(1)}%` : '—'} 
-                            subValue={cumulativeORData ? `MTD · ${cumulativeORData.casesTotal} cases · DC ${cumulativeORData.dcCount} / HC ${cumulativeORData.hcCount}` : 'Theatres utilized MTD'} 
-                            icon={<Building2 className="text-purple-600" />} 
-                            color="purple" 
-                            highlighted={true}
-                          />
-                          <StatCard 
-                            label="Discharged OR Patients" 
-                            value={`${orStats.dischargedCount}`} 
-                            subValue="Discharged OR Patients" 
-                            icon={<LogOut className="text-pink-600" />} 
-                            color="pink" 
-                          />
-                          <StatCard 
-                            label="Post SICU" 
-                            value={`${orStats.sicuCount}`} 
-                            subValue="Surgical ICU Cases" 
-                            icon={<Activity className="text-rose-600" />} 
-                            color="rose" 
-                          />
-                          <StatCard 
-                            label="Over List" 
-                            value={`${overList.length}`} 
-                            subValue="Admitted OR-x not in List" 
-                            icon={<AlertCircle className="text-orange-600" />} 
-                            color="orange" 
-                          />
+                        {/* OR Plain Figure Rows */}
+                        <div className="space-y-4">
+                          <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                            <StatCard
+                              label="Total OR list"
+                              value={`${orStats.total}`}
+                              subValue="Scheduled cases"
+                              icon={<Users />}
+                              highlighted={true}
+                            />
+                            <StatCard
+                              label="Doctor case (DC)"
+                              value={`${orStats.dcCount}`}
+                              subValue="Doctor case surgery"
+                              icon={<Clock />}
+                            />
+                            <StatCard
+                              label="Hospital case (HC)"
+                              value={`${orStats.hcCount}`}
+                              subValue="Hospital case"
+                              icon={<Building2 />}
+                            />
+                            <StatCard
+                              label="IN patients"
+                              value={`${orStats.inCount}`}
+                              subValue="Currently admitted"
+                              icon={<ShieldCheck />}
+                            />
+                            <StatCard
+                              label="OUT patients"
+                              value={`${orStats.outCount}`}
+                              subValue="Not currently admitted"
+                              icon={<CheckCircle2 />}
+                            />
+                          </div>
+
+                          <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                            <StatCard
+                              label="Cumulative OR time use"
+                              value={cumulativeORData ? `${cumulativeORData.timeUtilization.toFixed(1)}%` : '—'}
+                              subValue={cumulativeORData ? `MTD 24h · ${Math.round(cumulativeORData.bookedMinutes / 60)}h booked · ${cumulativeORData.daysRecorded}/${cumulativeORData.daysInMonth}d` : 'Month-to-date 24h'}
+                              icon={<Clock />}
+                              highlighted={true}
+                            />
+                            <StatCard
+                              label="Cumulative OR room use"
+                              value={cumulativeORData ? `${cumulativeORData.roomUtilization.toFixed(1)}%` : '—'}
+                              subValue={cumulativeORData ? `MTD · ${cumulativeORData.casesTotal} cases · DC ${cumulativeORData.dcCount} / HC ${cumulativeORData.hcCount}` : 'Theatres utilized MTD'}
+                              icon={<Building2 />}
+                              highlighted={true}
+                            />
+                            <StatCard
+                              label="Discharged OR patients"
+                              value={`${orStats.dischargedCount}`}
+                              subValue="Discharged OR patients"
+                              icon={<LogOut />}
+                            />
+                            <StatCard
+                              label="Post SICU"
+                              value={`${orStats.sicuCount}`}
+                              subValue="Surgical ICU cases"
+                              icon={<Activity />}
+                            />
+                            <StatCard
+                              label="Over list"
+                              value={`${overList.length}`}
+                              subValue="Admitted OR-x not in list"
+                              icon={<AlertCircle />}
+                              color={overList.length > 0 ? 'amber' : undefined}
+                            />
+                          </div>
                         </div>
 
                         {/* Cumulative OR Utilization Analytics Drawer */}
@@ -4564,94 +4682,89 @@ export default function App() {
                           error={cumulativeORError}
                         />
 
-                        {/* Downloadable Sheet Buttons Container just under Stats squares */}
-                        <div className="bg-white dark:bg-[#0f201c] p-4 rounded-2xl border border-slate-200/90 dark:border-emerald-500/20 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-                          <div className="flex items-center gap-2.5">
-                            <Download className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
-                            <div>
-                              <h4 className="text-xs font-extrabold text-slate-800 dark:text-slate-100 tracking-tight">OR List Downloads / تحميلات قائمة العمليات</h4>
-                              <p className="text-[10px] text-slate-500 dark:text-slate-400">Generate and export formatted reports directly based on OR operations scheduling list</p>
-                            </div>
+                        {/* Downloadable Sheet Buttons Container */}
+                        <div className="bg-white dark:bg-[#142924] p-4 rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col gap-3">
+                          <div>
+                            <h4 className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED]">OR list downloads / تحميلات قائمة العمليات</h4>
+                            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">Export formatted workbooks generated from the current OR schedule</p>
                           </div>
-                          <div className="flex flex-wrap items-center gap-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
+                              type="button"
                               onClick={handleORSync}
                               disabled={loading || !!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <RefreshCw className={`w-4 h-4 ${processing === 'Syncing OR List with Occupancy' ? 'animate-spin' : ''}`} />
-                              {processing === 'Syncing OR List with Occupancy' ? 'Syncing...' : 'Sync with Occupancy Sheet'}
+                              {processing === 'Syncing OR List with Occupancy' ? 'Syncing...' : 'Sync with occupancy sheet'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadORAdmissionsReport}
                               disabled={!!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading OR Admissions Sheet' ? 'Generating...' : 'Download OR Admissions Sheet'}
+                              {processing === 'Downloading OR Admissions Sheet' ? 'Generating...' : 'OR admissions sheet'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadRefinedORListSimpleReport}
                               disabled={!!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading Simple Refined OR List' ? 'Generating...' : "Download Simple Refined OR List"}
+                              {processing === 'Downloading Simple Refined OR List' ? 'Generating...' : 'Simple OR list'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadRefinedORListReport}
                               disabled={!!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading Refined OR List Sheet' ? 'Generating...' : "OR Filtered sheets"}
+                              {processing === 'Downloading Refined OR List Sheet' ? 'Generating...' : 'OR filtered sheets'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadORTimelineReport}
                               disabled={!!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading OR Timeline Graphics' ? 'Generating...' : 'Download Timeline Sheet (Graph)'}
+                              {processing === 'Downloading OR Timeline Graphics' ? 'Generating...' : 'Timeline sheet (graph)'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadOverListReport}
                               disabled={!!processing || overList.length === 0}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-pink-600 to-rose-600 hover:from-pink-700 hover:to-rose-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading Over List Sheet' ? 'Generating...' : "Download Over List Sheet"}
+                              {processing === 'Downloading Over List Sheet' ? 'Generating...' : 'Over list sheet'}
                             </button>
                             <button
+                              type="button"
                               onClick={downloadORReconciliationReport}
                               disabled={!!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-teal-600 to-emerald-600 hover:from-teal-700 hover:to-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs disabled:opacity-50 active:scale-95 shrink-0"
+                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium rounded-md cursor-pointer transition-colors disabled:opacity-50 shrink-0"
                             >
                               <Download className="w-4 h-4" />
-                              {processing === 'Downloading OR Reconciliation Sheet' ? 'Generating...' : "Download OR Reconciliation Sheet"}
-                            </button>
-                            <button
-                              onClick={() => handleOpenResetModal('or')}
-                              disabled={loading || !!processing}
-                              className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition shadow-xs cursor-pointer active:scale-95 shrink-0 disabled:opacity-50 bg-rose-600 hover:bg-rose-700 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
-                              title="Reset current OR schedule data"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                              {loading ? 'Processing...' : 'Reset OR List Data'}
+                              {processing === 'Downloading OR Reconciliation Sheet' ? 'Generating...' : 'OR reconciliation sheet'}
                             </button>
                           </div>
                         </div>
 
                         {/* Interactive Gantt Timeline Board */}
-                        <div className="bg-white/60 backdrop-blur-md p-6 rounded-2xl border border-white/40 shadow-xs space-y-6">
-                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-indigo-500/10 pb-4">
+                        <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] space-y-5">
+                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
                             <div>
-                              <h3 className="text-base font-extrabold text-brand-primary tracking-tight flex items-center gap-1.5">
-                                <Activity className="w-5 h-5 text-indigo-600 animate-pulse" />
-                                Operating Room Live Occupancy Tracker Timeline
+                              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2">
+                                <Activity className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />
+                                Operating room live occupancy timeline
                               </h3>
-                              <p className="text-xs text-slate-500 font-medium mt-1">
-                                Horizontal time-lapse visualization mapped by room, showing patient details and times of occupancy since earliest scheduled case.
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                                Scheduled cases plotted by room and time window since the earliest case.
                               </p>
                             </div>
                           </div>
@@ -4751,17 +4864,17 @@ export default function App() {
                             return (
                               <div className="space-y-4">
                                 {rooms.length === 0 ? (
-                                  <div className="text-center p-8 bg-slate-50 border border-dashed border-slate-200 rounded-xl text-xs text-slate-400 font-semibold">
-                                    {orSearchQuery ? `No active schedules matched "${orSearchQuery}" on Gantt.` : 'No patients with parsed schedulers found to plot on Gantt.'}
+                                  <div className="text-center p-8 bg-slate-50 dark:bg-[#0F201C] border border-dashed border-slate-200 dark:border-[#1E3B33] rounded-lg text-[13px] text-slate-600 dark:text-[#9FB3AC]">
+                                    {orSearchQuery ? `No active schedules matched "${orSearchQuery}" on timeline.` : 'No patients with parsed schedules found to plot on timeline.'}
                                   </div>
                                 ) : (
-                                  <div className="overflow-x-auto rounded-xl border border-slate-150 shadow-3xs">
-                                    <div className="min-w-[880px] bg-slate-50/50 p-4 select-none relative font-sans">
+                                  <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1E3B33] custom-scrollbar">
+                                    <div className="min-w-[1040px] bg-slate-50/70 dark:bg-[#0F201C] p-4 pr-10 select-none relative">
                                       {/* Hourly Ruler Header */}
-                                      <div className="grid grid-cols-[180px_1fr] border-b border-slate-200 pb-2">
-                                        <div className="text-xs font-extrabold text-slate-700">Room Name</div>
-                                        <div className="relative h-6 text-[10px] font-black text-slate-400 uppercase tracking-wider font-mono">
-                                          {hourTicks.map((tick, tIdx) => {
+                                      <div className="grid grid-cols-[180px_1fr] border-b border-slate-200 dark:border-[#1E3B33] pb-2">
+                                        <div className="text-[13px] font-semibold text-slate-700 dark:text-[#E7F0ED]">Room name</div>
+                                        <div className="relative h-6 text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums">
+                                          {hourTicks.map((tick) => {
                                             const pct = ((tick - minMins) / totalDuration) * 100;
                                             const h = Math.floor(tick / 60);
                                             const formated = `${String(h).padStart(2, '0')}:00`;
@@ -4779,7 +4892,7 @@ export default function App() {
                                       </div>
 
                                       {/* Rooms Grid with tracks */}
-                                      <div className="divide-y divide-slate-150 py-1">
+                                      <div className="divide-y divide-slate-200 dark:divide-[#1E3B33] py-1">
                                         {rooms.map(room => {
                                           const roomSurgeries = roomsMapData[room];
                                           
@@ -4819,28 +4932,28 @@ export default function App() {
                                           });
 
                                           const numLanes = lanes.length > 0 ? lanes.length : 1;
-                                          const trackHeightPx = numLanes * 50 + 4; // 50px tall block per lane + padding
+                                          const trackHeightPx = numLanes * 64 + 6;
 
                                           return (
-                                            <div key={room} className="grid grid-cols-[180px_1fr] py-3.5 items-center hover:bg-slate-50/40 relative">
+                                            <div key={room} className="grid grid-cols-[180px_1fr] py-3 items-center relative">
                                               {/* Room Label */}
-                                              <div className="flex items-center gap-2 pr-3 border-r border-slate-150 py-2">
-                                                <span className="w-2.5 h-2.5 rounded-full bg-indigo-650 bg-indigo-600 shadow-3xs" />
-                                                <span className="font-extrabold text-slate-800 text-[12px] font-mono tracking-tight">{room}</span>
-                                                <span className="text-[9px] bg-indigo-50 text-indigo-700 px-1.5 py-0.5 rounded-full font-extrabold font-mono">
+                                              <div className="flex items-center gap-2 pr-3 border-r border-slate-200 dark:border-[#1E3B33] py-2">
+                                                <span className="w-2 h-2 rounded-full bg-[#10B981] shrink-0" />
+                                                <span className="font-semibold text-slate-900 dark:text-[#E7F0ED] text-[13px] font-mono">{room}</span>
+                                                <span className="text-[13px] bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-700 dark:text-[#E7F0ED] px-2 py-0.5 rounded-full font-mono tabular-nums">
                                                   {roomSurgeries.length}
                                                 </span>
                                               </div>
 
                                               {/* Timeline Track with absolute capsules */}
-                                              <div className="relative transition-all duration-300" style={{ height: `${trackHeightPx}px` }}>
+                                              <div className="relative" style={{ height: `${trackHeightPx}px` }}>
                                                 {/* Vertical Hour Tick Guidelines */}
-                                                {hourTicks.map((tick, tIdx) => {
+                                                {hourTicks.map((tick) => {
                                                   const pct = ((tick - minMins) / totalDuration) * 100;
                                                   return (
                                                     <div
                                                       key={`line-${tick}`}
-                                                      className="absolute top-0 bottom-0 border-l border-dashed border-slate-200/60 pointer-events-none"
+                                                      className="absolute top-0 bottom-0 border-l border-dashed border-slate-300/70 dark:border-[#1E3B33] pointer-events-none"
                                                       style={{ left: `${pct}%` }}
                                                     />
                                                   );
@@ -4854,41 +4967,38 @@ export default function App() {
 
                                                   const isHc = isHospitalCase(p);
 
-                                                  const colors = isVip
-                                                    ? { bg: 'bg-amber-50 hover:bg-amber-100 text-[#7c2d12] hover:shadow-amber-250/30' }
+                                                  const capsuleTone = isVip
+                                                    ? 'bg-amber-50 dark:bg-[#2A2210] border-amber-400 dark:border-[#F59E0B]/60 text-amber-950 dark:text-[#FDE68A]'
                                                     : isHc
-                                                    ? { bg: 'bg-purple-50 hover:bg-purple-100/80 text-[#581c87] hover:shadow-purple-250/30' }
-                                                    : { bg: 'bg-blue-50 hover:bg-blue-100/80 text-[#1e3a8a] hover:shadow-blue-250/30' };
+                                                    ? 'bg-emerald-50 dark:bg-[#142924] border-emerald-400 dark:border-[#10B981]/60 text-slate-900 dark:text-[#E7F0ED]'
+                                                    : 'bg-white dark:bg-[#142924] border-slate-300 dark:border-[#1E3B33] text-slate-900 dark:text-[#E7F0ED]';
 
                                                   return (
                                                     <div
                                                       key={pIdx}
-                                                      className="absolute p-2.5 rounded-xl border flex flex-col justify-center gap-0.5 cursor-pointer select-none transition-all duration-200 hover:scale-[1.01] hover:shadow-sm overflow-hidden"
+                                                      className={`absolute px-2.5 py-1.5 rounded-md border flex flex-col justify-center gap-0.5 cursor-pointer select-none overflow-hidden transition-colors ${capsuleTone}`}
                                                       style={{
                                                         left: `${leftPct}%`,
-                                                        width: `${Math.max(12, widthPct)}%`,
-                                                        top: `${laneIndex * 50 + 4}px`,
-                                                        height: '42px',
-                                                        backgroundColor: isVip ? '#fef3c7' : isHc ? '#f3e8ff' : '#eff6ff',
-                                                        color: isVip ? '#78350f' : isHc ? '#581c87' : '#1e3a8a',
-                                                        borderColor: isVip ? '#fcd34d' : isHc ? '#d8b4fe' : '#93c5fd'
+                                                        width: `${Math.max(14, widthPct)}%`,
+                                                        top: `${laneIndex * 64 + 4}px`,
+                                                        height: '56px',
                                                       }}
                                                       onMouseEnter={() => setHoveredPatient(p)}
                                                       onMouseLeave={() => setHoveredPatient(null)}
                                                     >
-                                                      <div className="flex items-center gap-1 min-w-0">
-                                                        {isVip && <Crown className="w-2.5 h-2.5 text-amber-500 fill-amber-400 shrink-0" />}
+                                                      <div className="flex items-center gap-1.5 min-w-0">
+                                                        {isVip && <Crown className="w-3.5 h-3.5 text-amber-600 dark:text-[#F59E0B] shrink-0" />}
                                                         {!isVip && isHc ? (
-                                                          <Building2 className="w-2.5 h-2.5 text-purple-500 shrink-0" />
+                                                          <Building2 className="w-3.5 h-3.5 text-[#047857] dark:text-[#10B981] shrink-0" />
                                                         ) : !isVip ? (
-                                                          <Clock className="w-2.5 h-2.5 text-blue-600 shrink-0" />
+                                                          <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC] shrink-0" />
                                                         ) : null}
-                                                        <span className="font-extrabold text-[10px] truncate leading-none tracking-tight">
+                                                        <span className="font-semibold text-[13px] truncate leading-tight">
                                                           {p.patientName}
                                                         </span>
                                                       </div>
-                                                      <div className="text-[8px] font-semibold text-slate-500 truncate leading-none">
-                                                        Dr. {p.surgeonName || "Unknown"} • {p.startTime}-{p.endTime}
+                                                      <div className="text-[13px] text-slate-700 dark:text-[#9FB3AC] truncate leading-tight">
+                                                        Dr. {p.surgeonName || "Unknown"} · {p.startTime}-{p.endTime}
                                                       </div>
                                                     </div>
                                                   );
@@ -4903,31 +5013,31 @@ export default function App() {
                                 )}
 
                                 {/* Interactive detail panel when hovering */}
-                                <div className="transition-all duration-300">
+                                <div>
                                   {hoveredPatient ? (
-                                    <div className="bg-indigo-500/5 border border-indigo-500/10 p-4 rounded-xl flex flex-col md:flex-row justify-between md:items-center gap-3 animate-fade-in">
+                                    <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] p-4 rounded-lg flex flex-col md:flex-row justify-between md:items-center gap-3">
                                       <div className="space-y-1">
-                                        <span className="text-[9px] bg-indigo-100 text-indigo-800 px-2.5 py-0.5 rounded-full font-extrabold font-mono uppercase tracking-wider">
-                                          Hovered Patient Details
+                                        <span className="inline-block text-[13px] text-slate-600 dark:text-[#9FB3AC] font-medium">
+                                          Hovered patient details
                                         </span>
-                                        <h4 className="text-sm font-black text-slate-800 flex items-center gap-1.5 mt-1">
+                                        <h4 className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-1.5">
                                           {hoveredPatient.patientName}
                                           {(isVipMatcher(hoveredPatient.patientName) ||
                                             String(hoveredPatient.flClassName || "").toUpperCase().includes("VIP")) && (
                                             <VipBadge />
                                           )}
                                         </h4>
-                                        <p className="text-xs text-slate-500 leading-relaxed font-semibold">
-                                          Operation: <span className="text-slate-700 font-bold">{hoveredPatient.engOperationName || hoveredPatient.arOperationName}</span>
+                                        <p className="text-[13px] text-slate-700 dark:text-[#9FB3AC]">
+                                          Operation: <span className="text-slate-900 dark:text-[#E7F0ED] font-medium">{hoveredPatient.engOperationName || hoveredPatient.arOperationName}</span>
                                         </p>
-                                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-slate-400 font-semibold font-mono mt-1">
-                                          <span>MRN: <strong className="text-slate-600 font-bold">{hoveredPatient.mrn || "—"}</strong></span>
-                                          <span>Surgeon: <strong className="text-slate-600 font-bold">{hoveredPatient.surgeonName || "—"}</strong></span>
-                                          <span>Room: <strong className="text-slate-600 font-bold">{hoveredPatient.orRoom}</strong></span>
-                                          <span>Timing: <strong className="text-indigo-600 font-bold">{hoveredPatient.startTime} - {hoveredPatient.endTime}</strong></span>
+                                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">
+                                          <span>MRN: <strong className="text-slate-900 dark:text-[#E7F0ED] font-semibold">{hoveredPatient.mrn || "—"}</strong></span>
+                                          <span>Surgeon: <strong className="text-slate-900 dark:text-[#E7F0ED] font-semibold">{hoveredPatient.surgeonName || "—"}</strong></span>
+                                          <span>Room: <strong className="text-slate-900 dark:text-[#E7F0ED] font-semibold">{hoveredPatient.orRoom}</strong></span>
+                                          <span>Timing: <strong className="text-[#047857] dark:text-[#10B981] font-semibold">{hoveredPatient.startTime} - {hoveredPatient.endTime}</strong></span>
                                         </div>
                                       </div>
-                                      <div className="flex gap-2">
+                                      <div className="flex flex-wrap gap-2">
                                         {(() => {
                                           const matchingDisc = dischargedPatients.find(discPt => {
                                             const nameMatch = isClientNameMatch(hoveredPatient.patientName, discPt.name);
@@ -4936,29 +5046,25 @@ export default function App() {
                                           });
                                           if (!matchingDisc) return null;
                                           return (
-                                            <span className="px-2.5 py-1 text-[9px] font-black font-mono border border-pink-205 bg-pink-50 text-pink-700 rounded-full tracking-wider uppercase flex items-center gap-1 shadow-3xs">
-                                              <LogOut className="w-2.5 h-2.5 text-pink-500" />
-                                              Discharged OR Patient (Room {matchingDisc.room})
+                                            <span className="px-2.5 py-1 text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED] rounded-md flex items-center gap-1.5">
+                                              <LogOut className="w-3.5 h-3.5 text-slate-600 dark:text-[#9FB3AC]" />
+                                              Discharged OR patient (Room {matchingDisc.room})
                                             </span>
                                           );
                                         })()}
                                         {hoveredPatient.postC && (
-                                          <span className="px-2.5 py-1 text-[9px] font-black font-mono border border-rose-250 bg-rose-50 text-rose-800 rounded-full tracking-wider uppercase">
-                                            Admit Target: {hoveredPatient.postC}
+                                          <span className="px-2.5 py-1 text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED] rounded-md">
+                                            Admit target: {hoveredPatient.postC}
                                           </span>
                                         )}
-                                        <span className={`px-2.5 py-1 text-[9px] font-black font-mono border rounded-full tracking-wider uppercase ${
-                                          isHospitalCase(hoveredPatient)
-                                            ? 'border-purple-200 bg-purple-50 text-purple-800'
-                                            : 'border-blue-200 bg-blue-50 text-blue-800'
-                                        }`}>
+                                        <span className="px-2.5 py-1 text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED] rounded-md">
                                           Admission: {getORCaseType(hoveredPatient)}
                                         </span>
                                       </div>
                                     </div>
                                   ) : (
-                                    <div className="bg-slate-50 dark:bg-[#142924] border border-slate-200/80 dark:border-emerald-500/15 py-3 px-4 rounded-xl text-center text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                                      Hover or tap any surgery timeline capsule above to inspect surgical parameters, MRNs, and admission plans.
+                                    <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] py-3 px-4 rounded-lg text-center text-[13px] text-slate-600 dark:text-[#9FB3AC]">
+                                      Hover or tap any surgery timeline block above to inspect surgical parameters, MRNs, and admission plans.
                                     </div>
                                   )}
                                 </div>
@@ -4968,33 +5074,33 @@ export default function App() {
                         </div>
 
                         {/* Split layout: schedules and chart */}
-                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                           {/* Active room schedules column */}
                           <div className="lg:col-span-2 space-y-6">
-                            <div className="bg-white/60 backdrop-blur-md p-6 rounded-2xl border border-white/40 shadow-xs animate-fade-in">
-                              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6 pb-2 border-b border-indigo-500/10">
+                            <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33]">
+                              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-5 pb-3 border-b border-slate-200 dark:border-[#1E3B33]">
                                 <div className="flex items-center gap-2.5">
-                                  <span className="p-1 px-2.5 rounded-lg bg-indigo-500/10 text-indigo-700 text-[10px] uppercase font-mono font-black tracking-wide">Active</span>
-                                  <h3 className="font-extrabold text-brand-primary tracking-tight">
-                                    Operating Room Schedule Grid
+                                  <span className="px-2.5 py-0.5 rounded-md bg-slate-100 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium">Active</span>
+                                  <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                                    Operating room schedule grid
                                   </h3>
                                 </div>
                                 <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full sm:w-auto">
                                   <div className="relative">
-                                    <Search className="absolute left-3 top-2 w-4 h-4 text-slate-400" />
+                                    <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-500 dark:text-[#9FB3AC]" />
                                     <input
                                       type="text"
                                       placeholder="Search patients, surgeons, OR..."
                                       value={orSearchQuery}
                                       onChange={(e) => setOrSearchQuery(e.target.value)}
                                       aria-label="Search operating room patients, surgeons, or room numbers"
-                                      className="pl-9 pr-8 py-1.5 w-full sm:w-60 bg-slate-50 border border-slate-200 focus:bg-white focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-xs font-semibold rounded-xl text-slate-800 placeholder-slate-400 outline-hidden transition shadow-3xs"
+                                      className="pl-9 pr-8 py-1.5 w-full sm:w-64 bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] focus:bg-white dark:focus:bg-[#0F201C] focus:ring-2 focus:ring-brand-primary/30 text-[13px] font-medium rounded-md text-slate-900 dark:text-[#E7F0ED] placeholder-slate-500 dark:placeholder-[#9FB3AC] outline-none"
                                     />
                                     {orSearchQuery && (
                                       <button
                                         onClick={() => setOrSearchQuery('')}
                                         aria-label="Clear operating room search"
-                                        className="absolute right-2.5 top-1.5 w-5 h-5 flex items-center justify-center text-slate-500 hover:text-slate-700 text-xs font-bold"
+                                        className="absolute right-2.5 top-2 w-5 h-5 flex items-center justify-center text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED] text-[13px]"
                                       >
                                         ✕
                                       </button>
@@ -5003,7 +5109,7 @@ export default function App() {
                                 </div>
                               </div>
 
-                              <div className="space-y-6 max-h-[640px] overflow-y-auto pr-2">
+                              <div className="space-y-4 max-h-[640px] overflow-y-auto pr-1">
                                 {(() => {
                                   const query = deferredOrSearchQuery.toLowerCase().trim();
                                   const filteredOrList = orList.filter(p => {
@@ -5028,14 +5134,14 @@ export default function App() {
 
                                   if (filteredOrList.length === 0) {
                                     return (
-                                      <div className="text-center py-12 px-4 rounded-xl border border-dashed border-slate-200 dark:border-emerald-500/20 text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-[#142924]/40">
-                                        <Search className="w-8 h-8 mx-auto mb-2 text-slate-400" />
-                                        <p className="text-xs font-bold font-mono text-slate-700 dark:text-slate-200">
+                                      <div className="text-center py-10 px-4 rounded-lg border border-dashed border-slate-200 dark:border-[#1E3B33] text-slate-600 dark:text-[#9FB3AC] bg-slate-50 dark:bg-[#0F201C]">
+                                        <Search className="w-7 h-7 mx-auto mb-2 text-slate-500 dark:text-[#9FB3AC]" />
+                                        <p className="text-[13px] font-semibold text-slate-800 dark:text-[#E7F0ED]">
                                           {orSearchQuery.trim()
                                             ? `No cases matched "${orSearchQuery}"`
                                             : 'No scheduled OR cases for today'}
                                         </p>
-                                        <p className="text-[10px] text-slate-400 mt-1">
+                                        <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
                                           {orSearchQuery.trim()
                                             ? 'Try searching with a different name, surgeon, room, or operation.'
                                             : 'Upload an OR schedule spreadsheet or view live occupancy-based OR patients below.'}
@@ -5056,19 +5162,18 @@ export default function App() {
                                   return rooms.map(room => {
                                     const patientsInRoom = roomsMapData[room];
                                     return (
-                                      <div key={room} className="border border-slate-100 rounded-xl bg-white/40 overflow-hidden shadow-2xs">
-                                        <div className="px-4 py-3 bg-gradient-to-r from-slate-50 to-white border-b border-slate-100 flex justify-between items-center">
-                                          <div className="flex items-center gap-2.5">
-                                            <span className="w-2.5 h-2.5 rounded-full bg-indigo-600" />
-                                            <span className="font-extrabold text-slate-800 text-sm tracking-tight">{room}</span>
+                                      <div key={room} className="border border-slate-200 dark:border-[#1E3B33] rounded-lg bg-white dark:bg-[#142924] overflow-hidden">
+                                        <div className="px-4 py-3 bg-slate-50 dark:bg-[#0F201C] border-b border-slate-200 dark:border-[#1E3B33] flex justify-between items-center">
+                                          <div className="flex items-center gap-2">
+                                            <span className="w-2 h-2 rounded-full bg-[#10B981]" />
+                                            <span className="font-semibold text-slate-900 dark:text-[#E7F0ED] text-[14px] font-mono">{room}</span>
                                           </div>
-                                          <span className="text-[10px] bg-indigo-500/10 text-indigo-700 px-2.5 py-0.5 rounded-full font-extrabold">
-                                            {patientsInRoom.length} Patient{patientsInRoom.length > 1 ? 's' : ''}
+                                          <span className="text-[13px] bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] px-2.5 py-0.5 rounded-full font-medium tabular-nums">
+                                            {patientsInRoom.length} patient{patientsInRoom.length > 1 ? 's' : ''}
                                           </span>
                                         </div>
-                                        <div className="divide-y divide-slate-100">
+                                        <div className="divide-y divide-slate-200 dark:divide-[#1E3B33]">
                                           {patientsInRoom.map((p, idx) => {
-                                            const status = String(p.column3 || p.vt || "").toUpperCase();
                                             const isInOut = p.realStatus || "OUT";
                                             const matchingDisc = dischargedPatients.find(discPt => {
                                               const nameMatch = isClientNameMatch(p.patientName, discPt.name);
@@ -5077,47 +5182,43 @@ export default function App() {
                                             }) || null;
                                             const isDischarged = !!matchingDisc;
                                             return (
-                                              <div key={p.mrn ? `room-${room}-${p.mrn}` : `room-${room}-${p.patientName}-${idx}`} className="p-4 hover:bg-slate-50/40 transition flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-                                                <div className="space-y-1">
+                                              <div key={p.mrn ? `room-${room}-${p.mrn}` : `room-${room}-${p.patientName}-${idx}`} className="p-4 hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
+                                                <div className="space-y-1 min-w-0">
                                                   <div className="flex items-center gap-2 flex-wrap">
-                                                    <span className="text-xs font-bold text-slate-400 font-mono">#{p.serial || idx + 1}</span>
-                                                    <p className="text-sm font-extrabold text-slate-800">{p.patientName}</p>
+                                                    <span className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] font-mono">#{p.serial || idx + 1}</span>
+                                                    <p className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED]">{p.patientName}</p>
                                                     {isVipMatcher(p.patientName) && <VipBadge />}
-                                                    <span className="text-[10px] text-slate-400 font-mono font-bold">MRN: {p.mrn}</span>
+                                                    <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">MRN: {p.mrn}</span>
                                                   </div>
-                                                  <p className="text-xs text-slate-500 font-semibold">{p.arOperationName || p.engOperationName}</p>
-                                                  <div className="flex items-center gap-4 text-[10px] text-slate-400 font-semibold">
-                                                    <span>Surgeon: <strong className="text-slate-600 font-bold">{p.surgeonName}</strong></span>
-                                                    {p.column2 && <span>Eq: <strong className="text-slate-600 font-bold">{p.column2}</strong></span>}
+                                                  <p className="text-[13px] text-slate-700 dark:text-[#9FB3AC]">{p.arOperationName || p.engOperationName}</p>
+                                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-slate-600 dark:text-[#9FB3AC]">
+                                                    <span>Surgeon: <strong className="text-slate-800 dark:text-[#E7F0ED] font-medium">{p.surgeonName}</strong></span>
+                                                    {p.column2 && <span>Eq: <strong className="text-slate-800 dark:text-[#E7F0ED] font-medium">{p.column2}</strong></span>}
                                                   </div>
                                                 </div>
 
-                                                <div className="flex items-center gap-2.5 shrink-0">
+                                                <div className="flex flex-wrap items-center gap-2 shrink-0">
                                                   {p.startTime && (
-                                                    <span className="px-2 py-0.5 border border-slate-100 rounded-md text-[10px] text-slate-500 font-mono flex items-center gap-1 bg-white shadow-3xs">
-                                                      <Clock className="w-3 h-3 text-slate-400" />
+                                                    <span className="px-2 py-0.5 border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] text-slate-700 dark:text-[#E7F0ED] font-mono flex items-center gap-1 bg-slate-50 dark:bg-[#0F201C]">
+                                                      <Clock className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC]" />
                                                       {p.startTime} - {p.endTime || '...'}
                                                     </span>
                                                   )}
                                                   {isDischarged ? (
-                                                    <span className="px-2 py-0.5 rounded text-[9px] font-black tracking-wider border bg-pink-50 text-pink-700 border-pink-200 flex items-center gap-1 shadow-3xs">
-                                                      <LogOut className="w-2.5 h-2.5 text-pink-500" />
-                                                      Discharged {matchingDisc && matchingDisc.room ? `(Room ${matchingDisc.room})` : 'OR Patient'}
+                                                    <span className="px-2 py-0.5 rounded-md text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] flex items-center gap-1">
+                                                      <LogOut className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC]" />
+                                                      Discharged {matchingDisc && matchingDisc.room ? `(Room ${matchingDisc.room})` : 'OR patient'}
                                                     </span>
                                                   ) : (
-                                                    <span className={`px-2 py-0.5 rounded text-[9px] font-black tracking-wider border ${
-                                                      isInOut === "IN" 
-                                                        ? 'bg-blue-50 text-blue-800 border-blue-200' 
-                                                        : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                                    <span className={`px-2 py-0.5 rounded-md text-[13px] font-medium border ${
+                                                      isInOut === "IN"
+                                                        ? 'bg-emerald-50 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#10B981] border-emerald-300 dark:border-[#10B981]/40'
+                                                        : 'bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]'
                                                     }`}>
                                                       {isInOut === "IN" ? (p.admittedRoom ? `IN (${p.admittedRoom})` : 'IN') : 'OUT'}
                                                     </span>
                                                   )}
-                                                  <span className={`px-2 py-0.5 rounded text-[9px] font-black tracking-wider border ${
-                                                    isHospitalCase(p)
-                                                      ? 'bg-purple-50 text-purple-800 border-purple-200' 
-                                                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                                                  }`}>
+                                                  <span className="px-2 py-0.5 rounded-md text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED]">
                                                     {getORCaseType(p)}
                                                   </span>
                                                 </div>
@@ -5134,10 +5235,10 @@ export default function App() {
                           </div>
 
                           {/* Statistics breakdown */}
-                          <div className="bg-white/60 backdrop-blur-md p-6 rounded-2xl border border-white/40 shadow-xs flex flex-col h-fit">
-                            <div className="border-b border-indigo-600/10 pb-4 mb-4">
-                              <h3 className="font-extrabold text-brand-primary tracking-tight">OR Room Statistics</h3>
-                              <p className="text-[11px] text-slate-500 font-bold uppercase mt-1">Patient Volume & Density</p>
+                          <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col h-fit">
+                            <div className="border-b border-slate-200 dark:border-[#1E3B33] pb-3 mb-4">
+                              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">OR room statistics</h3>
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">Patient volume and density</p>
                             </div>
                             <div className="space-y-4">
                               {(() => {
@@ -5153,18 +5254,18 @@ export default function App() {
                                   const count = roomsMapData[r].length;
                                   const pct = (count / orList.length) * 100;
                                   return (
-                                    <div key={r} className="space-y-2">
-                                      <div className="flex justify-between text-xs font-bold uppercase tracking-tight">
-                                        <span className="text-slate-700">{r}</span>
-                                        <div className="flex items-center gap-1.5 font-mono">
-                                          <span className="text-indigo-600 font-bold">{count} case{count > 1 ? 's' : ''}</span>
-                                          <span className="text-slate-400">({pct.toFixed(0)}%)</span>
+                                    <div key={r} className="space-y-1.5">
+                                      <div className="flex justify-between text-[13px] font-medium">
+                                        <span className="text-slate-900 dark:text-[#E7F0ED] font-mono">{r}</span>
+                                        <div className="flex items-center gap-1.5 font-mono tabular-nums">
+                                          <span className="text-[#047857] dark:text-[#10B981] font-semibold">{count} case{count > 1 ? 's' : ''}</span>
+                                          <span className="text-slate-600 dark:text-[#9FB3AC]">({pct.toFixed(0)}%)</span>
                                         </div>
                                       </div>
-                                      <div className="h-2 bg-slate-150/60 rounded-full overflow-hidden border border-slate-100 shadow-3xs">
-                                        <div 
+                                      <div className="h-2 bg-slate-100 dark:bg-[#0F201C] rounded-full overflow-hidden border border-slate-200 dark:border-[#1E3B33]">
+                                        <div
                                           style={{ width: `${pct}%` }}
-                                          className="h-full rounded-full transition-all duration-500 bg-indigo-600"
+                                          className="h-full rounded-full bg-[#10B981]"
                                         />
                                       </div>
                                     </div>
@@ -5176,54 +5277,54 @@ export default function App() {
                         </div>
 
                         {/* Patients Currently in the OR Section */}
-                        <div className="bg-white/80 backdrop-blur-md p-6 rounded-2xl border border-indigo-200 shadow-md space-y-4">
-                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-indigo-500/10 pb-4">
+                        <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] space-y-4">
+                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
                             <div>
-                              <h3 className="text-base font-extrabold text-brand-primary tracking-tight flex items-center gap-2">
-                                <Activity className="w-5 h-5 text-indigo-600 animate-pulse" />
-                                Patients Currently in the OR / المرضى الموجودين في العمليات حالياً
+                              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2">
+                                <Activity className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />
+                                Patients currently in the OR / المرضى الموجودين في العمليات حالياً
                               </h3>
-                              <p className="text-xs text-slate-500 font-medium mt-1">
-                                These patients are currently admitted in rooms starting with "OR-" based on the live Occupancy/Bed state.
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                                These patients are currently admitted in rooms starting with "OR-" based on the live occupancy state.
                               </p>
                             </div>
                             <div className="flex items-center gap-2">
-                              <span className="px-3 py-1 bg-indigo-50 text-indigo-700 text-xs font-black rounded-full font-mono border border-indigo-100">
-                                {orOccupancyPatients.length} Active Patients
+                              <span className="px-2.5 py-0.5 bg-slate-100 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium rounded-full font-mono tabular-nums border border-slate-200 dark:border-[#1E3B33]">
+                                {orOccupancyPatients.length} active patients
                               </span>
                             </div>
                           </div>
 
                           {orOccupancyPatients.length === 0 ? (
-                            <div className="text-center py-10 px-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/50">
-                              <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                              <p className="text-xs font-bold text-slate-650 font-mono">No patients currently in the OR</p>
-                              <p className="text-[10px] text-slate-400 mt-1">All OR-x bed occupancy records are currently clear.</p>
+                            <div className="text-center py-8 px-4 rounded-lg border border-dashed border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C]">
+                              <CheckCircle2 className="w-7 h-7 text-[#047857] dark:text-[#10B981] mx-auto mb-2" />
+                              <p className="text-[13px] font-semibold text-slate-800 dark:text-[#E7F0ED]">No patients currently in the OR</p>
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">All OR-x bed occupancy records are currently clear.</p>
                             </div>
                           ) : (
-                            <div className="overflow-x-auto rounded-xl border border-slate-150 custom-scrollbar">
-                              <table className="w-full text-left text-sm border-collapse min-w-[760px]">
-                                <thead className="bg-[#f8fafc]">
-                                  <tr className="text-slate-700 uppercase text-[10px] font-black tracking-wider border-b border-slate-150">
-                                    <th className="px-5 py-3">#</th>
-                                    <th className="px-5 py-3">OR Room / غرفة العمليات</th>
-                                    <th className="px-5 py-3">Patient Name / الاسم</th>
-                                    <th className="px-5 py-3">MRN / الملف</th>
-                                    <th className="px-5 py-3">Treating Physician / الطبيب المعالج</th>
-                                    <th className="px-5 py-3">Contractor / الجهة</th>
-                                    <th className="px-5 py-3 text-right">Admission Date / الدخول</th>
+                            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1E3B33] custom-scrollbar">
+                              <table className="w-full text-left text-[13px] border-collapse min-w-[760px]">
+                                <thead className="bg-slate-50 dark:bg-[#0F201C]">
+                                  <tr className="text-slate-600 dark:text-[#9FB3AC] text-[13px] font-semibold border-b border-slate-200 dark:border-[#1E3B33]">
+                                    <th className="px-4 py-3">#</th>
+                                    <th className="px-4 py-3">OR room / غرفة العمليات</th>
+                                    <th className="px-4 py-3">Patient name / الاسم</th>
+                                    <th className="px-4 py-3">MRN / الملف</th>
+                                    <th className="px-4 py-3">Treating physician / الطبيب المعالج</th>
+                                    <th className="px-4 py-3">Contractor / الجهة</th>
+                                    <th className="px-4 py-3 text-right">Admission date / الدخول</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-slate-100 text-slate-700 bg-white">
+                                <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] bg-white dark:bg-[#142924]">
                                   {orOccupancyPatients.map((pt, index) => (
-                                    <tr key={index} className="hover:bg-indigo-50/20 transition-colors">
-                                      <td className="px-5 py-3 text-slate-500 font-mono text-[11px]">{index + 1}</td>
-                                      <td className="px-5 py-3 font-mono text-indigo-700 font-extrabold text-[12px]">{pt.room}</td>
-                                      <td className="px-5 py-3 font-extrabold text-slate-800">{pt.name}</td>
-                                      <td className="px-5 py-3 font-mono text-slate-500 font-bold text-[11px]">{pt.mrn || 'N/A'}</td>
-                                      <td className="px-5 py-3 text-slate-600 font-bold">{pt.doctor || 'N/A'}</td>
-                                      <td className="px-5 py-3 font-semibold text-slate-500 text-[12px]">{pt.payment || 'N/A'}</td>
-                                      <td className="px-5 py-3 font-mono text-slate-500 text-right text-[11px]">{pt.date || 'N/A'}</td>
+                                    <tr key={index} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                                      <td className="px-4 py-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums">{index + 1}</td>
+                                      <td className="px-4 py-3 font-mono text-[#047857] dark:text-[#10B981] font-semibold">{pt.room}</td>
+                                      <td className="px-4 py-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">{pt.name}</td>
+                                      <td className="px-4 py-3 font-mono text-slate-700 dark:text-[#9FB3AC]">{pt.mrn || 'N/A'}</td>
+                                      <td className="px-4 py-3 text-slate-800 dark:text-[#E7F0ED]">{pt.doctor || 'N/A'}</td>
+                                      <td className="px-4 py-3 text-slate-700 dark:text-[#9FB3AC]">{pt.payment || 'N/A'}</td>
+                                      <td className="px-4 py-3 font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC] text-right">{pt.date || 'N/A'}</td>
                                     </tr>
                                   ))}
                                 </tbody>
@@ -5233,74 +5334,74 @@ export default function App() {
                         </div>
 
                         {/* Over List Section */}
-                        <div className="bg-white/80 backdrop-blur-md p-6 rounded-2xl border border-indigo-200 shadow-md space-y-4">
-                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-indigo-500/10 pb-4">
+                        <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] space-y-4">
+                          <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-3 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
                             <div>
-                              <h3 className="text-base font-extrabold text-brand-primary tracking-tight flex items-center gap-2">
-                                <AlertCircle className={`w-5 h-5 ${overList.length > 0 ? 'text-orange-550 animate-pulse' : 'text-emerald-500'}`} />
-                                Detected Over List Patients (Admitted OR-x not in list) / Over-Listed OR Cases
+                              <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2">
+                                <AlertCircle className={`w-4 h-4 shrink-0 ${overList.length > 0 ? 'text-amber-700 dark:text-[#F59E0B]' : 'text-[#047857] dark:text-[#10B981]'}`} />
+                                Detected over list patients (Admitted OR-x not in list) / Over-listed OR cases
                               </h3>
-                              <p className="text-xs text-slate-500 font-medium mt-1">
-                                These patients are currently admitted in "OR-x" rooms but their names do not appear in the uploaded scheduled OR List source sheet.
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                                Patients currently admitted in "OR-x" rooms whose names do not appear in the uploaded scheduled OR list.
                               </p>
                             </div>
                             {overList.length > 0 && (
                               <button
                                 onClick={downloadOverListReport}
-                                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl cursor-pointer transition shadow-xs active:scale-[0.98] shrink-0"
+                                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#F59E0B] hover:bg-amber-500 text-[#0F201C] text-[13px] font-semibold rounded-md cursor-pointer transition-colors shrink-0"
                               >
                                 <Download className="w-4 h-4" />
-                                Download Over List Cases (.xlsx)
+                                Download over list cases (.xlsx)
                               </button>
                             )}
                           </div>
 
                           {overList.length > 0 ? (
-                            <div className="overflow-x-auto rounded-xl border border-slate-150 custom-scrollbar">
-                              <table className="w-full text-left text-sm border-collapse min-w-[820px]">
-                                <thead className="bg-[#fffbeb]">
-                                  <tr className="text-slate-700 uppercase text-[10px] font-black tracking-wider border-b border-amber-100">
-                                    <th className="px-5 py-3">#</th>
-                                    <th className="px-5 py-3">Patient Room / غرفة المريض</th>
-                                    <th className="px-5 py-3">OR Room / العمليات</th>
-                                    <th className="px-5 py-3">Patient Name / الاسم</th>
-                                    <th className="px-5 py-3">MRN / الملف</th>
-                                    <th className="px-5 py-3">Category / الفئة</th>
-                                    <th className="px-5 py-3">Financial Cl. / الجهة</th>
-                                    <th className="px-5 py-3 text-right">Admission Date / الدخول</th>
+                            <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#1E3B33] custom-scrollbar">
+                              <table className="w-full text-left text-[13px] border-collapse min-w-[820px]">
+                                <thead className="bg-slate-50 dark:bg-[#0F201C]">
+                                  <tr className="text-slate-600 dark:text-[#9FB3AC] text-[13px] font-semibold border-b border-slate-200 dark:border-[#1E3B33]">
+                                    <th className="px-4 py-3">#</th>
+                                    <th className="px-4 py-3">Patient room / غرفة المريض</th>
+                                    <th className="px-4 py-3">OR room / العمليات</th>
+                                    <th className="px-4 py-3">Patient name / الاسم</th>
+                                    <th className="px-4 py-3">MRN / الملف</th>
+                                    <th className="px-4 py-3">Category / الفئة</th>
+                                    <th className="px-4 py-3">Financial cl. / الجهة</th>
+                                    <th className="px-4 py-3 text-right">Admission date / الدخول</th>
                                   </tr>
                                 </thead>
-                                <tbody className="divide-y divide-slate-100 text-slate-700 bg-white">
+                                <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] bg-white dark:bg-[#142924]">
                                   {overList.map((pt, index) => (
-                                    <tr key={index} className="hover:bg-amber-50/30 transition-colors">
-                                      <td className="px-5 py-3 text-slate-500 font-mono text-[11px]">{index + 1}</td>
-                                      <td className="px-5 py-3 font-mono text-slate-600 font-bold text-[11px]">{pt.patientRoom || 'N/A'}</td>
-                                      <td className="px-5 py-3 font-mono text-orange-600 font-bold text-[11px]">{pt.room}</td>
-                                      <td className="px-5 py-3 font-bold text-slate-800">
+                                    <tr key={index} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                                      <td className="px-4 py-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums">{index + 1}</td>
+                                      <td className="px-4 py-3 font-mono text-slate-800 dark:text-[#E7F0ED] font-medium">{pt.patientRoom || 'N/A'}</td>
+                                      <td className="px-4 py-3 font-mono text-amber-800 dark:text-[#F59E0B] font-semibold">{pt.room}</td>
+                                      <td className="px-4 py-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
                                         <div className="flex items-center gap-1.5 flex-wrap">
                                           <span>{pt.patientName || pt.name}</span>
                                           {isVipMatcher(pt.patientName || pt.name) && <VipBadge />}
                                         </div>
                                       </td>
-                                      <td className="px-5 py-3 font-mono text-slate-500 text-[11px]">{pt.mrn || pt.id || '—'}</td>
-                                      <td className="px-5 py-3 text-[11px]">
-                                        <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 font-semibold border border-amber-100">
+                                      <td className="px-4 py-3 font-mono text-slate-700 dark:text-[#9FB3AC]">{pt.mrn || pt.id || '—'}</td>
+                                      <td className="px-4 py-3">
+                                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] font-medium border border-slate-200 dark:border-[#1E3B33]">
                                           {pt.category || '—'}
                                         </span>
                                       </td>
-                                      <td className="px-5 py-3 text-slate-500 text-[11px]">{pt.flClassName || pt.contractor || '—'}</td>
-                                      <td className="px-5 py-3 text-right font-mono text-slate-500 text-[11px]">{pt.admissionDate || pt.date || '—'}</td>
+                                      <td className="px-4 py-3 text-slate-700 dark:text-[#9FB3AC]">{pt.flClassName || pt.contractor || '—'}</td>
+                                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC]">{pt.admissionDate || pt.date || '—'}</td>
                                     </tr>
                                   ))}
                                 </tbody>
                               </table>
                             </div>
                           ) : (
-                            <div className="text-center py-10 px-4 rounded-xl border border-dashed border-emerald-200 dark:border-emerald-500/25 bg-emerald-50/20 dark:bg-emerald-950/20">
-                              <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                              <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 font-sans">No Over List Cases Detected / لا يوجد حالات خارج اللستة</p>
-                              <p className="text-[10px] text-emerald-600 mt-1 font-medium">
-                                All patients currently admitted inside "OR-x" rooms are matching and accounted for on the official scheduled OR list.
+                            <div className="text-center py-8 px-4 rounded-lg border border-dashed border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C]">
+                              <CheckCircle2 className="w-7 h-7 text-[#047857] dark:text-[#10B981] mx-auto mb-2" />
+                              <p className="text-[13px] font-semibold text-slate-900 dark:text-[#E7F0ED]">No over list cases detected / لا يوجد حالات خارج اللستة</p>
+                              <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                                All patients currently admitted inside "OR-x" rooms match the scheduled OR list.
                               </p>
                             </div>
                           )}
@@ -5352,90 +5453,87 @@ export default function App() {
             )}
 
             {currentView === 'patients' && (
-              <motion.div 
+              <div
                 key="patients"
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="min-w-0 max-w-full w-full bg-white dark:bg-[#0f201c] rounded-2xl border border-slate-200/90 dark:border-emerald-500/20 shadow-xs flex flex-col overflow-hidden"
+                className="min-w-0 max-w-full w-full bg-white dark:bg-[#142924] rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col overflow-hidden"
               >
-                <div className="p-4 bg-slate-50/70 dark:bg-[#0b1815] border-b border-slate-200/80 dark:border-emerald-500/15 flex flex-col gap-3 shrink-0">
+                <div className="p-4 bg-slate-50 dark:bg-[#142924] border-b border-slate-200 dark:border-[#1E3B33] flex flex-col gap-3 shrink-0">
                   <div className="flex flex-wrap justify-between items-center gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <h3 className="font-bold text-slate-900 dark:text-slate-50 text-xs uppercase tracking-wider">
-                        Patient Occupancy Registry: {new Date().toLocaleDateString('sv', { timeZone: 'Africa/Cairo' })}
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      <h3 className="font-semibold text-slate-900 dark:text-[#E7F0ED] text-[14px]">
+                        Patient occupancy registry ({new Date().toLocaleDateString('sv', { timeZone: 'Africa/Cairo' })})
                       </h3>
-                      <span className="px-2 py-0.5 rounded-md bg-teal-50 dark:bg-emerald-950 text-teal-800 dark:text-emerald-300 font-mono text-[11px] font-bold tabular-nums">
+                      <span className="px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] font-mono text-[13px] font-medium tabular-nums">
                         {filteredViewPatients.length} shown
                       </span>
                     </div>
-                    <div className="flex gap-2">
+                    <div className="flex flex-wrap gap-1.5">
                       <button
                         type="button"
                         onClick={() => setPaymentFilter('all')}
-                        className={`px-3 py-1.5 rounded-xl border text-[10px] font-bold uppercase cursor-pointer transition-colors ${
-                          paymentFilter === 'all' 
-                            ? 'bg-brand-primary text-white border-brand-primary' 
-                            : 'bg-white dark:bg-[#142924] border-slate-200 dark:border-emerald-500/20 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
+                          paymentFilter === 'all'
+                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                         }`}>
-                        ALL ({totalOccupied})
+                        All ({totalOccupied})
                       </button>
                       <button
                         type="button"
                         onClick={() => setPaymentFilter('cash')}
-                        className={`px-3 py-1.5 rounded-xl border text-[10px] font-bold uppercase cursor-pointer transition-colors ${
-                          paymentFilter === 'cash' 
-                            ? 'bg-[#0e4e43] text-white border-[#0e4e43]' 
-                            : 'bg-white dark:bg-[#142924] border-slate-200 dark:border-emerald-500/20 text-[#0e4e43] dark:text-emerald-300 hover:bg-slate-100'
+                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
+                          paymentFilter === 'cash'
+                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                         }`}>
-                        CASH ({cashCount})
+                        Cash ({cashCount})
                       </button>
                       <button
                         type="button"
                         onClick={() => setPaymentFilter('insured')}
-                        className={`px-3 py-1.5 rounded-xl border text-[10px] font-bold uppercase cursor-pointer transition-colors ${
-                          paymentFilter === 'insured' 
-                            ? 'bg-[#155e75] text-white border-[#155e75]' 
-                            : 'bg-white dark:bg-[#142924] border-slate-200 dark:border-emerald-500/20 text-[#155e75] dark:text-sky-300 hover:bg-slate-100'
+                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
+                          paymentFilter === 'insured'
+                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                         }`}>
-                        INSURED ({insuredCount})
+                        Insured ({insuredCount})
                       </button>
                       <button
                         type="button"
                         onClick={() => setPaymentFilter('vip')}
-                        className={`px-3 py-1.5 rounded-xl border text-[10px] font-bold uppercase cursor-pointer transition-colors inline-flex items-center gap-1 ${
-                          paymentFilter === 'vip' 
-                            ? 'bg-amber-500 text-white border-amber-500' 
-                            : 'bg-white dark:bg-[#142924] border-amber-300/70 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 hover:bg-amber-50'
+                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+                          paymentFilter === 'vip'
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                         }`}>
-                        <Crown className="w-3 h-3" />
+                        <Crown className="w-3.5 h-3.5" />
                         VIP ({vipCount})
                       </button>
                     </div>
                   </div>
                   {availableZones.length > 0 && (
-                    <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto custom-scrollbar pb-1">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1 shrink-0">Zone:</span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mr-1">Zone:</span>
                       <button
                         type="button"
                         onClick={() => setZoneFilter('all')}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer shrink-0 whitespace-nowrap ${
+                        className={`px-2.5 py-1 rounded-md text-[13px] font-medium transition-colors cursor-pointer border ${
                           zoneFilter === 'all'
-                            ? 'bg-slate-900 dark:bg-emerald-600 text-white'
-                            : 'bg-white dark:bg-[#142924] border border-slate-200 dark:border-emerald-500/20 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                         }`}
                       >
-                        All Zones
+                        All zones
                       </button>
                       {availableZones.map((z) => (
                         <button
                           key={z}
                           type="button"
                           onClick={() => setZoneFilter(z)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition cursor-pointer shrink-0 whitespace-nowrap ${
+                          className={`px-2.5 py-1 rounded-md text-[13px] font-medium transition-colors cursor-pointer border ${
                             zoneFilter === z
-                              ? 'bg-slate-900 dark:bg-emerald-600 text-white'
-                              : 'bg-white dark:bg-[#142924] border border-slate-200 dark:border-emerald-500/20 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+                              ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                              : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
                           }`}
                         >
                           {z}
@@ -5446,34 +5544,34 @@ export default function App() {
                 </div>
 
                 <div className="flex-1 overflow-x-auto custom-scrollbar">
-                  <table className="w-full text-left text-sm border-collapse min-w-[720px]">
-                    <thead className="sticky top-0 bg-white/70 backdrop-blur-xl z-10 shadow-sm">
-                      <tr className="text-teal-950 uppercase text-[10px] font-black tracking-widest border-b border-teal-500/10">
-                        <th className="px-4 sm:px-6 py-3.5 whitespace-nowrap">#</th>
-                        <th className="px-4 sm:px-6 py-3.5 whitespace-nowrap">Room No</th>
-                        <th className="px-4 sm:px-6 py-3.5 whitespace-nowrap">Patient Name &amp; ID</th>
-                        <th className="px-4 sm:px-6 py-3.5 whitespace-nowrap">Payment</th>
-                        <th className="px-4 sm:px-6 py-3.5 text-right whitespace-nowrap">Admission Date</th>
+                  <table className="w-full text-left text-[13px] border-collapse md:min-w-[720px]">
+                    <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] z-10 border-b border-slate-200 dark:border-[#1E3B33]">
+                      <tr className="text-slate-600 dark:text-[#9FB3AC] text-[13px] font-semibold">
+                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">#</th>
+                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">Room no</th>
+                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">Patient name &amp; ID</th>
+                        <th className="hidden md:table-cell px-5 py-3 whitespace-nowrap">Payment</th>
+                        <th className="hidden md:table-cell px-5 py-3 text-right whitespace-nowrap">Admission date</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/20 text-slate-800">
+                    <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] text-slate-800 dark:text-[#E7F0ED]">
                       {filteredViewPatients.length === 0 ? (
                         <tr>
-                          <td colSpan={5} className="py-12 px-6">
+                          <td colSpan={5} className="py-10 px-4">
                             <EmptyState
                               icon={Users}
-                              title="No Matching Patients Found"
+                              title="No matching patients found"
                               description={
                                 searchQuery.trim()
                                   ? `No patients match the search query "${searchQuery}".`
                                   : paymentFilter !== 'all'
-                                  ? `No patients found under payment category "${paymentFilter.toUpperCase()}".`
+                                  ? `No patients found under payment category "${paymentFilter}".`
                                   : 'No active patient occupancy records loaded.'
                               }
                               action={
                                 searchQuery.trim() || paymentFilter !== 'all'
                                   ? {
-                                      label: 'Reset Filters',
+                                      label: 'Reset filters',
                                       onClick: () => {
                                         setSearchQuery('');
                                         setPaymentFilter('all');
@@ -5492,25 +5590,25 @@ export default function App() {
                           const group = getGroup(p.room);
                           const isNewGroup = group !== currentGroup;
                           if (isNewGroup) currentGroup = group;
-                          
+
                           return (
                             <React.Fragment key={i}>
                               {isNewGroup && (
-                                <tr className="group-separator font-black text-[10px] uppercase tracking-widest bg-emerald-500/10 text-brand-primary">
-                                  <td colSpan={5} className="px-6 py-2 border-y border-white/20">{group}</td>
+                                <tr className="group-separator font-semibold text-[13px] bg-slate-100 dark:bg-[#18322C] text-slate-900 dark:text-[#E7F0ED]">
+                                  <td colSpan={5} className="px-3 sm:px-5 py-2 border-y border-slate-200 dark:border-[#1E3B33]">{group}</td>
                                 </tr>
                               )}
                               <tr
                                 onClick={() => setSelectedPatient(p)}
-                                className={`hover:bg-teal-50/60 dark:hover:bg-emerald-950/40 transition-colors duration-150 cursor-pointer ${
-                                  isVipMatcher(p.name) ? 'border-l-4 border-l-amber-400 bg-amber-50/35 dark:bg-amber-950/15' : ''
+                                className={`hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors cursor-pointer ${
+                                  isVipMatcher(p.name) ? 'bg-amber-50/40 dark:bg-amber-500/10' : ''
                                 }`}
-                                title="Click to inspect patient 360° details"
+                                title="Click to inspect patient details"
                               >
-                                <td className="px-6 py-3 text-slate-500 font-mono text-[11px]">{serial++}</td>
-                                <td className="px-6 py-3 font-mono text-teal-700 font-extrabold text-[11px]">{p.room}</td>
-                                <td className="px-6 py-3">
-                                  <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                                <td className="px-3 sm:px-5 py-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px] align-top">{serial++}</td>
+                                <td className="px-3 sm:px-5 py-3 font-mono text-[#047857] dark:text-[#10B981] font-semibold text-[13px] whitespace-nowrap align-top">{p.room}</td>
+                                <td className="px-3 sm:px-5 py-3 align-top">
+                                  <div className="font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2 flex-wrap">
                                     <span>{p.name || '---'}</span>
                                     {isVipMatcher(p.name) && <VipBadge />}
                                     {(() => {
@@ -5518,36 +5616,45 @@ export default function App() {
                                       if (!appMatch || appMatch.severity === 'ok') return null;
                                       return (
                                         <span
-                                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[13px] font-medium border ${
                                             appMatch.severity === 'critical'
-                                              ? 'bg-rose-100 text-rose-800 border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-500/30'
-                                              : 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-500/30'
+                                              ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-500/15 dark:text-[#FCA5A5] dark:border-red-500/40'
+                                              : 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-[#FBBF24] dark:border-amber-500/40'
                                           }`}
                                           title={appMatch.invoiceComment || appMatch.status}
                                         >
-                                          <ShieldAlert className="w-3 h-3" />
+                                          <ShieldAlert className="w-3.5 h-3.5" />
                                           {appMatch.rejectedRequests > 0
-                                            ? `${appMatch.rejectedRequests} Rej`
+                                            ? `${appMatch.rejectedRequests} rej`
                                             : appMatch.status?.toLowerCase().includes('needupdate')
-                                            ? 'Update Needed'
-                                            : `${appMatch.pendingRequests + appMatch.inProgressRequests} Pending`}
+                                            ? 'Update needed'
+                                            : `${appMatch.pendingRequests + appMatch.inProgressRequests} pending`}
                                         </span>
                                       );
                                     })()}
                                   </div>
-                                  <div className="text-[10px] text-slate-500 font-mono italic">{p.id}</div>
-                                  {p.doctor && <div className="text-[9px] text-teal-600 font-extrabold uppercase mt-1 leading-none tracking-wide bg-teal-500/5 px-2 py-1 rounded-md border border-teal-500/10 inline-block">Dr. {p.doctor}</div>}
+                                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums mt-0.5">{p.id}</div>
+                                  {p.doctor && (
+                                    <div className="text-[13px] text-slate-700 dark:text-[#9FB3AC] mt-0.5">
+                                      Dr. {p.doctor}
+                                    </div>
+                                  )}
+                                  {/* Mobile second line: Payment badge + Admission date */}
+                                  <div className="md:hidden mt-2 flex flex-wrap items-center gap-2 text-[13px]">
+                                    <span className="px-2 py-0.5 rounded-md text-[13px] font-medium border bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]">
+                                      {p.payment || 'Unknown'}
+                                    </span>
+                                    <span className="font-mono tabular-nums text-slate-600 dark:text-[#9FB3AC]">
+                                      {p.date}
+                                    </span>
+                                  </div>
                                 </td>
-                                <td className="px-6 py-3">
-                                  <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border ${
-                                    isCashPayment(p.payment)
-                                      ? 'bg-teal-500/10 text-teal-800 border-teal-500/20 dark:bg-emerald-950/70 dark:text-emerald-200 dark:border-emerald-500/35' 
-                                      : 'bg-sky-500/10 text-sky-800 border-sky-500/20 dark:bg-sky-950/70 dark:text-sky-200 dark:border-sky-400/35'
-                                  }`}>
+                                <td className="hidden md:table-cell px-5 py-3 align-top">
+                                  <span className="inline-block px-2.5 py-0.5 rounded-md text-[13px] font-medium border bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]">
                                     {p.payment || 'Unknown'}
                                   </span>
                                 </td>
-                                <td className="px-4 sm:px-6 py-3 text-right text-slate-600 dark:text-slate-300 font-mono text-[11px] whitespace-nowrap">{p.date}</td>
+                                <td className="hidden md:table-cell px-5 py-3 text-right text-slate-700 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px] whitespace-nowrap align-top">{p.date}</td>
                               </tr>
                             </React.Fragment>
                           );
@@ -5556,11 +5663,11 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
-                <div className="p-3.5 bg-white/20 border-t border-white/20 text-[10px] text-brand-primary/60 flex justify-between shrink-0 font-bold uppercase tracking-wider">
-                  <span>Source: Elite Hospital Integrated Database</span>
-                  <span className="font-extrabold uppercase tracking-tight">Sync Interval: 10s | Priority Sorting: ACTIVE</span>
+                <div className="px-4 py-3 bg-slate-50 dark:bg-[#142924] border-t border-slate-200 dark:border-[#1E3B33] text-[13px] text-slate-600 dark:text-[#9FB3AC] flex flex-wrap justify-between gap-2 shrink-0">
+                  <span>Source: Elite Hospital integrated database</span>
+                  <span>Sync interval: 10s · Priority sorting active</span>
                 </div>
-              </motion.div>
+              </div>
             )}
 
             {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance') && (
@@ -5606,117 +5713,108 @@ export default function App() {
                 {/* Section: Mohanad's Sheets */}
                 {currentView === 'mohanad-sheets' && (
                   <section className="space-y-6">
-                    <div className="pb-3 border-b border-slate-200 dark:border-emerald-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <h3 className="text-lg font-bold text-slate-900 dark:text-slate-50 tracking-tight">Mohanad's Sheets</h3>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Refined Excel exports, WhatsApp broadcasts, VIP &amp; discharge matchers, and transfers registry</p>
-                      </div>
+                    <div className="pb-4 border-b border-slate-200 dark:border-[#1E3B33] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 flex-wrap">
                         <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border ${
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[13px] font-medium border ${
                             vipDischargeAutomationPaused
-                              ? 'bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-500/40'
-                              : 'bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-500/40'
+                              ? 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-[#FBBF24] dark:border-amber-500/40'
+                              : 'bg-slate-50 text-slate-800 border-slate-200 dark:bg-[#142924] dark:text-[#E7F0ED] dark:border-[#1E3B33]'
                           }`}
                         >
                           <span
                             className={`w-2 h-2 rounded-full ${
-                              vipDischargeAutomationPaused ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse'
+                              vipDischargeAutomationPaused ? 'bg-[#F59E0B]' : 'bg-[#10B981]'
                             }`}
                           />
-                          {vipDischargeAutomationPaused ? 'VIP Alerts: Paused' : 'VIP Alerts: Active'}
+                          {vipDischargeAutomationPaused ? 'VIP alerts: paused' : 'VIP alerts: active'}
                         </span>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
                         <button
                           id="toggle-vip-discharge-automation-btn"
                           type="button"
                           onClick={handleToggleVipDischargeAutomation}
                           disabled={isTogglingVipAutomation}
-                          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border transition-all flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                          className={`px-3.5 py-1.5 rounded-md text-[13px] font-medium border transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                             vipDischargeAutomationPaused
-                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
-                              : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-500/40'
+                              ? 'bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] border-brand-primary'
+                              : 'bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]'
                           }`}
                         >
-                          {vipDischargeAutomationPaused ? <Play size={13} /> : <Pause size={13} />}
+                          {vipDischargeAutomationPaused ? <Play size={14} /> : <Pause size={14} />}
                           {isTogglingVipAutomation
                             ? 'Updating...'
                             : vipDischargeAutomationPaused
-                              ? 'Resume VIP Alerts'
-                              : 'Pause VIP Alerts'}
+                              ? 'Resume VIP alerts'
+                              : 'Pause VIP alerts'}
                         </button>
                         <button
                           id="manual-admitted-vip-msg-btn"
                           type="button"
                           onClick={() => setManualVipModalMode('admitted')}
-                          className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border border-emerald-500/35 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:hover:bg-emerald-900/50 dark:text-emerald-200 dark:border-emerald-500/40 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          className="px-3.5 py-1.5 rounded-md text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] transition-colors flex items-center gap-1.5 cursor-pointer"
                         >
-                          <UserPlus size={13} />
-                          Admitted VIP Msg
+                          <UserPlus size={14} />
+                          Admitted VIP msg
                         </button>
                         <button
                           id="manual-discharged-vip-msg-btn"
                           type="button"
                           onClick={() => setManualVipModalMode('discharged')}
-                          className="px-3.5 py-1.5 rounded-xl text-xs font-extrabold border border-rose-500/35 bg-rose-50 hover:bg-rose-100 text-rose-800 dark:bg-rose-950/50 dark:hover:bg-rose-900/50 dark:text-rose-200 dark:border-rose-500/40 transition-all flex items-center gap-1.5 shadow-xs cursor-pointer"
+                          className="px-3.5 py-1.5 rounded-md text-[13px] font-medium border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] transition-colors flex items-center gap-1.5 cursor-pointer"
                         >
-                          <LogOut size={13} />
-                          Discharged VIP Msg
+                          <LogOut size={14} />
+                          Discharged VIP msg
                         </button>
                       </div>
                     </div>
 
-                    <div className="bg-brand-primary/10 border border-teal-500/20 rounded-xl p-4 flex gap-3 text-teal-900 text-xs shadow-sm">
-                      <Info size={18} className="text-brand-primary shrink-0 mt-0.5" />
-                      <div>
-                        <span className="font-extrabold text-brand-primary">Mohanad's Premium Refined Series:</span> These high-fidelity, polished reports utilize Mohanad's signature transparent text box overlay laid perfectly over elegant header images, customized font sizing, and refined spacing formats across every worksheet.
-                      </div>
-                    </div>
-
                     {/* Sub Tab Navigation for Mohanad's Sheets */}
-                    <div className="flex border-b border-brand-primary/10 pb-px gap-2 mb-6 flex-wrap">
+                    <div className="flex border-b border-slate-200 dark:border-[#1E3B33] pb-px gap-2 flex-wrap">
                       <button
                         id="tab-downloads-btn"
                         onClick={() => setMohanadSubTab('downloads')}
                         type="button"
-                        className={`px-5 py-3 text-xs md:text-sm font-extrabold tracking-tight transition-all relative rounded-t-xl flex items-center gap-2 ${
+                        className={`px-4 py-2.5 text-[14px] font-semibold transition-colors relative rounded-t-md flex items-center gap-2 cursor-pointer ${
                           mohanadSubTab === 'downloads'
-                            ? 'bg-white/95 border-t-2 border-teal-600 border-x border-teal-500/25 text-brand-primary shadow-sm'
-                            : 'text-slate-500 hover:text-brand-primary hover:bg-brand-primary/5'
+                            ? 'bg-white dark:bg-[#142924] border-t-2 border-[#047857] dark:border-[#10B981] border-x border-slate-200 dark:border-[#1E3B33] text-[#047857] dark:text-[#10B981]'
+                            : 'text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
                         }`}
                       >
-                        <FileSpreadsheet size={16} className="text-teal-700" />
-                        Download Reports
+                        <FileSpreadsheet size={16} />
+                        Download reports
                       </button>
                       <button
                         id="tab-inputs-btn"
                         onClick={() => setMohanadSubTab('inputs')}
                         type="button"
-                        className={`px-5 py-3 text-xs md:text-sm font-extrabold tracking-tight transition-all relative rounded-t-xl flex items-center gap-2 ${
+                        className={`px-4 py-2.5 text-[14px] font-semibold transition-colors relative rounded-t-md flex items-center gap-2 cursor-pointer ${
                           mohanadSubTab === 'inputs'
-                            ? 'bg-white/95 border-t-2 border-teal-600 border-x border-teal-500/25 text-brand-primary shadow-sm'
-                            : 'text-slate-500 hover:text-brand-primary hover:bg-brand-primary/5'
+                            ? 'bg-white dark:bg-[#142924] border-t-2 border-[#047857] dark:border-[#10B981] border-x border-slate-200 dark:border-[#1E3B33] text-[#047857] dark:text-[#10B981]'
+                            : 'text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
                         }`}
                       >
-                        <Database size={16} className="text-teal-700" />
-                        Configure Inputs & Matchers
+                        <Database size={16} />
+                        Configure inputs &amp; matchers
                         {(vipCases.trim() || earlyDischargeRooms.trim() || pendingDischargePatients.trim()) ? (
-                          <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse ml-1" />
+                          <span className="w-2 h-2 rounded-full bg-[#EF4444] ml-0.5" />
                         ) : null}
                       </button>
                       <button
                         id="tab-transfers-btn"
                         onClick={() => setMohanadSubTab('transfers')}
                         type="button"
-                        className={`px-5 py-3 text-xs md:text-sm font-extrabold tracking-tight transition-all relative rounded-t-xl flex items-center gap-2 ${
+                        className={`px-4 py-2.5 text-[14px] font-semibold transition-colors relative rounded-t-md flex items-center gap-2 cursor-pointer ${
                           mohanadSubTab === 'transfers'
-                            ? 'bg-white/95 border-t-2 border-teal-600 border-x border-teal-500/25 text-brand-primary shadow-sm'
-                            : 'text-slate-500 hover:text-brand-primary hover:bg-brand-primary/5'
+                            ? 'bg-white dark:bg-[#142924] border-t-2 border-[#047857] dark:border-[#10B981] border-x border-slate-200 dark:border-[#1E3B33] text-[#047857] dark:text-[#10B981]'
+                            : 'text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
                         }`}
                       >
-                        <ArrowRightLeft size={16} className="text-teal-700" />
-                        Transfers Record
+                        <ArrowRightLeft size={16} />
+                        Transfers record
                         {transfersList.length > 0 && (
-                          <span className="px-2 py-0.5 text-[11px] font-extrabold rounded-full bg-teal-100 text-teal-800 border border-teal-200">
+                          <span className="px-2 py-0.5 text-[13px] font-mono tabular-nums font-medium rounded-full bg-slate-100 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33]">
                             {transfersList.length}
                           </span>
                         )}
@@ -5724,38 +5822,38 @@ export default function App() {
                     </div>
 
                     {mohanadSubTab === 'inputs' && (
-                      <div className="space-y-6 animate-fade-in">
+                      <div className="space-y-6">
                         {/* Mohanad VIP cases input text box */}
-                        <div className="bg-white/60 backdrop-blur-md border border-white/45 rounded-2xl p-6 shadow-sm">
-                          <div className="flex items-center justify-between mb-3 border-b border-teal-500/10 pb-2">
-                            <div className="flex items-center gap-2">
-                              <ShieldCheck className="text-teal-600" size={22} />
+                        <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3 border-b border-slate-200 dark:border-[#1E3B33] pb-3">
+                            <div className="flex items-start gap-2.5">
+                              <ShieldCheck className="text-[#047857] dark:text-[#10B981] shrink-0 mt-0.5" size={20} />
                               <div>
-                                <h4 className="text-base font-extrabold text-brand-primary">VIP Cases Name Matcher (VIP STATUS)</h4>
-                                <div className="flex items-center gap-2 mt-0.5">
-                                  <span className="text-[11px] font-bold text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-full inline-flex items-center gap-1">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                                    Persistent in Database Forever
+                                <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">VIP cases name matcher (VIP STATUS)</h4>
+                                <div className="flex flex-wrap items-center gap-2 mt-1">
+                                  <span className="text-[13px] text-slate-700 dark:text-[#9FB3AC] bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] px-2 py-0.5 rounded-md inline-flex items-center gap-1.5">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-[#10B981]"></span>
+                                    Saved in database
                                   </span>
                                   <span
-                                    className={`text-[11px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                                    className={`text-[13px] px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
                                       vipDischargeAutomationPaused
-                                        ? 'text-amber-800 bg-amber-50 border-amber-200'
-                                        : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                                        ? 'text-amber-900 bg-amber-50 border-amber-300 dark:bg-amber-500/15 dark:text-[#FBBF24] dark:border-amber-500/40'
+                                        : 'text-slate-700 dark:text-[#9FB3AC] bg-slate-50 dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33]'
                                     }`}
                                   >
-                                    WhatsApp VIP Alerts (Admit &amp; Exit): {vipDischargeAutomationPaused ? 'Paused' : 'Active'}
+                                    WhatsApp VIP alerts (admit &amp; exit): {vipDischargeAutomationPaused ? 'paused' : 'active'}
                                   </span>
                                   {vipSaveStatus === 'saving' && (
-                                    <span className="text-[10px] text-amber-600 font-bold animate-pulse">Auto-saving...</span>
+                                    <span className="text-[13px] text-amber-800 dark:text-[#F59E0B] font-medium">Auto-saving...</span>
                                   )}
                                   {vipSaveStatus === 'saved' && (
-                                    <span className="text-[10px] text-emerald-700 font-bold flex items-center gap-0.5">
-                                      <CheckCircle2 size={11} /> Saved
+                                    <span className="text-[13px] text-[#047857] dark:text-[#10B981] font-medium flex items-center gap-1">
+                                      <CheckCircle2 size={14} /> Saved
                                     </span>
                                   )}
                                   {vipSaveStatus === 'unsaved' && (
-                                    <span className="text-[10px] text-amber-700 font-bold">Unsaved changes</span>
+                                    <span className="text-[13px] text-amber-800 dark:text-[#F59E0B] font-medium">Unsaved changes</span>
                                   )}
                                 </div>
                               </div>
@@ -5765,14 +5863,14 @@ export default function App() {
                               onClick={handleResetVipCases}
                               disabled={!!processing || !vipCases?.trim()}
                               type="button"
-                              className="px-3 py-1.5 text-xs font-bold rounded-lg border border-rose-500/30 text-rose-600 hover:bg-rose-50 hover:border-rose-500/55 active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+                              className="px-3 py-1.5 text-[13px] font-medium rounded-md border border-red-300 dark:border-red-500/40 text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
                             >
-                              <RotateCcw size={13} />
-                              Reset VIP Cases
+                              <RotateCcw size={14} />
+                              Reset VIP cases
                             </button>
                           </div>
-                          <p className="text-xs text-slate-600 mb-4 leading-relaxed font-semibold">
-                            Type or paste lists here. The system will extract names like <strong>عايده عبدالعاطي عبدالله ابوكليله</strong> and find their matches in the Occupancy source sheet to insert a new column called <strong>"VIP STATUS"</strong> across the Refined Debts, Companion Status, Formatted Companions, and Refined Occupancy sheets. All entries are permanently saved to the database.
+                          <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mb-4 leading-relaxed">
+                            Type or paste lists here. The system extracts names like <strong className="text-slate-900 dark:text-[#E7F0ED]">عايده عبدالعاطي عبدالله ابوكليله</strong> and matches them against the occupancy sheet to insert the <strong className="text-slate-900 dark:text-[#E7F0ED]">"VIP STATUS"</strong> column across the Debts, Companion Status, Formatted Companions, and Occupancy sheets.
                           </p>
                           <textarea
                             value={vipCases}
@@ -5791,159 +5889,159 @@ export default function App() {
                             }}
                             placeholder="Type or paste VIP cases text here...&#10;1- عايده عبدالعاطي عبدالله ابوكليله.....عنايه&#10;2- محمد عمر ابراهيم بركات...عنايه&#10;3- ماجدة محمود مختار عيسي...عنايه&#10;4- مبروكه عبدالقادر سليمان جبريل..عنايه عامه&#10;4- مكه محمد احمد ماهر....عايه اطفال&#10;6- احمد فتحي احمد عزالدين ...315"
                             rows={8}
-                            className="w-full text-[13px] font-mono border border-teal-500/20 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent resize-y bg-white/40 text-slate-800 placeholder-slate-400 font-medium"
+                            className="w-full text-[13px] font-mono border border-slate-200 dark:border-[#1E3B33] rounded-md p-3 focus:outline-none focus:ring-2 focus:ring-brand-primary/30 resize-y bg-slate-50 dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] placeholder-slate-500 dark:placeholder-[#9FB3AC]"
                           />
-                          <div className="mt-4 flex items-center justify-between">
-                            <span className="text-xs text-slate-500 font-bold">Unlisted names will have clean, empty cells in the column.</span>
-                            <div className="flex items-center gap-2">
+                          <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Unlisted names remain empty in the VIP status column.</span>
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 onClick={handleCopyFormattedVips}
                                 disabled={!!processing}
                                 type="button"
-                                className={`px-5 py-2.5 text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 ${
+                                className={`px-4 py-2 text-[13px] font-medium rounded-md transition-colors flex items-center gap-2 cursor-pointer border ${
                                   isCopied
-                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-900/10'
-                                    : 'bg-[#e2f0ee] hover:bg-[#d0e5e2] text-brand-primary active:scale-95 border border-brand-primary/20 shadow-teal-900/5'
+                                    ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
+                                    : 'bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]'
                                 }`}
                               >
                                 <Copy size={14} />
-                                {isCopied ? 'Copied List!' : 'Copy Formatted VIP Cases'}
+                                {isCopied ? 'Copied list' : 'Copy formatted VIP cases'}
                               </button>
 
                               <button
                                 onClick={saveVipCases}
                                 disabled={!!processing}
-                                className={`px-5 py-2.5 text-xs font-bold rounded-xl text-white shadow-md transition-all flex items-center gap-2 ${
-                                  processing 
-                                    ? 'bg-slate-400 cursor-not-allowed shadow-none'
-                                    : 'bg-brand-primary hover:bg-brand-hover active:scale-95 shadow-teal-900/10'
+                                className={`px-4 py-2 text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 cursor-pointer ${
+                                  processing
+                                    ? 'bg-slate-300 dark:bg-[#1E3B33] text-slate-600 dark:text-[#9FB3AC] cursor-not-allowed'
+                                    : 'bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019]'
                                 }`}
                               >
                                 <Send size={14} />
-                                {processing === 'Saving VIP Cases...' ? 'Saving changes...' : 'Save & Refresh State'}
+                                {processing === 'Saving VIP Cases...' ? 'Saving changes...' : 'Save & refresh state'}
                               </button>
                             </div>
                           </div>
                         </div>
 
                         {/* Mohanad Early Discharge Cases input text box */}
-                        <div className="bg-white/60 backdrop-blur-md border border-white/45 rounded-2xl p-6 shadow-sm">
-                          <div className="flex items-center gap-2 mb-3">
-                            <FileSpreadsheet className="text-teal-600" size={22} />
-                            <h4 className="text-base font-extrabold text-brand-primary">Early Discharge Cases Room Numbers</h4>
+                        <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+                          <div className="flex items-center gap-2 mb-2">
+                            <FileSpreadsheet className="text-[#047857] dark:text-[#10B981]" size={20} />
+                            <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Early discharge cases room numbers</h4>
                           </div>
-                          <p className="text-xs text-slate-600 mb-4 leading-relaxed font-semibold">
-                            Enter the room numbers of early discharge cases (separated by lines, commas, or spaces). The system will search for these rooms in the occupancy sheet to extract their dates of admission, room numbers, names, and contractors, then organize them by zone under the <strong>Early Discharge Cases Sheet</strong>.
+                          <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mb-4 leading-relaxed">
+                            Enter room numbers for early discharge cases (separated by lines, commas, or spaces). The system matches them against the occupancy sheet and groups them by zone in the <strong className="text-slate-900 dark:text-[#E7F0ED]">Early Discharge Cases Sheet</strong>.
                           </p>
                           <textarea
                             value={earlyDischargeRooms}
                             onChange={(e) => setEarlyDischargeRooms(e.target.value)}
                             placeholder="Type or paste room numbers here...&#10;e.g.&#10;301, 305, 315&#10;401, 402&#10;VIP 415"
                             rows={4}
-                            className="w-full text-[13px] font-mono border border-teal-500/20 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent resize-y bg-white/40 text-slate-800 placeholder-slate-400 font-medium"
+                            className="w-full text-[13px] font-mono border border-slate-200 dark:border-[#1E3B33] rounded-md p-3 focus:outline-none focus:ring-2 focus:ring-brand-primary/30 resize-y bg-slate-50 dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] placeholder-slate-500 dark:placeholder-[#9FB3AC]"
                           />
-                          <div className="mt-4 flex items-center justify-between">
-                            <span className="text-xs text-slate-500 font-bold">Separators with Zone labels and total counts will be generated dynamically.</span>
+                          <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Zone separators and counts are generated automatically.</span>
                             <button
                               onClick={saveEarlyDischargeRooms}
                               disabled={!!processing}
-                              className={`px-5 py-2.5 text-xs font-bold rounded-xl text-white shadow-md transition-all flex items-center gap-2 ${
-                                processing 
-                                  ? 'bg-slate-400 cursor-not-allowed shadow-none'
-                                  : 'bg-brand-primary hover:bg-brand-hover active:scale-95 shadow-teal-900/10'
+                              className={`px-4 py-2 text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 cursor-pointer ${
+                                processing
+                                  ? 'bg-slate-300 dark:bg-[#1E3B33] text-slate-600 dark:text-[#9FB3AC] cursor-not-allowed'
+                                  : 'bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019]'
                               }`}
                             >
                               <Send size={14} />
-                              {processing === 'Saving Early Discharge Rooms...' ? 'Saving changes...' : 'Save Rooms & Refresh State'}
+                              {processing === 'Saving Early Discharge Rooms...' ? 'Saving changes...' : 'Save rooms & refresh state'}
                             </button>
                           </div>
                         </div>
 
                         {/* Mohanad Pending Discharge Patients input text box */}
-                        <div className="bg-white/60 backdrop-blur-md border border-white/45 rounded-2xl p-6 shadow-sm">
-                          <div className="flex items-center gap-2 mb-3">
-                            <Users className="text-teal-600" size={22} />
-                            <h4 className="text-base font-extrabold text-brand-primary">Pending Discharge Patients</h4>
+                        <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+                          <div className="flex items-center gap-2 mb-2">
+                            <Users className="text-[#047857] dark:text-[#10B981]" size={20} />
+                            <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Pending discharge patients</h4>
                           </div>
-                          <p className="text-xs text-slate-600 mb-4 leading-relaxed font-semibold">
-                            Enter patient names (one per line, or separated by commas). When you click save/discharge, they will be matched against active patients, removed from the active occupancy and other sheets, and safely added to the <strong>Discharged Patients</strong> statistics and historical sheets.
+                          <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mb-4 leading-relaxed">
+                            Enter patient names (one per line or comma-separated). Matched patients are removed from active occupancy and moved to <strong className="text-slate-900 dark:text-[#E7F0ED]">Discharged Patients</strong> statistics and history sheets.
                           </p>
                           <textarea
                             value={pendingDischargePatients}
                             onChange={(e) => setPendingDischargePatients(e.target.value)}
                             placeholder="Type or paste patient names here...&#10;e.g.&#10;John Doe&#10;سيف النصر عيسي رجب والي&#10;خديجه عبد السلام عثمان عثمان"
                             rows={4}
-                            className="w-full text-[13px] font-mono border border-teal-500/20 rounded-xl p-3 focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent resize-y bg-white/40 text-slate-800 placeholder-slate-400 font-medium"
+                            className="w-full text-[13px] font-mono border border-slate-200 dark:border-[#1E3B33] rounded-md p-3 focus:outline-none focus:ring-2 focus:ring-brand-primary/30 resize-y bg-slate-50 dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] placeholder-slate-500 dark:placeholder-[#9FB3AC]"
                           />
-                          <div className="mt-4 flex items-center justify-between">
-                            <span className="text-xs text-slate-500 font-bold">Successfully discharged names are automatically removed from this textbox.</span>
+                          <div className="mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Discharged names are automatically cleared from this box.</span>
                             <button
                               onClick={savePendingDischargePatients}
                               disabled={!!processing}
-                              className={`px-5 py-2.5 text-xs font-bold rounded-xl text-white shadow-md transition-all flex items-center gap-2 ${
-                                processing 
-                                  ? 'bg-slate-400 cursor-not-allowed shadow-none'
-                                  : 'bg-brand-primary hover:bg-brand-hover active:scale-95 shadow-teal-900/10'
+                              className={`px-4 py-2 text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 cursor-pointer ${
+                                processing
+                                  ? 'bg-slate-300 dark:bg-[#1E3B33] text-slate-600 dark:text-[#9FB3AC] cursor-not-allowed'
+                                  : 'bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019]'
                               }`}
                             >
                               <Send size={14} />
-                              {processing === 'Processing discharges...' ? 'Processing...' : 'Discharge & Remove Patients'}
+                              {processing === 'Processing discharges...' ? 'Processing...' : 'Discharge & remove patients'}
                             </button>
                           </div>
                         </div>
 
                         {/* Mohanad Active Exclusions & Discharged Patients Restoration Board */}
-                        <div className="bg-white/60 backdrop-blur-md border border-white/45 rounded-2xl p-6 shadow-sm">
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3 border-b border-teal-500/10 pb-3">
-                            <div className="flex items-center gap-2">
-                              <LogOut className="text-teal-600" size={22} />
+                        <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3 border-b border-slate-200 dark:border-[#1E3B33] pb-3">
+                            <div className="flex items-start gap-2.5">
+                              <LogOut className="text-[#047857] dark:text-[#10B981] shrink-0 mt-0.5" size={20} />
                               <div>
-                                <h4 className="text-base font-extrabold text-brand-primary">Active Exclusions & Discharged Patients</h4>
-                                <div className="text-[10px] text-teal-700 font-semibold">Persistent per day and saved with daily snapshots</div>
+                                <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Active exclusions &amp; discharged patients</h4>
+                                <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">Saved per day alongside daily snapshots</div>
                               </div>
                             </div>
                             
-                            <div className="px-3 py-1 bg-teal-500/10 text-teal-800 font-extrabold text-xs rounded-xl border border-teal-500/20">
-                              {dischargedPatients.length} Excluded
+                            <div className="px-2.5 py-0.5 bg-slate-100 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] font-mono tabular-nums font-medium text-[13px] rounded-full border border-slate-200 dark:border-[#1E3B33]">
+                              {dischargedPatients.length} excluded
                             </div>
                           </div>
                           
-                          <p className="text-xs text-slate-600 mb-4 leading-relaxed font-semibold">
-                            These patients are currently hidden from the active sheets. Click <strong>"Restore to Active"</strong> next to any patient (such as Room 401) to automatically remove their exclusion and restore them back onto all live reports instantly.
+                          <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mb-4 leading-relaxed">
+                            These patients are currently excluded from active sheets. Select <strong className="text-slate-900 dark:text-[#E7F0ED]">Restore to active</strong> to return a patient to live reports immediately.
                           </p>
                           
                           {dischargedPatients.length === 0 ? (
-                            <div className="text-center py-8 text-slate-400 text-xs font-extrabold">
+                            <div className="text-center py-8 text-slate-600 dark:text-[#9FB3AC] text-[13px]">
                               No manually excluded or discharged patients found in database.
                             </div>
                           ) : (
-                            <div className="max-h-64 overflow-y-auto border border-teal-500/10 rounded-xl divide-y divide-brand-primary/5 bg-white/30">
+                            <div className="max-h-64 overflow-y-auto border border-slate-200 dark:border-[#1E3B33] rounded-lg divide-y divide-slate-200 dark:divide-[#1E3B33] bg-slate-50/50 dark:bg-[#0F201C]">
                               {dischargedPatients.map((p, idx) => {
                                   const isVip = Boolean((p as any).isVip || (p as any).isVIP || isVipMatcher(p.name));
                                   return (
-                                    <div key={idx} className="p-3.5 flex items-center justify-between hover:bg-teal-500/5 transition-colors gap-4">
+                                    <div key={idx} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors gap-3">
                                       <div className="flex flex-col gap-1 min-w-0">
-                                        <div className="text-xs font-extrabold text-brand-primary flex items-center gap-2 flex-wrap">
+                                        <div className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2 flex-wrap">
                                           <span className="truncate">{p.name}</span>
-                                          <span className="px-2 py-0.5 rounded-md bg-teal-500/10 text-teal-800 font-mono text-[10px] font-extrabold shrink-0">
+                                          <span className="px-2 py-0.5 rounded-md bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-[#047857] dark:text-[#10B981] font-mono text-[13px] font-medium shrink-0">
                                             {p.room}
                                           </span>
                                           {isVip && <VipBadge />}
                                         </div>
-                                        <div className="text-[10px] text-slate-500 font-extrabold flex gap-x-3 gap-y-1 flex-wrap">
+                                        <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] flex gap-x-3 gap-y-1 flex-wrap">
                                           <span className="truncate">Doc: {(p as any).physician || 'N/A'}</span>
                                           <span className="truncate">Contractor: {(p as any).contractor || 'N/A'}</span>
-                                          <span className="shrink-0">On: {p.date || 'N/A'}</span>
+                                          <span className="shrink-0 font-mono">On: {p.date || 'N/A'}</span>
                                         </div>
                                       </div>
                                       <button
                                         onClick={() => handleRestorePatient(p.name, (p as any).mrn || (p as any).id)}
                                         disabled={!!processing}
                                         type="button"
-                                        className="px-3 py-1.5 bg-brand-primary/5 text-[11px] font-extrabold text-brand-primary rounded-lg border border-brand-primary/15 hover:bg-brand-primary/10 active:scale-95 transition-all flex items-center gap-1 shrink-0 shadow-sm"
+                                        className="px-3 py-1.5 bg-white dark:bg-[#142924] text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] rounded-md border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-100 dark:hover:bg-[#18322C] transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer"
                                       >
-                                        <RotateCcw size={12} />
-                                        Restore to Active
+                                        <RotateCcw size={14} />
+                                        Restore to active
                                       </button>
                                     </div>
                                   );
@@ -5956,33 +6054,33 @@ export default function App() {
 
                     {mohanadSubTab === 'downloads' && (
                       <div className="space-y-4">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#0f201c] p-3.5 rounded-xl border border-slate-200/90 dark:border-emerald-500/20">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-[#142924] p-3.5 rounded-lg border border-slate-200 dark:border-[#1E3B33]">
                           <div className="relative flex-1 max-w-md">
-                            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                            <Search className="w-4 h-4 text-slate-500 dark:text-[#9FB3AC] absolute left-3 top-1/2 -translate-y-1/2" />
                             <input
                               type="text"
                               value={reportsSearchQuery}
                               onChange={(e) => setReportsSearchQuery(e.target.value)}
-                              placeholder="Filter 14 refined reports (e.g. ALOS, VIP, Empty, Combined, Debts)..."
-                              aria-label="Filter refined reports"
-                              className="w-full pl-9 pr-8 py-2 text-xs font-medium bg-slate-50 dark:bg-[#142924] border border-slate-200 dark:border-emerald-500/20 rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-primary/30 text-slate-800 dark:text-slate-100 placeholder-slate-400"
+                              placeholder="Filter 14 reports (e.g. ALOS, VIP, Empty, Combined, Debts)..."
+                              aria-label="Filter reports"
+                              className="w-full pl-9 pr-8 py-2 text-[13px] font-medium bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-md focus:outline-none focus:ring-2 focus:ring-brand-primary/30 text-slate-900 dark:text-[#E7F0ED] placeholder-slate-500 dark:placeholder-[#9FB3AC]"
                             />
                             {reportsSearchQuery && (
                               <button
                                 type="button"
                                 onClick={() => setReportsSearchQuery('')}
-                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 dark:text-[#9FB3AC] hover:text-slate-800 dark:hover:text-[#E7F0ED] cursor-pointer"
                                 aria-label="Clear report filter"
                               >
-                                <X className="w-3.5 h-3.5" />
+                                <X className="w-4 h-4" />
                               </button>
                             )}
                           </div>
-                          <span className="text-[11px] font-mono font-semibold text-slate-500 dark:text-slate-400">
-                            14 Refined Excel &amp; WhatsApp Workflows
+                          <span className="text-[13px] font-mono text-slate-600 dark:text-[#9FB3AC]">
+                            14 Excel &amp; WhatsApp workflows
                           </span>
                         </div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 [&>*]:min-w-0" ref={(el) => {
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5 [&>*]:min-w-0" ref={(el) => {
                           if (!el) return;
                           const q = reportsSearchQuery.toLowerCase().trim();
                           Array.from(el.children).forEach((child) => {
@@ -5995,122 +6093,122 @@ export default function App() {
                             }
                           });
                         }}>
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Patient Transfers Sheet (سجل تحويلات المرضى)"
-                          description="Download Mohanad's refined high-fidelity report of patients transferred between rooms, tracking room journeys, transfer history, and treating physicians."
-                          icon={<ArrowRightLeft className="text-teal-700" />}
+                          description="Room-to-room transfers with dates, destinations, and treating doctor."
+                          icon={<ArrowRightLeft className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Patient Transfers Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadTransfersReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
-                          title="Occupancy Analytics Dashboard (Charts Mimic)"
-                          description="Download a beautiful, executive-level Excel dashboard mimicking the 8 key occupancy charts with real Excel formulas and a premium Refined Sheets look."
-                          icon={<FileSpreadsheet className="text-emerald-600" />}
+                        <WorkflowCard
+                          title="Occupancy Analytics Dashboard"
+                          description="Eight occupancy summary tables and charts built with Excel formulas."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Occupancy Charts Dashboard Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadOccupancyChartsDashboardReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
-                          title="Refined Occupancy Sheet"
-                          description="Download the high-fidelity occupancy sheet formatted dynamically matching Mohanad's visual layout specifications."
-                          icon={<FileSpreadsheet className="text-amber-600" />}
+                        <WorkflowCard
+                          title="Occupancy Sheet"
+                          description="Current inpatients grouped by ward and unit with room, doctor, and payer."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Refined Occupancy Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadGridOccupancyReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
-                          title="Refined Combined Sheet"
-                          description="Download a combined report with Occupancy, Entry, Dialysis, Exit & Debts sheets all fully styled."
-                          icon={<FileSpreadsheet className="text-sky-600" />}
+                        <WorkflowCard
+                          title="Combined Sheet"
+                          description="Multi-sheet workbook with Occupancy, Entry, Dialysis, Exit, and Debts tabs."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Refined Combined Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadRefinedCombinedReport}
                           disabled={!!processing}
                           secondaryActionLabel="Send to WhatsApp"
                           onSecondaryAction={handleSendRefinedCombinedToWhatsApp}
-                          secondaryIcon={<Send className="w-3.5 h-3.5 text-white" />}
+                          secondaryIcon={<Send className="w-3.5 h-3.5" />}
                           secondaryDisabled={!!processing}
                           tertiaryActionLabel={processing === 'Sending Combined Excel Report to WhatsApp' ? 'Sending Excel...' : 'Send Combined Excel to WhatsApp'}
                           onTertiaryAction={handleSendCombinedExcelToWhatsApp}
-                          tertiaryIcon={<FileSpreadsheet className="w-3.5 h-3.5 text-white" />}
+                          tertiaryIcon={<FileSpreadsheet className="w-3.5 h-3.5" />}
                           tertiaryDisabled={!!processing}
                         />
-                        <WorkflowCard 
-                          title="Refined Companion Sheet"
-                          description="Download the high-fidelity companions status report formatted dynamically with custom headers and VIP labels."
-                          icon={<FileSpreadsheet className="text-rose-600" />}
+                        <WorkflowCard
+                          title="Companion Sheet"
+                          description="Active patient companions by room with admission dates and VIP flags."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Refined Companion Status' ? 'Generating...' : 'Download'}
                           onAction={downloadRefinedCompanionSheetReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
-                          title="Refined Medical Plans"
-                          description="Download a multi-sheet hospital SBAR medical plans tracker matching the high-fidelity signature design."
-                          icon={<FileSpreadsheet className="text-indigo-600" />}
+                        <WorkflowCard
+                          title="Medical Plans"
+                          description="Multi-sheet hospital SBAR medical plans tracker organized by unit."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Refined Medical Plans Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadRefinedMedicalPlansReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="VIP Cases Medical Updates"
-                          description="Download a separate high-fidelity SBAR medical updates sheet filtered automatically for matching VIP cases."
-                          icon={<FileSpreadsheet className="text-teal-600" />}
+                          description="SBAR medical updates sheet filtered to matched VIP patients."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading VIP Cases Medical Updates' ? 'Generating...' : 'Download'}
                           onAction={downloadVipCasesMedicalUpdatesReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Inpatient occupancy by floor & accommodation"
-                          description="Download the high-fidelity occupancy sheet containing the 'درجة الإقامة' (Accommodation Category) column next to room numbers, excluding all closed units (e.g. ICU, NICU, CCU, SICU)."
-                          icon={<FileSpreadsheet className="text-[#0D47A1]" />}
+                          description="Active inpatients with accommodation category (درجة الإقامة), excluding ICU, NICU, CCU, and SICU."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Inpatient Floor & Accommodation Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadInpatientOccupancyByFloorAndAccommodation}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Empty Rooms by Category"
-                          description="Download the 'الغرف الشاغرة حسب الدرجة' report categorized into premium and standard groups while excluding closed units."
-                          icon={<FileSpreadsheet className="text-emerald-700" />}
+                          description="Vacant rooms grouped by accommodation tier (الغرف الشاغرة حسب الدرجة), excluding closed units."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Vacant Rooms by Category' ? 'Generating...' : 'Download'}
                           onAction={downloadVacantByCategoryReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Empty Rooms (Ascending by Floor & Room)"
-                          description="Download empty rooms in ascending order by floor and room number, with accommodation category in a separate column."
-                          icon={<FileSpreadsheet className="text-teal-700" />}
+                          description="Vacant rooms sorted by floor and room number with accommodation category."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Vacant Rooms Ascending Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadVacantRoomsAscendingReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Early Discharge Cases Sheet"
-                          description="Download the custom 'Early Discharge Cases Sheet' containing extracted details formatted with stylish colored separators for each Zone showing zone name and number of cases."
-                          icon={<FileSpreadsheet className="text-[#0D47A1]" />}
+                          description="Early discharge rooms matched to occupancy records and grouped by zone with counts."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Early Discharge Cases Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadEarlyDischargeCasesReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Exceeding ALOS Sheet"
-                          description="Download Mohanad's premium high-fidelity report of patients exceeding the length of stay (LOS > Elite ALOS), stylized with custom headers and grouped separators."
-                          icon={<FileSpreadsheet className="text-rose-700" />}
+                          description="Active patients exceeding the Elite ALOS benchmark, grouped by unit."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Exceeding ALOS Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadExceedingALOSReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Insured Debts Sheet"
-                          description="Download a premium high-fidelity sheet for insured patients with remaining amounts, formatted nicely like the Debts sub-sheet."
-                          icon={<FileSpreadsheet className="text-purple-600" />}
+                          description="Insured patients with remaining balances, payer details, and room numbers."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Insured Debts Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadInsuredDebtsReport}
                           disabled={!!processing}
                         />
-                        <WorkflowCard 
+                        <WorkflowCard
                           title="Insured & Non-Cash Patients"
-                          description="Download a premium high-fidelity structured sheet containing active insured, non-cash patients grouped by departments."
-                          icon={<FileSpreadsheet className="text-blue-700" />}
+                          description="Active insured and corporate patients grouped by department."
+                          icon={<FileSpreadsheet className="text-slate-600 dark:text-[#9FB3AC]" />}
                           actionLabel={processing === 'Downloading Insured Non-Cash Sheet' ? 'Generating...' : 'Download'}
                           onAction={downloadInsuredNonCashReport}
                           disabled={!!processing}
@@ -6233,6 +6331,10 @@ export default function App() {
               </motion.div>
             )}
           </AnimatePresence>
+
+          <footer className="mt-auto pt-6 pb-2 border-t border-slate-200 dark:border-[#1E3B33] text-[12px] text-slate-600 dark:text-[#9FB3AC]">
+            All rights reserved to Dr. Mohand El Ma&apos;moun - Duty manager
+          </footer>
         </main>
       </div>
 
@@ -6325,68 +6427,66 @@ export default function App() {
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={{ opacity: 0, scale: 0.95, y: 12 }}
               transition={{ type: 'spring', damping: 25, stiffness: 350 }}
-              className="relative w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-red-200 p-6 z-50 overflow-hidden"
+              className="relative w-full max-w-lg bg-white dark:bg-[#142924] rounded-lg border border-red-300 dark:border-red-500/40 p-6 z-50 overflow-hidden"
               role="alertdialog"
               aria-modal="true"
               aria-labelledby="reset-modal-title"
               aria-describedby="reset-modal-description"
             >
-              <div className="flex items-center gap-3 mb-4">
-                <div className="w-10 h-10 rounded-xl bg-red-100 border border-red-200 text-red-700 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-5 h-5" />
-                </div>
+              <div className="flex items-start gap-3 mb-4">
+                <AlertTriangle className="w-5 h-5 text-red-600 dark:text-[#EF4444] shrink-0 mt-1" />
                 <div>
-                  <h3 id="reset-modal-title" className="text-lg font-extrabold text-slate-900">
-                    {resetModalType === 'occupancy' ? "Reset Today's Hospital Data" : 'Reset OR Schedule'}
+                  <h3 id="reset-modal-title" className="text-[17px] font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                    {resetModalType === 'occupancy' ? "Reset today's hospital data" : 'Reset OR schedule'}
                   </h3>
-                  <p className="text-xs text-red-600 font-semibold uppercase tracking-wide">
-                    Destructive Operational Action
+                  <p className="text-[13px] text-red-700 dark:text-[#FCA5A5] font-medium">
+                    Destructive operational action
                   </p>
                 </div>
               </div>
 
-              <div id="reset-modal-description" className="space-y-3 text-sm text-slate-600 mb-6">
+              <div id="reset-modal-description" className="space-y-3 text-[13px] text-slate-700 dark:text-[#9FB3AC] mb-6">
                 {resetModalType === 'occupancy' ? (
                   <>
-                    <p className="font-semibold text-slate-800">
-                      Are you sure you want to reset today's hospital data? This will permanently delete:
+                    <p className="font-medium text-slate-900 dark:text-[#E7F0ED]">
+                      Are you sure you want to reset today&apos;s hospital data? This will permanently delete:
                     </p>
-                    <ul className="space-y-1.5 text-xs text-slate-700 bg-red-50/70 p-3.5 rounded-xl border border-red-100">
+                    <ul className="space-y-1.5 text-[13px] text-slate-800 dark:text-[#E7F0ED] bg-red-50/70 dark:bg-red-500/10 p-3.5 rounded-lg border border-red-200 dark:border-red-500/30">
                       <li className="flex items-center gap-2">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"></span>
-                        <span><strong>Live Occupancy:</strong> Hospital bed census & active patient allocations.</span>
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] shrink-0"></span>
+                        <span><strong>Live occupancy:</strong> Hospital bed census &amp; active patient allocations.</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"></span>
-                        <span><strong>Operating Room:</strong> Today's scheduled OR list & procedures.</span>
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] shrink-0"></span>
+                        <span><strong>Operating room:</strong> Today&apos;s scheduled OR list &amp; procedures.</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"></span>
-                        <span><strong>Intra-Day Metrics:</strong> Discharged cases, dialysis, and patient transfers.</span>
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] shrink-0"></span>
+                        <span><strong>Intra-day metrics:</strong> Discharged cases, dialysis, and patient transfers.</span>
                       </li>
                       <li className="flex items-center gap-2">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-500 shrink-0"></span>
-                        <span><strong>Database & Snapshots:</strong> Today's history snapshots from cloud database and disk.</span>
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#EF4444] shrink-0"></span>
+                        <span><strong>Database &amp; snapshots:</strong> Today&apos;s history snapshots from cloud database and disk.</span>
                       </li>
                     </ul>
-                    <div className="p-3 bg-emerald-50 border border-emerald-200/80 rounded-xl text-xs text-emerald-800 font-medium flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span><strong>VIP Cases Preserved:</strong> Persistent VIP records will remain safe and untouched.</span>
+                    <div className="p-3 bg-emerald-50 dark:bg-[#0F201C] border border-emerald-200 dark:border-[#1E3B33] rounded-lg text-[13px] text-slate-800 dark:text-[#E7F0ED] flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-[#047857] dark:text-[#10B981] shrink-0" />
+                      <span><strong>VIP cases preserved:</strong> Persistent VIP records will remain safe and untouched.</span>
                     </div>
                   </>
                 ) : (
                   <p>
-                    This will permanently reset today's Operating Room schedule records, clear reconciliation caches, and purge today's OR history snapshot from the database.
+                    This will permanently reset today&apos;s Operating Room schedule records, clear reconciliation caches, and purge today&apos;s OR history snapshot from the database.
                   </p>
                 )}
               </div>
 
-              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-[#1E3B33]">
                 <button
                   type="button"
                   onClick={() => setIsResetModalOpen(false)}
                   disabled={loading}
-                  className="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-100 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 min-h-[44px]"
+                  className="px-4 py-2 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 min-h-[40px] cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -6394,15 +6494,15 @@ export default function App() {
                   type="button"
                   disabled={loading}
                   onClick={handleConfirmReset}
-                  className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold transition shadow-sm disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 min-h-[44px] flex items-center gap-2"
+                  className="px-4 py-2 rounded-md bg-[#DC2626] hover:bg-red-700 text-white text-[13px] font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 min-h-[40px] flex items-center gap-2 cursor-pointer"
                 >
                   {loading ? (
                     <>
                       <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin"></span>
-                      <span>Resetting Data...</span>
+                      <span>Resetting data...</span>
                     </>
                   ) : (
-                    <span>Confirm Reset</span>
+                    <span>Confirm reset</span>
                   )}
                 </button>
               </div>

@@ -46,24 +46,24 @@ export const WorkflowCard = React.memo(function WorkflowCard({
 
   return (
     <div
-      className={`bg-white dark:bg-[#0f201c] p-5 rounded-xl border border-slate-200/90 dark:border-emerald-500/20 shadow-[0_1px_2px_rgba(15,23,42,0.04)] flex flex-col hover:border-teal-600/40 dark:hover:border-emerald-400/40 hover:shadow-md transition-all duration-150 group ${
+      className={`bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col hover:border-slate-300 dark:hover:border-[#274D43] transition-colors ${
         disabled && !isLoading ? 'opacity-60' : ''
       }`}
     >
-      <div className="flex items-start gap-3.5 mb-3">
-        <div className="p-2.5 bg-teal-50 dark:bg-emerald-950/60 border border-teal-100 dark:border-emerald-500/20 rounded-lg w-fit shrink-0">
+      <div className="flex items-start gap-2.5 mb-2">
+        <span className="text-slate-600 dark:text-[#9FB3AC] mt-0.5 shrink-0" aria-hidden="true">
           {React.cloneElement(icon, {
-            className: 'w-5 h-5 text-brand-primary dark:text-emerald-400',
+            className: 'w-4 h-4',
           } as any)}
-        </div>
+        </span>
         <div className="min-w-0">
-          <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50 tracking-tight leading-snug">
+          <h3 className="text-[14px] font-semibold text-slate-900 dark:text-[#E7F0ED] leading-snug">
             {title}
           </h3>
         </div>
       </div>
 
-      <p className="text-slate-600 dark:text-slate-300 text-xs mb-5 leading-relaxed">
+      <p className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mb-4 leading-relaxed">
         {description}
       </p>
 
@@ -73,17 +73,17 @@ export const WorkflowCard = React.memo(function WorkflowCard({
           onClick={onAction}
           disabled={isPrimaryBusy}
           aria-busy={isLoading}
-          className="w-full py-2.5 px-4 bg-brand-primary text-white rounded-lg font-semibold text-xs flex items-center justify-center gap-2 hover:bg-brand-hover transition-all active:scale-[0.98] shadow-xs disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:cursor-not-allowed cursor-pointer"
+          className="w-full py-2 px-3.5 bg-brand-primary text-white dark:text-[#062019] rounded-md font-semibold text-[13px] flex items-center justify-center gap-2 hover:bg-brand-hover transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
         >
           {isLoading ? (
             <>
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-200" />
+              <RefreshCw className="w-4 h-4 animate-spin" />
               <span>{actionLabel}</span>
             </>
           ) : (
             <>
               <span>{actionLabel}</span>
-              <ArrowRightLeft className="w-3.5 h-3.5 text-teal-100" />
+              <ArrowRightLeft className="w-3.5 h-3.5" />
             </>
           )}
         </button>
@@ -94,12 +94,12 @@ export const WorkflowCard = React.memo(function WorkflowCard({
             onClick={onSecondaryAction}
             disabled={isSecondaryBusy}
             aria-busy={secondaryLoading}
-            className="w-full py-2 px-4 bg-emerald-600 text-white rounded-lg font-semibold text-xs flex items-center justify-center gap-2 hover:bg-emerald-700 transition-all active:scale-[0.98] shadow-xs disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:cursor-not-allowed cursor-pointer"
+            className="w-full py-2 px-3.5 bg-white dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border border-slate-300 dark:border-[#1E3B33] rounded-md font-medium text-[13px] flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
             {secondaryLoading ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-200" />
+              <RefreshCw className="w-4 h-4 animate-spin" />
             ) : (
-              secondaryIcon || <ArrowRightLeft className="w-3.5 h-3.5 text-emerald-100" />
+              secondaryIcon ? React.cloneElement(secondaryIcon, { className: 'w-3.5 h-3.5' } as any) : <ArrowRightLeft className="w-3.5 h-3.5" />
             )}
             <span>{secondaryActionLabel}</span>
           </button>
@@ -111,12 +111,12 @@ export const WorkflowCard = React.memo(function WorkflowCard({
             onClick={onTertiaryAction}
             disabled={isTertiaryBusy}
             aria-busy={tertiaryLoading}
-            className="w-full py-2 px-4 bg-slate-800 dark:bg-emerald-950 text-white rounded-lg font-semibold text-xs flex items-center justify-center gap-2 hover:bg-slate-900 dark:hover:bg-emerald-900 transition-all active:scale-[0.98] shadow-xs disabled:bg-slate-300 dark:disabled:bg-slate-700 disabled:cursor-not-allowed cursor-pointer"
+            className="w-full py-2 px-3.5 bg-white dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border border-slate-300 dark:border-[#1E3B33] rounded-md font-medium text-[13px] flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
           >
             {tertiaryLoading ? (
-              <RefreshCw className="w-3.5 h-3.5 animate-spin text-teal-200" />
+              <RefreshCw className="w-4 h-4 animate-spin" />
             ) : (
-              tertiaryIcon || <ArrowRightLeft className="w-3.5 h-3.5 text-teal-200" />
+              tertiaryIcon ? React.cloneElement(tertiaryIcon, { className: 'w-3.5 h-3.5' } as any) : <ArrowRightLeft className="w-3.5 h-3.5" />
             )}
             <span>{tertiaryActionLabel}</span>
           </button>

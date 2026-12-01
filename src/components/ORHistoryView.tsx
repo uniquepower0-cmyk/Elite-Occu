@@ -304,18 +304,13 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
   return (
     <div className="space-y-6 animate-fade-in" id="or-history-container">
       {/* Top Banner */}
-      <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-teal-500/10 pb-4">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-xl bg-teal-600/10 text-teal-800 flex items-center justify-center font-extrabold shadow-inner">
-              <Activity size={26} className="text-teal-700" />
-            </div>
-            <div>
-              <h2 className="text-2xl font-extrabold text-[#0b3c34] tracking-tight">OR Dashboard History & Archives</h2>
-              <p className="text-xs text-slate-600 font-medium mt-0.5">
-                Operating Room schedule and timeline reference snapshots saved by date.
-              </p>
-            </div>
+      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-[#E7F0ED]">OR reference archives</h2>
+            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
+              Operating room schedule and timeline reference snapshots saved by date.
+            </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -324,17 +319,18 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
               onClick={handleTakeManualSnapshot}
               disabled={takingSnapshot}
               type="button"
-              className="px-4 py-2.5 bg-[#0b3c34] hover:bg-[#0e4e43] active:scale-95 text-white text-xs font-bold rounded-xl shadow-md transition-all flex items-center gap-2 disabled:opacity-50"
+              className="px-4 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <Camera size={15} />
-              {takingSnapshot ? 'Archiving Snapshot...' : 'Take OR Reference Snapshot'}
+              {takingSnapshot ? 'Archiving snapshot...' : 'Take OR reference snapshot'}
             </button>
             <button
               id="refresh-or-history-btn"
               onClick={() => { fetchDates(); if (selectedDate) fetchDetail(selectedDate); }}
               type="button"
-              className="p-2.5 rounded-xl border border-teal-500/20 hover:bg-teal-500/10 active:scale-95 text-teal-800 transition-all"
-              title="Refresh Dates"
+              className="p-2 rounded-md border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-100 dark:hover:bg-[#18322C] text-slate-700 dark:text-[#E7F0ED] transition-colors cursor-pointer"
+              title="Refresh dates"
+              aria-label="Refresh OR archive dates"
             >
               <RefreshCw size={16} />
             </button>
@@ -342,32 +338,32 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
         </div>
 
         {/* Schedule & Persistence Notice */}
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <div className="bg-teal-50/70 border border-teal-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <Clock size={16} className="text-teal-700 shrink-0 mt-0.5" />
+        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-[13px]">
+          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <Clock size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-[#0b3c34]">30-Day Rolling OR Archive</div>
-              <div className="text-slate-600 text-[11px] mt-0.5">
+              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">30-day rolling OR archive</div>
+              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
                 Retains up to <strong>30 days</strong> of OR snapshots ({dates.length}/30 stored). Saving day 31 automatically evicts the oldest day from RTDB &amp; database.
               </div>
             </div>
           </div>
 
-          <div className="bg-emerald-50/70 border border-emerald-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <Building2 size={16} className="text-emerald-700 shrink-0 mt-0.5" />
+          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <Building2 size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-emerald-950">Permanent OR Cumulative Analytics</div>
-              <div className="text-slate-600 text-[11px] mt-0.5">
+              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">Permanent OR cumulative analytics</div>
+              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
                 <strong>MTD &amp; Monthly OR Utilization Analytics</strong> are preserved forever even after raw 30-day schedules are pruned.
               </div>
             </div>
           </div>
 
-          <div className="bg-amber-50/70 border border-amber-200/60 rounded-xl p-3 flex items-start gap-2.5">
-            <Database size={16} className="text-amber-800 shrink-0 mt-0.5" />
+          <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
+            <Database size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
             <div>
-              <div className="font-extrabold text-amber-950">Current Cairo Time</div>
-              <div className="text-slate-700 text-[11px] mt-0.5 font-mono">
+              <div className="font-medium text-slate-600 dark:text-[#9FB3AC] text-[13px]">Current Cairo time</div>
+              <div className="text-slate-900 dark:text-[#E7F0ED] text-[13px] mt-1 font-mono tabular-nums font-semibold">
                 {cairoStatus?.cairoTime || 'Loading time...'}
               </div>
             </div>
@@ -376,11 +372,11 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
       </div>
 
       {/* Date Selector and Download Hub */}
-      <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
+      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-5">
           <div className="flex flex-col sm:flex-row sm:items-center gap-3">
-            <label htmlFor="or-history-date-select" className="text-xs font-extrabold text-[#0b3c34] uppercase tracking-wider">
-              Select Reference Date:
+            <label htmlFor="or-history-date-select" className="text-[13px] font-medium text-slate-700 dark:text-[#9FB3AC]">
+              Select reference date:
             </label>
             <div className="relative">
               <select
@@ -388,7 +384,7 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
                 disabled={loadingDates || dates.length === 0}
-                className="appearance-none bg-white border border-teal-500/30 text-[#0b3c34] font-bold text-sm rounded-xl py-2.5 pl-4 pr-10 shadow-sm focus:outline-none focus:ring-2 focus:ring-teal-500 min-w-[200px]"
+                className="appearance-none bg-white dark:bg-[#0F201C] border border-slate-300 dark:border-[#1E3B33] text-slate-900 dark:text-[#E7F0ED] font-medium text-[13px] rounded-md py-2 pl-3.5 pr-9 focus:outline-none focus:ring-2 focus:ring-brand-primary min-w-[200px]"
               >
                 {dates.length === 0 ? (
                   <option value="">No historical dates found</option>
@@ -404,12 +400,12 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                   })
                 )}
               </select>
-              <Calendar size={16} className="absolute right-3 top-1/2 -translate-y-1/2 text-teal-600 pointer-events-none" />
+              <Calendar size={15} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-[#9FB3AC] pointer-events-none" />
             </div>
 
             {selectedDate && (futureDateSet.has(selectedDate) || Boolean(cairoStatus?.cairoDate && selectedDate > cairoStatus.cairoDate)) && (
-              <span className="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 text-[11px] font-bold uppercase tracking-wider">
-                Scheduled (Read-Only)
+              <span className="px-2.5 py-1 rounded-md bg-slate-100 dark:bg-[#18322C] text-slate-700 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium">
+                Scheduled (read-only)
               </span>
             )}
 
@@ -419,17 +415,17 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 id="delete-or-snapshot-btn"
                 onClick={handleDeleteSnapshot}
                 disabled={deletingSnapshot || loadingDetail}
-                className="px-3 py-2.5 rounded-xl border border-rose-500/20 text-rose-700 hover:bg-rose-50 hover:border-rose-400 active:scale-95 transition-all flex items-center gap-1.5 text-xs font-bold disabled:opacity-50 shadow-sm"
+                className="px-3 py-2 rounded-md border border-red-300 dark:border-red-500/40 text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors flex items-center gap-1.5 text-[13px] font-semibold disabled:opacity-50 cursor-pointer"
                 title={`Delete reference snapshot for ${formatDateDDMMYYYY(selectedDate)}`}
               >
-                <Trash2 size={14} className="text-rose-600 shrink-0" />
+                <Trash2 size={14} className="shrink-0" />
                 <span>{deletingSnapshot ? 'Deleting...' : 'Delete'}</span>
               </button>
             )}
 
             {loadingDates && (
-              <span className="text-xs text-slate-500 flex items-center gap-1.5 font-medium">
-                <RefreshCw size={12} className="animate-spin text-teal-600" />
+              <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] flex items-center gap-1.5">
+                <RefreshCw size={13} className="animate-spin" />
                 Loading dates...
               </span>
             )}
@@ -447,12 +443,12 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 )}
                 disabled={!!downloading || loadingDetail}
                 type="button"
-                className="px-5 py-3 bg-gradient-to-r from-teal-700 to-[#0b3c34] hover:from-teal-800 hover:to-[#082a24] active:scale-95 text-white text-xs md:text-sm font-extrabold rounded-xl shadow-lg shadow-teal-900/15 flex items-center gap-2.5 transition-all disabled:opacity-50"
+                className="px-4 py-2.5 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md flex items-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
               >
-                <FileSpreadsheet size={18} />
-                {downloading === 'Combined OR Sheet' 
-                  ? 'Generating Combined OR Workbook...' 
-                  : `Download Combined OR Sheet (Refined Series) [${formatDateDDMMYYYY(selectedDate)}]`}
+                <FileSpreadsheet size={16} />
+                {downloading === 'Combined OR Sheet'
+                  ? 'Generating combined OR workbook...'
+                  : `Download combined OR sheet (${formatDateDDMMYYYY(selectedDate)})`}
               </button>
             </div>
           )}
@@ -460,9 +456,9 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
 
         {/* Individual OR Reports */}
         {selectedDate && (
-          <div className="pt-4 border-t border-teal-500/10">
-            <h4 className="text-xs font-extrabold text-[#0b3c34] uppercase tracking-wider mb-3">
-              Individual OR Reports for {formatDateDDMMYYYY(selectedDate)}:
+          <div className="pt-4 border-t border-slate-200 dark:border-[#1E3B33]">
+            <h4 className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mb-3">
+              Individual OR reports for {formatDateDDMMYYYY(selectedDate)}
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
               <button
@@ -473,10 +469,10 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">OR Schedule Refined</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">OR schedule</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -487,10 +483,10 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">OR Timeline Graphics</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">OR timeline graphics</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -501,10 +497,10 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">OR Reconciliation Report</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">OR reconciliation report</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
 
               <button
@@ -515,10 +511,10 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 )}
                 disabled={!!downloading}
                 type="button"
-                className="px-3.5 py-2.5 bg-white border border-teal-500/20 hover:border-teal-500/40 hover:bg-teal-50/50 rounded-xl text-left flex items-center justify-between text-xs font-bold text-[#0b3c34] transition-all shadow-sm"
+                className="px-3.5 py-2.5 bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] rounded-md text-left flex items-center justify-between text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED] transition-colors cursor-pointer"
               >
-                <span className="truncate">Over-Listed OR Cases</span>
-                <Download size={14} className="text-teal-700 shrink-0 ml-2" />
+                <span className="truncate">Over-listed OR cases</span>
+                <Download size={14} className="text-slate-500 dark:text-[#9FB3AC] shrink-0 ml-2" />
               </button>
             </div>
           </div>
@@ -538,46 +534,46 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
             />
           ) : (detailData && detailData.found !== false && (detailData.totalCases > 0 || (detailData.orList && detailData.orList.length > 0))) ? (
             <>
-              {/* Stat Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Total Surgical Cases</div>
-                  <div className="text-2xl font-black text-[#0b3c34] mt-1">{detailData.totalCases || 0}</div>
-                  <div className="text-[10px] text-teal-700 font-semibold mt-0.5">Scheduled OR Operations</div>
+              {/* Plain Figure Row */}
+              <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33]">
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Total surgical cases</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#10B981] mt-1 leading-tight">{detailData.totalCases || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Scheduled OR operations</div>
                 </div>
 
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Inpatients Matched (IN)</div>
-                  <div className="text-2xl font-black text-emerald-700 mt-1">{detailData.matched || 0}</div>
-                  <div className="text-[10px] text-emerald-600 font-semibold mt-0.5">Matched to Active Occupancy</div>
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Inpatients matched (IN)</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.matched || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">Matched to active occupancy</div>
                 </div>
 
-                <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-xl p-4 shadow-sm">
-                  <div className="text-[11px] font-extrabold uppercase text-slate-500">Outpatients / Ambulatory (OUT)</div>
-                  <div className="text-2xl font-black text-blue-700 mt-1">{detailData.outpatients || 0}</div>
-                  <div className="text-[10px] text-blue-600 font-semibold mt-0.5">External / Day Surgery</div>
+                <div className="p-4">
+                  <div className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC]">Outpatients / ambulatory (OUT)</div>
+                  <div className="text-[26px] font-semibold tabular-nums text-slate-900 dark:text-[#E7F0ED] mt-1 leading-tight">{detailData.outpatients || 0}</div>
+                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">External / day surgery</div>
                 </div>
               </div>
 
               {/* OR Cases Table Preview */}
-              <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-6 shadow-sm">
+              <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
                   <div className="flex items-center gap-2">
-                    <Activity size={18} className="text-teal-700" />
-                    <h3 className="text-base font-extrabold text-[#0b3c34]">
-                      Historical OR Cases List ({filteredCases.length} of {detailData.totalCases || 0})
+                    <Activity size={17} className="text-slate-600 dark:text-[#9FB3AC]" />
+                    <h3 className="text-base font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                      Historical OR cases list ({filteredCases.length} of {detailData.totalCases || 0})
                     </h3>
                   </div>
 
                   <div className="relative w-full sm:w-72">
-                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 dark:text-[#9FB3AC]" />
                     <input
                       type="text"
                       value={searchFilter}
                       onChange={(e) => setSearchFilter(e.target.value)}
                       placeholder="Filter surgeon, patient, procedure, room..."
                       aria-label="Filter operating room archives by patient, surgeon, or procedure"
-                      className="w-full text-xs pl-9 pr-3 py-2 border border-teal-500/20 rounded-xl focus:outline-none focus:ring-2 focus:ring-teal-500 bg-white/70 font-medium"
+                      className="w-full text-[13px] pl-9 pr-3 py-2 border border-slate-300 dark:border-[#1E3B33] rounded-md focus:outline-none focus:ring-2 focus:ring-brand-primary bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED]"
                     />
                   </div>
                 </div>
@@ -585,55 +581,55 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
                 {filteredCases.length === 0 ? (
                   <EmptyState
                     icon={Activity}
-                    title="No Matching Surgical Cases"
+                    title="No matching surgical cases"
                     description={searchFilter.trim() ? `No OR records found matching "${searchFilter}".` : "No OR records found in this snapshot archive."}
-                    action={searchFilter.trim() ? { label: "Clear Filter", onClick: () => setSearchFilter("") } : undefined}
+                    action={searchFilter.trim() ? { label: "Clear filter", onClick: () => setSearchFilter("") } : undefined}
                   />
                 ) : (
-                  <div className="overflow-x-auto custom-scrollbar border border-teal-500/10 rounded-xl max-h-[420px] overflow-y-auto">
-                    <table className="w-full text-left text-xs border-collapse min-w-[760px]">
-                      <thead className="sticky top-0 bg-[#0b3c34] text-white font-extrabold text-[11px] tracking-wide uppercase">
+                  <div className="overflow-x-auto custom-scrollbar border border-slate-200 dark:border-[#1E3B33] rounded-lg max-h-[420px] overflow-y-auto">
+                    <table className="w-full text-left text-[13px] border-collapse min-w-[760px]">
+                      <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] text-slate-600 dark:text-[#9FB3AC] font-semibold text-[13px] border-b border-slate-200 dark:border-[#1E3B33]">
                         <tr>
                           <th className="py-2.5 px-3">#</th>
-                          <th className="py-2.5 px-3">OR Room</th>
+                          <th className="py-2.5 px-3">OR room</th>
                           <th className="py-2.5 px-3">MRN</th>
-                          <th className="py-2.5 px-3">Patient Name</th>
+                          <th className="py-2.5 px-3">Patient name</th>
                           <th className="py-2.5 px-3">Surgeon</th>
-                          <th className="py-2.5 px-3">Operation / Procedure</th>
+                          <th className="py-2.5 px-3">Operation / procedure</th>
                           <th className="py-2.5 px-3">Status</th>
-                          <th className="py-2.5 px-3">Hospital Bed</th>
+                          <th className="py-2.5 px-3">Hospital bed</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#0b3c34]/5 bg-white/50 font-medium text-slate-700">
+                      <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED]">
                         {filteredCases.map((c: any, idx: number) => (
-                          <tr key={idx} className="hover:bg-teal-50/60 transition-colors">
-                            <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{idx + 1}</td>
-                            <td className="py-2 px-3 font-bold text-teal-900 font-mono">{c.orRoom || '-'}</td>
-                            <td className="py-2 px-3 text-slate-500 font-mono text-[11px]">{c.mrn || '-'}</td>
-                            <td className="py-2 px-3 font-bold text-[#0b3c34]">
+                          <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors">
+                            <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{idx + 1}</td>
+                            <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-[#10B981] font-mono text-[13px]">{c.orRoom || '-'}</td>
+                            <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{c.mrn || '-'}</td>
+                            <td className="py-2.5 px-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span>{c.patientName || '-'}</span>
                                 {isVipFn?.(c.patientName) && <VipBadge />}
                               </div>
                             </td>
-                            <td className="py-2 px-3 text-slate-600">{c.surgeon || c.surgeonName || '-'}</td>
-                            <td className="py-2 px-3 text-slate-600 max-w-[200px] truncate" title={c.operation || c.arOperationName || c.engOperationName}>{c.operation || c.arOperationName || c.engOperationName || '-'}</td>
-                            <td className="py-2 px-3">
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px]">{c.surgeon || c.surgeonName || '-'}</td>
+                            <td className="py-2.5 px-3 text-slate-700 dark:text-[#9FB3AC] text-[13px] max-w-[200px] truncate" title={c.operation || c.arOperationName || c.engOperationName}>{c.operation || c.arOperationName || c.engOperationName || '-'}</td>
+                            <td className="py-2.5 px-3">
                               {c.isDischarged ? (
-                                <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-rose-100 text-rose-800 border border-rose-300">
+                                <span className="px-2 py-0.5 rounded-md text-[13px] font-medium bg-red-50 dark:bg-red-500/15 text-red-700 dark:text-[#FCA5A5] border border-red-200 dark:border-red-500/40">
                                   Discharged
                                 </span>
                               ) : (
-                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${
-                                  c.realStatus === 'IN' 
-                                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' 
-                                    : 'bg-blue-100 text-blue-800 border border-blue-300'
+                                <span className={`px-2 py-0.5 rounded-md text-[13px] font-medium border ${
+                                  c.realStatus === 'IN'
+                                    ? 'bg-emerald-50 dark:bg-[#10B981]/15 text-emerald-800 dark:text-[#6EE7B7] border-emerald-200 dark:border-[#10B981]/40'
+                                    : 'bg-slate-100 dark:bg-[#18322C] text-slate-700 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]'
                                 }`}>
                                   {c.realStatus || 'OUT'}
                                 </span>
                               )}
                             </td>
-                            <td className="py-2 px-3 text-slate-700 font-bold font-mono">{c.admittedRoom || c.dischargedFromRoom || c.room || '-'}</td>
+                            <td className="py-2.5 px-3 text-slate-900 dark:text-[#E7F0ED] font-semibold font-mono text-[13px]">{c.admittedRoom || c.dischargedFromRoom || c.room || '-'}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -643,7 +639,7 @@ export const ORHistoryView: React.FC<ORHistoryViewProps> = ({ onNotify, refreshT
               </div>
             </>
           ) : (
-            <div className="bg-white/80 backdrop-blur-md border border-teal-500/20 rounded-2xl p-8 text-center text-slate-500 text-xs font-bold">
+            <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-8 text-center text-slate-600 dark:text-[#9FB3AC] text-[13px] font-medium">
               No detailed OR record found for {formatDateDDMMYYYY(selectedDate)}.
             </div>
           )}
