@@ -16,3 +16,6 @@ __pycache__/
 .vercel
 
 .venv/
+
+# Local Android bridge deployment bundle (contains .env secrets)
+android-bridge-package.zip

@@ -1236,30 +1236,94 @@ def fortinet_reconnect(
 
 # --- SUPABASE STATE FETCHING ---
 
-def fetch_existing_supabase_state(cairo_date_str: Optional[str] = None) -> dict[str, Any]:
-    """Fetches and partitions existing state nodes from Supabase."""
+def fetch_existing_supabase_state(
+    cairo_date_str: Optional[str] = None,
+    session_override: Optional[Any] = None,
+    max_retries: int = 3,
+    retry_delay_sec: float = 1.5,
+) -> dict[str, Any]:
+    """Fetches and partitions existing state nodes from Supabase in two mobile-resilient batches.
+
+    FAIL-CLOSED: Returns `fetch_ok: False` if either batch fails after retries so callers
+    MUST abort the sync cycle rather than overwriting live discharges/dialysis/entries with empty state.
+    """
     if not cairo_date_str:
         cairo_date_str = get_cairo_now().strftime("%Y-%m-%d")
 
-    get_url = (
-        f"{SUPABASE_REST_URL}?path=in.("
-        f"state/metadata,state/discharged,state/dialysis,state/transfers,state/occupancy,state/entries,state/registry,history/occupancy_index"
-        f")&select=path,data,updated_at"
+    node_batches = (
+        "state/metadata,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index",
+        "state/occupancy,state/registry",
     )
     state_map: dict[str, Any] = {}
     time_map: dict[str, Any] = {}
+    fetch_ok = True
+    fetch_error = ""
 
-    try:
-        session = get_supabase_session()
-        res = session.get(get_url, timeout=15, verify=SUPABASE_SSL_VERIFY)
-        if res.status_code == 200:
-            for record in res.json():
-                p = record.get("path")
-                if p:
-                    state_map[p] = record.get("data")
-                    time_map[p] = record.get("updated_at")
-    except Exception as e:
-        log(f"Notice: Failed to fetch existing state from Supabase: {e}", level="warning")
+    session = session_override or get_supabase_session()
+    for batch_idx, batch_paths in enumerate(node_batches, start=1):
+        get_url = f"{SUPABASE_REST_URL}?path=in.({batch_paths})&select=path,data,updated_at"
+        batch_ok = False
+        last_err = ""
+        for attempt in range(1, max(1, max_retries) + 1):
+            try:
+                res = session.get(get_url, timeout=30, verify=SUPABASE_SSL_VERIFY)
+                status = getattr(res, "status_code", 0)
+                if status == 200:
+                    rows = res.json()
+                    if isinstance(rows, list):
+                        for record in rows:
+                            if isinstance(record, dict):
+                                p = record.get("path")
+                                if p:
+                                    state_map[p] = record.get("data")
+                                    time_map[p] = record.get("updated_at")
+                        batch_ok = True
+                        break
+                    last_err = f"Unexpected JSON response type ({type(rows).__name__})"
+                else:
+                    last_err = f"HTTP {status}: {str(getattr(res, 'text', ''))[:160]}"
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e}"
+
+            if attempt < max_retries:
+                log(
+                    f"[State Fetch] Batch {batch_idx}/2 attempt {attempt}/{max_retries} failed ({last_err}); retrying...",
+                    level="warning",
+                )
+                if retry_delay_sec > 0:
+                    time.sleep(retry_delay_sec * attempt)
+
+        if not batch_ok:
+            fetch_ok = False
+            fetch_error = f"batch {batch_idx}/2 failed after {max_retries} attempt(s): {last_err}"
+            log(f"Notice: Failed to fetch existing state from Supabase ({fetch_error})", level="error")
+            break
+
+    if not fetch_ok:
+        return {
+            "fetch_ok": False,
+            "fetch_error": fetch_error,
+            "previous": None,
+            "occupancy_current": [],
+            "discharged": [],
+            "entries": [],
+            "transfers": [],
+            "orList": [],
+            "orListCount": 0,
+            "dialysis": [],
+            "registry": {},
+            "manually_discharged_names": [],
+            "manually_discharged_mrns": [],
+            "manual_discharges": [],
+            "restored_hmis_overrides": [],
+            "vip_discharge_notified": [],
+            "vip_admission_notified": [],
+            "vip_discharge_automation_paused": False,
+            "occupancy_index": [],
+            "existing_metadata": {},
+            "is_new_day": False,
+            "is_system_reset": False,
+        }
 
     meta = state_map.get("state/metadata") or {}
     last_active = str(meta.get("lastActiveDate") or "").strip()
@@ -1381,6 +1445,8 @@ def fetch_existing_supabase_state(cairo_date_str: Optional[str] = None) -> dict[
     vip_discharge_automation_paused = bool(meta.get("vipDischargeAutomationPaused", False))
 
     return {
+        "fetch_ok": True,
+        "fetch_error": "",
         "previous": occ.get("previous") or dataset.get("current"),
         "occupancy_current": occ_current,
         "discharged": clean_disc_patients,
@@ -2240,8 +2306,15 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                 except Exception:
                     pass
 
-            # 1. Fetch pre-existing state and active manual discharges guard
+            # 1. Fetch pre-existing state and active manual discharges guard (FAIL-CLOSED: never overwrite on failed read)
             existing = fetch_existing_supabase_state(cairo_date_str)
+            if not existing.get("fetch_ok", False):
+                log(
+                    f"[Sync Safety Abort] Skipping commit because existing Supabase state could not be fetched "
+                    f"({existing.get('fetch_error') or 'unknown error'}). Existing discharges, dialysis, entries & transfers preserved.",
+                    level="error",
+                )
+                return False
             manual_names = existing.get("manually_discharged_names", [])
             manual_mrns = set(existing.get("manually_discharged_mrns", []))
             manual_discharges = existing.get("manual_discharges", [])

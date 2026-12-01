@@ -52,7 +52,7 @@ export interface SyncControlState {
   updatedAt: string;
 }
 
-const MAX_SYNC_RUNNERS_DEFAULT = Number(process.env.MAX_SYNC_RUNNERS || 2);
+const MAX_SYNC_RUNNERS_DEFAULT = Number(process.env.MAX_SYNC_RUNNERS || 3);
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const CONTROL_POLL_INTERVAL_MS = 20_000;
 const STALE_RUNNER_MS = 150_000;

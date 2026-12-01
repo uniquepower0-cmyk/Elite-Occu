@@ -213,6 +213,59 @@ class TestMirrorAndRolloverBridge(unittest.TestCase):
                 f"Innocent patient {p_name} (MRN {p_mrn}) was falsely excluded!",
             )
 
+    def test_fetch_existing_supabase_state_fails_closed_on_network_or_http_error(self):
+        class _FailingSession:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, url, timeout=30, verify=True):
+                self.calls += 1
+                raise ConnectionError("mobile Wi-Fi timeout")
+
+        sess = _FailingSession()
+        res = bridge.fetch_existing_supabase_state(
+            "2026-12-01", session_override=sess, max_retries=2, retry_delay_sec=0
+        )
+        self.assertFalse(res["fetch_ok"])
+        self.assertIn("ConnectionError", res["fetch_error"])
+        self.assertFalse(res["is_system_reset"])
+        self.assertEqual(sess.calls, 2)
+
+    def test_fetch_existing_supabase_state_retries_and_preserves_daily_records(self):
+        class _FlakySession:
+            def __init__(self):
+                self.calls = 0
+
+            def get(self, url, timeout=30, verify=True):
+                self.calls += 1
+                if self.calls == 1:
+                    return _FakeResp(504, text="gateway timeout")
+                if "state/metadata" in url:
+                    return _FakeResp(
+                        200,
+                        [
+                            {"path": "state/metadata", "data": {"lastActiveDate": "2026-12-01"}, "updated_at": "2026-12-01T12:00:00Z"},
+                            {"path": "state/discharged", "data": {"patients": [{"name": "Patient A", "mrn": "101", "date": "01-12-2026 10:00"}]}, "updated_at": "2026-12-01T12:00:00Z"},
+                            {"path": "state/dialysis", "data": {"items": [{"name": "Dialysis A", "room": "Dialysis 1", "date": "01-12-2026 09:00"}]}, "updated_at": "2026-12-01T12:00:00Z"},
+                        ],
+                    )
+                return _FakeResp(
+                    200,
+                    [
+                        {"path": "state/occupancy", "data": {"current": [["hdr"], ["row1"], ["row2"]], "previous": []}, "updated_at": "2026-12-01T12:00:00Z"},
+                        {"path": "state/registry", "data": {"patientRoomRegistry": {}}, "updated_at": "2026-12-01T12:00:00Z"},
+                    ],
+                )
+
+        sess = _FlakySession()
+        res = bridge.fetch_existing_supabase_state(
+            "2026-12-01", session_override=sess, max_retries=3, retry_delay_sec=0
+        )
+        self.assertTrue(res["fetch_ok"])
+        self.assertEqual(len(res["discharged"]), 1)
+        self.assertEqual(len(res["dialysis"]), 1)
+        self.assertEqual(sess.calls, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

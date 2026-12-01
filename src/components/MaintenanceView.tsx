@@ -16,6 +16,7 @@ import {
  ShieldCheck,
  Laptop,
  Monitor,
+ Smartphone,
 } from 'lucide-react';
 
 interface SyncLogEntry {
@@ -40,7 +41,7 @@ interface PendingDischargeStats {
 interface RunnerInfo {
  runnerId: string;
  hostname: string;
- platform: 'mac' | 'windows' | 'linux';
+ platform: 'mac' | 'windows' | 'linux' | 'android';
  osLabel: string;
  pid: number;
  startedAt: string;
@@ -158,6 +159,7 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  const onPremRunners = runners.filter((r) => r.onPremReachable);
  const macRunner = runners.find((r) => r.platform === 'mac');
  const winRunner = runners.find((r) => r.platform === 'windows');
+ const androidRunner = runners.find((r) => r.platform === 'linux' || r.platform === 'android');
 
  const latestPendingStats =
  runners.find((r) => r.pendingDischarge?.lastCheckedAt)?.pendingDischarge || null;
@@ -257,11 +259,11 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  </span>
  ) : onPremRunners.length > 0 ? (
  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[13px] font-extrabold bg-emerald-100 text-emerald-800">
- <CheckCircle2 className="w-3.5 h-3.5" /> Auto-Run Active ({onPremRunners.length}/2 Online)
+ <CheckCircle2 className="w-3.5 h-3.5" /> Auto-Run Active ({onPremRunners.length}/3 Online)
  </span>
  ) : (
  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[13px] font-extrabold bg-slate-100 text-slate-700">
- <Clock className="w-3.5 h-3.5" /> Waiting for On-Prem Runner (0/2)
+ <Clock className="w-3.5 h-3.5" /> Waiting for On-Prem Runner (0/3)
  </span>
  )}
  </div>
@@ -281,11 +283,11 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  </div>
  </div>
 
- {/* 2 Runners Slot Status (Mac + Windows) */}
+ {/* 3 Runners Slot Status (Mac + Windows + Android/Linux) */}
  <div className="bg-white/70 backdrop-blur-md rounded-lg border border-slate-200/80 p-5 ">
  <div className="flex items-center justify-between mb-3">
  <span className="text-[13px] font-extrabold text-slate-400">
- Dedicated Runners (Max 2)
+ Dedicated Runners (Max 3)
  </span>
  <Server className="w-4 h-4 text-teal-600" />
  </div>
@@ -329,6 +331,29 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  }`}
  >
  {winRunner ? winRunner.status : 'offline'}
+ </span>
+ </div>
+
+ <div className="flex items-center justify-between p-2.5 rounded-lg bg-slate-50 border border-slate-100">
+ <div className="flex items-center gap-2">
+ <Smartphone className="w-4 h-4 text-emerald-700" />
+ <div>
+ <div className="font-extrabold text-slate-800">Runner #3 — Android / Linux</div>
+ <div className="text-[13px] text-slate-500">
+ {androidRunner
+ ? `${androidRunner.hostname === 'localhost' ? 'Android Phone (Termux)' : androidRunner.hostname} (PID ${androidRunner.childPid || androidRunner.pid})`
+ : 'Offline'}
+ </div>
+ </div>
+ </div>
+ <span
+ className={`px-2 py-0.5 rounded-md text-[13px] font-medium border ${
+ androidRunner?.onPremReachable
+ ? 'bg-emerald-50 dark:bg-[#0F201C] text-[#047857] dark:text-[#6EE7B7] border-emerald-200 dark:border-[#10B981]/50'
+ : 'bg-slate-100 dark:bg-[#0F201C] text-slate-700 dark:text-[#9FB3AC] border-slate-200 dark:border-[#1E3B33]'
+ }`}
+ >
+ {androidRunner ? androidRunner.status : 'offline'}
  </span>
  </div>
  </div>
