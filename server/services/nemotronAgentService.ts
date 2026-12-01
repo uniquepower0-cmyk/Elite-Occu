@@ -5,6 +5,12 @@ import {
   formatAvailableReportsCatalog,
   type HospitalDataSection,
 } from './telegramDataBridge.js';
+import {
+  extractEntities,
+  validateAndRepairToolArgs,
+  type ExtractedEntities,
+  type LastTurnContext,
+} from './telegramNlu.js';
 
 dotenv.config({ quiet: true });
 
@@ -63,6 +69,7 @@ interface ChatMessage {
 
 interface ChatHistoryEntry {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  lastContext?: LastTurnContext;
   updatedAt: number;
 }
 
@@ -73,7 +80,19 @@ const API_TIMEOUT_MS = 20_000;
 
 export function stripThinkTags(text: string): string {
   if (!text) return '';
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  return text
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<\/?think>/gi, '')
+    .trim();
+}
+
+export function sanitizeReplyText(text: string): string {
+  let cleaned = stripThinkTags(text);
+  // Strip stray fenced JSON blocks if the model echoed raw tool output
+  if (/^```json\s*[\s\S]*?```$/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^```json\s*|\s*```$/gi, '').trim();
+  }
+  return cleaned;
 }
 
 export function splitTelegramMessage(text: string, maxLen = 4000): string[] {
@@ -106,22 +125,22 @@ const AGENT_TOOLS = [
     function: {
       name: 'get_hospital_data',
       description:
-        'Fetch live, historical, future, or monthly hospital data from any tab in the web app: summary, occupancy (with specialty/LOS), vacant_rooms, admissions, discharges, dialysis, cash_debts, insured_debts, transfers, vip, companion_status, early_discharge, pending_discharge, medical_plans (SBAR), exceeding_alos, los_ranking, or_schedule (past/today/future), or_over_list, opd, opd_live, procedures (Cath Lab & Endoscopy), approvals, cumulative_occupancy (MTD), cumulative_or (MTD), history_dates, changelog, or sync_status.',
+        'Use when: user asks counts, lists, schedules, specialties, vacant rooms, VIP list, debts, transfers, SBAR plans, ALOS, MTD analytics, or history/changelog. Don\'t use when: user asks about ONE specific patient/room (use lookup_patient) or wants an Excel file (use download_report). Examples: {section:"occupancy", search_query:"Cardiology"}, {section:"or_schedule", date:"2026-11-28"}, {section:"vacant_rooms", search_query:"VIP"}.',
       parameters: {
         type: 'object',
         properties: {
           section: {
             type: 'string',
             enum: HOSPITAL_DATA_SECTIONS,
-            description: 'Which hospital dataset to query. Use "summary" for overall counts and specialty breakdown.',
+            description: 'Dataset ID. Use "summary" for overall counts + specialty breakdown.',
           },
           date: {
             type: 'string',
-            description: 'Optional YYYY-MM-DD date (or YYYY-MM for cumulative_occupancy/cumulative_or). Omit for live/today.',
+            description: 'Optional YYYY-MM-DD (or YYYY-MM for cumulative_occupancy/cumulative_or). Omit for live/today.',
           },
           search_query: {
             type: 'string',
-            description: 'Optional filter text (specific patient name, room number, MRN, doctor, contractor, or specialty). Leave empty for full list.',
+            description: 'Optional specific filter (specialty, doctor, contractor, room, patient). Leave empty for full list.',
           },
         },
         required: ['section'],
@@ -133,13 +152,13 @@ const AGENT_TOOLS = [
     function: {
       name: 'lookup_patient',
       description:
-        '360-degree lookup for a specific patient or room across the entire app (inpatient details, specialty, diagnosis, LOS/ALOS, VIP status, SBAR medical plan, cash & insured debts, companion, transfers, OR schedule, approvals, cath lab/endoscopy, and pending discharge) in a single call.',
+        'Use when: user asks about a SPECIFIC patient name, room number (e.g. "ICU VIP 6", "306"), or MRN (diagnosis, SBAR medical plan, VIP status, debts, LOS, OR, approvals). Don\'t use when: asking hospital-wide counts or department lists.',
       parameters: {
         type: 'object',
         properties: {
           query: {
             type: 'string',
-            description: 'Patient name (Arabic or English), room number (e.g. "ICU 4", "306"), or MRN.',
+            description: 'Patient name (Arabic/English), room code (e.g. "ICU 4", "306"), or MRN.',
           },
         },
         required: ['query'],
@@ -151,21 +170,21 @@ const AGENT_TOOLS = [
     function: {
       name: 'get_system_health',
       description:
-        'Check system & infrastructure health: Cloudflare Gateway ping (Primary & Mirror status/latency), WhatsApp Green API connection state, Power BI sync freshness, Supabase DB status, and optionally recent user login audit logs.',
+        'Use when: user asks about gateway ping, Primary/Mirror status or latency, WhatsApp Green API connection, Power BI sync freshness, Supabase DB status, or recent login audit logs. Don\'t use when: asking clinical/patient data.',
       parameters: {
         type: 'object',
         properties: {
           include_gateway: {
             type: 'boolean',
-            description: 'Include Cloudflare Gateway primary/mirror ping data (default true).',
+            description: 'Include Cloudflare Gateway Primary/Mirror ping (default true).',
           },
           fresh_gateway: {
             type: 'boolean',
-            description: 'Set true only if the user explicitly asks for a fresh/uncached live gateway ping.',
+            description: 'Set true only if user explicitly asks for a fresh/live uncached ping.',
           },
           include_logins: {
             type: 'boolean',
-            description: 'Set true if the user asks about recent logins or audit logs.',
+            description: 'Set true if user asks about recent logins or audit logs.',
           },
         },
       },
@@ -176,18 +195,18 @@ const AGENT_TOOLS = [
     function: {
       name: 'download_report',
       description:
-        'Generate and send any downloadable Excel (.xlsx) sheet from the hospital web app directly to the user in Telegram.',
+        'Use when: user explicitly asks to download, fetch, or send an Excel (.xlsx) sheet/report. Don\'t use when: user only asks a numeric question. Examples: {report_id:"vacant_by_category"}, {report_id:"or_combined", date:"2026-11-28"}.',
       parameters: {
         type: 'object',
         properties: {
           report_id: {
             type: 'string',
             enum: REPORT_ID_LIST,
-            description: 'Exact ID of the Excel report to generate and send.',
+            description: 'Exact report ID from the catalog.',
           },
           date: {
             type: 'string',
-            description: 'Optional YYYY-MM-DD date for historical report generation.',
+            description: 'Optional YYYY-MM-DD for historical report generation.',
           },
         },
         required: ['report_id'],
@@ -199,14 +218,14 @@ const AGENT_TOOLS = [
     function: {
       name: 'send_whatsapp_report',
       description:
-        'Send the Refined Combined Sheet to the Mazingers WhatsApp group using the existing WhatsApp automation.',
+        'Use when: user asks to send/broadcast the Refined Combined Sheet to the Mazingers WhatsApp group. Don\'t use when: user wants the file sent to them in Telegram (use download_report).',
       parameters: {
         type: 'object',
         properties: {
           mode: {
             type: 'string',
             enum: ['combined_excel', 'refined_images'],
-            description: '"combined_excel" sends the .xlsx workbook; "refined_images" sends the rendered JPEG images.',
+            description: '"combined_excel" for .xlsx workbook; "refined_images" for rendered JPEG images.',
           },
         },
         required: ['mode'],
@@ -217,7 +236,7 @@ const AGENT_TOOLS = [
     type: 'function',
     function: {
       name: 'list_available_reports',
-      description: 'Return the complete categorized list of downloadable Excel sheets available in the web app.',
+      description: 'Use when: user asks what Excel sheets/reports are available to download.',
       parameters: {
         type: 'object',
         properties: {},
@@ -226,38 +245,71 @@ const AGENT_TOOLS = [
   },
 ];
 
-function getCairoDateStringNow(): string {
+function getCairoDateStringNow(now: Date = new Date()): string {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: 'Africa/Cairo',
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
+      weekday: 'long',
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
-    }).formatToParts(new Date());
+    }).formatToParts(now);
     const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
-    return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} (Africa/Cairo)`;
+    return `${get('weekday')}, ${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} (Africa/Cairo)`;
   } catch {
-    return new Date().toISOString();
+    return now.toISOString();
   }
 }
 
-function buildSystemPrompt(): string {
-  return [
-    'You are the Elite Hospital Occupancy Assistant inside Telegram with full read access to every tab and report in the hospital web app.',
-    `Current Cairo date/time: ${getCairoDateStringNow()}.`,
-    'Tool routing rules:',
-    '- Always call the appropriate tool to fetch live data or files; NEVER invent patient counts, room numbers, names, SBAR plans, or ping latencies.',
-    '- For ANY question about a specific patient, room number, or MRN (including SBAR medical plan, debts, VIP status, diagnosis, LOS), call lookup_patient first.',
-    '- For system status, gateway ping, Primary/Mirror latency, WhatsApp connection, Power BI sync, DB status, or recent logins, call get_system_health.',
-    '- For department/specialty counts, vacant rooms, VIP list, OR schedule (past/today/future), OR over list, OPD, live OPD, cath lab/endoscopy, approvals, exceeding ALOS, MTD cumulative occupancy/OR, or daily changelog, call get_hospital_data.',
-    '- When calling get_hospital_data: leave search_query EMPTY unless filtering for a specific patient name, room number, MRN, doctor, contractor, or medical specialty (e.g. "Cardiology", "ICU"). NEVER put words like "today", "yesterday", "all", "cases", "admitted", or "OR" in search_query.',
-    '- Reply concisely in clear plain text (no complex Markdown tables). Match the user language (Arabic or English).',
-    '- When you call download_report, the Excel file is automatically attached and sent to the user in Telegram; confirm briefly which sheet was sent.',
-    '- When send_whatsapp_report succeeds with mode="combined_excel", reply "Sent to Mazingers". With mode="refined_images", reply "Combined Images sent to Mazingers".',
-  ].join('\n');
+export function buildSystemPrompt(
+  hints?: ExtractedEntities,
+  lastContext?: LastTurnContext,
+  now: Date = new Date()
+): string {
+  const lines = [
+    'Role: Elite Hospital Occupancy Assistant on Telegram with live read/report access to all app tabs.',
+    `Now: ${getCairoDateStringNow(now)}. All dates use Africa/Cairo timezone.`,
+    'Glossary: LOS=Length of Stay (days), ALOS=Average/Target LOS, OR=Operating Room, OPD=Outpatient Clinics, SBAR=Medical Plan (Situation/Background/Assessment/Recommendation), VIP=VIP Patients, DC=Day Case, ICU/SICU/CCU/NICU/PICU=Closed Critical Units, MRN=Medical Record Number, Mazingers=Hospital WhatsApp Group, Cath Lab=Cardiac Catheterization, Endo=Endoscopy.',
+    'Tool rules:',
+    '- Always call a tool for live data, files, or health checks. NEVER invent numbers, patient names, rooms, plans, or latencies.',
+    '- Specific patient/room/MRN -> lookup_patient. System/gateway/WhatsApp/sync/DB/logins -> get_system_health. Lists/counts/specialties/MTD/history -> get_hospital_data. Excel file -> download_report.',
+    '- Leave search_query EMPTY unless filtering by a specific specialty, doctor, contractor, room, or name. NEVER put dates or generic words ("today", "yesterday", "cases", "admitted") in search_query.',
+    '- Ambiguity: if a request has multiple plausible meanings, pick the most likely one, answer it, and briefly state your assumption; ask 1 short clarifying question ONLY if completely unresolvable.',
+    'Output rules:',
+    '- Reply concisely with clean bullet points. No raw JSON, no <think> tags, no markdown tables.',
+    '- Use exact numbers and dates (YYYY-MM-DD) straight from tool output. If 0 results, state clearly whether the section is empty or only the filter matched 0 (cite unfilteredTotal if > 0).',
+    '- Language: match the user language (Arabic -> Arabic, English -> English, mixed/Franco-Arabic -> clear Arabic or English matching user tone).',
+    '- For download_report, confirm the attached filename briefly. For send_whatsapp_report: reply "Sent to Mazingers" (combined_excel) or "Combined Images sent to Mazingers" (refined_images).',
+  ];
+
+  if (hints) {
+    const hintParts: string[] = [`lang=${hints.language}`];
+    if (hints.isoDate) hintParts.push(`date=${hints.isoDate}${hints.dateExpression ? ` (${hints.dateExpression})` : ''}`);
+    else if (hints.month) hintParts.push(`month=${hints.month}`);
+    if (hints.rooms.length > 0) hintParts.push(`rooms=[${hints.rooms.join(', ')}]`);
+    if (hints.mrns.length > 0) hintParts.push(`mrns=[${hints.mrns.join(', ')}]`);
+    if (hints.specialties.length > 0) hintParts.push(`specialties=[${hints.specialties.join(', ')}]`);
+    if (hints.suggestedSection) hintParts.push(`suggested_section=${hints.suggestedSection}`);
+    if (hints.suggestedReportId) hintParts.push(`suggested_report=${hints.suggestedReportId}`);
+    if (hints.isFollowUp) hintParts.push('follow_up=true');
+    lines.push(`[Pre-parsed NLU Hints]: ${hintParts.join(' | ')}`);
+  }
+
+  if (lastContext && (lastContext.lastTool || lastContext.lastSection || lastContext.lastRoom || lastContext.lastReportId)) {
+    const ctxParts: string[] = [];
+    if (lastContext.lastTool) ctxParts.push(`tool=${lastContext.lastTool}`);
+    if (lastContext.lastSection) ctxParts.push(`section=${lastContext.lastSection}`);
+    if (lastContext.lastDate) ctxParts.push(`date=${lastContext.lastDate}`);
+    if (lastContext.lastQuery) ctxParts.push(`query=${lastContext.lastQuery}`);
+    if (lastContext.lastRoom) ctxParts.push(`room=${lastContext.lastRoom}`);
+    if (lastContext.lastReportId) ctxParts.push(`report=${lastContext.lastReportId}`);
+    lines.push(`[Previous Turn Context]: ${ctxParts.join(' | ')}`);
+  }
+
+  return lines.join('\n');
 }
 
 export class NemotronAgentService {
@@ -289,26 +341,36 @@ export class NemotronAgentService {
     }
   }
 
-  private getHistory(chatId: number | string): Array<{ role: 'user' | 'assistant'; content: string }> {
+  private getHistoryEntry(chatId: number | string): ChatHistoryEntry | null {
     const key = String(chatId);
     const entry = this.chatHistories.get(key);
-    if (!entry) return [];
+    if (!entry) return null;
     if (Date.now() - entry.updatedAt > HISTORY_TTL_MS) {
       this.chatHistories.delete(key);
-      return [];
+      return null;
     }
-    return entry.messages;
+    return entry;
   }
 
-  private pushHistory(chatId: number | string, userText: string, assistantText: string): void {
+  private pushHistory(
+    chatId: number | string,
+    userText: string,
+    assistantText: string,
+    lastContext?: LastTurnContext
+  ): void {
     const key = String(chatId);
-    const existing = this.getHistory(chatId);
+    const existing = this.getHistoryEntry(chatId);
+    const prevMessages = existing?.messages || [];
     const next = [
-      ...existing,
+      ...prevMessages,
       { role: 'user' as const, content: userText.slice(0, 1000) },
       { role: 'assistant' as const, content: assistantText.slice(0, 1500) },
     ].slice(-MAX_HISTORY_MESSAGES);
-    this.chatHistories.set(key, { messages: next, updatedAt: Date.now() });
+    this.chatHistories.set(key, {
+      messages: next,
+      lastContext: lastContext || existing?.lastContext,
+      updatedAt: Date.now(),
+    });
 
     // Bound total memory across chats
     if (this.chatHistories.size > 100) {
@@ -471,15 +533,28 @@ export class NemotronAgentService {
       );
     }
 
-    const history = this.getHistory(chatId);
+    const startedAt = Date.now();
+    const historyEntry = this.getHistoryEntry(chatId);
+    const history = historyEntry?.messages || [];
+    const lastContext: LastTurnContext = { ...(historyEntry?.lastContext || {}) };
+    const hints = extractEntities(userText);
+
     const messages: ChatMessage[] = [
-      { role: 'system', content: buildSystemPrompt() },
+      { role: 'system', content: buildSystemPrompt(hints, lastContext) },
       ...history.map((m) => ({ role: m.role, content: m.content })),
       { role: 'user', content: userText },
     ];
 
     const documents: Array<{ buffer: Buffer; fileName: string; caption?: string }> = [];
-    let modelUsed = this.getConfiguredModel();
+    const toolsExecuted: string[] = [];
+    const preferredModel = this.getConfiguredModel();
+    let modelUsed = preferredModel;
+
+    const updatedContext: LastTurnContext = {
+      ...lastContext,
+      ...(hints.rooms[0] ? { lastRoom: hints.rooms[0] } : {}),
+      ...(hints.isoDate ? { lastDate: hints.isoDate } : {}),
+    };
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       const completion = await this.callWithModelFallback(messages, modelUsed, fetchImpl);
@@ -489,13 +564,24 @@ export class NemotronAgentService {
       const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
       if (toolCalls.length === 0) {
-        const finalReply = stripThinkTags(assistantMsg.content || '');
+        const finalReply = sanitizeReplyText(assistantMsg.content || '');
         const safeReply =
           finalReply ||
           (documents.length > 0
             ? `Sent ${documents.map((d) => d.fileName).join(', ')}.`
             : 'Done.');
-        this.pushHistory(chatId, userText, safeReply);
+        this.pushHistory(chatId, userText, safeReply, updatedContext);
+        console.log(
+          JSON.stringify({
+            event: 'nemotron_chat_complete',
+            modelUsed,
+            fallbackUsed: modelUsed !== preferredModel,
+            toolCalls: toolsExecuted,
+            docCount: documents.length,
+            lang: hints.language,
+            durationMs: Date.now() - startedAt,
+          })
+        );
         return { replyText: safeReply, documents, modelUsed };
       }
 
@@ -507,25 +593,37 @@ export class NemotronAgentService {
 
       for (const tc of toolCalls) {
         const fnName = tc.function?.name;
-        let args: Record<string, any> = {};
+        let rawArgs: Record<string, any> = {};
         try {
-          args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          rawArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
         } catch {
-          args = {};
+          rawArgs = {};
         }
+
+        const validated = validateAndRepairToolArgs(fnName, rawArgs, updatedContext);
+        const args = validated.args;
+        toolsExecuted.push(fnName);
+        updatedContext.lastTool = fnName;
 
         let toolOutput: any;
         try {
-          if (fnName === 'get_hospital_data') {
+          if (!validated.valid) {
+            toolOutput = { error: validated.error || 'Invalid tool arguments.' };
+          } else if (fnName === 'get_hospital_data') {
+            updatedContext.lastSection = args.section as HospitalDataSection;
+            if (args.date) updatedContext.lastDate = String(args.date);
+            if (args.search_query) updatedContext.lastQuery = String(args.search_query);
             toolOutput = await executors.getHospitalData(
               args.section as HospitalDataSection,
               args.date,
               args.search_query
             );
           } else if (fnName === 'lookup_patient') {
+            updatedContext.lastQuery = String(args.query);
+            updatedContext.lastPatient = String(args.query);
             toolOutput = executors.lookupPatient
-              ? await executors.lookupPatient(String(args.query || ''))
-              : await executors.getHospitalData('occupancy', null, String(args.query || ''));
+              ? await executors.lookupPatient(String(args.query))
+              : await executors.getHospitalData('occupancy', null, String(args.query));
           } else if (fnName === 'get_system_health') {
             toolOutput = executors.getSystemHealth
               ? await executors.getSystemHealth({
@@ -535,7 +633,9 @@ export class NemotronAgentService {
                 })
               : await executors.getGatewayPingStatus(Boolean(args.fresh_gateway));
           } else if (fnName === 'download_report') {
-            const doc = await executors.downloadReport(String(args.report_id || ''), args.date);
+            updatedContext.lastReportId = String(args.report_id);
+            if (args.date) updatedContext.lastDate = String(args.date);
+            const doc = await executors.downloadReport(String(args.report_id), args.date);
             documents.push({
               buffer: doc.buffer,
               fileName: doc.fileName,
@@ -572,11 +672,22 @@ export class NemotronAgentService {
     const finalCompletion = await this.callWithModelFallback(messages, modelUsed, fetchImpl);
     modelUsed = finalCompletion.modelUsed;
     const finalReply =
-      stripThinkTags(finalCompletion.data?.choices?.[0]?.message?.content || '') ||
+      sanitizeReplyText(finalCompletion.data?.choices?.[0]?.message?.content || '') ||
       (documents.length > 0
         ? `Sent ${documents.map((d) => d.fileName).join(', ')}.`
         : 'Done.');
-    this.pushHistory(chatId, userText, finalReply);
+    this.pushHistory(chatId, userText, finalReply, updatedContext);
+    console.log(
+      JSON.stringify({
+        event: 'nemotron_chat_complete',
+        modelUsed,
+        fallbackUsed: modelUsed !== preferredModel,
+        toolCalls: toolsExecuted,
+        docCount: documents.length,
+        lang: hints.language,
+        durationMs: Date.now() - startedAt,
+      })
+    );
     return { replyText: finalReply, documents, modelUsed };
   }
 }

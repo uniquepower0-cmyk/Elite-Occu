@@ -614,16 +614,28 @@ function filterByQuery<T>(
   items: T[],
   query?: string,
   maxItems = 35
-): { unfilteredTotal: number; total: number; shown: number; items: T[] } {
+): { unfilteredTotal: number; total: number; shown: number; items: T[]; emptyHint?: string } {
   const q = normalizeSearchQuery(query);
+  const qCompact = q.replace(/\s+/g, '');
   const filtered = q
-    ? items.filter((item) => JSON.stringify(item).toLowerCase().includes(q))
+    ? items.filter((item) => {
+        const hay = JSON.stringify(item).toLowerCase();
+        if (hay.includes(q)) return true;
+        // Also match space-collapsed room codes like "icu4" vs "icu 4"
+        if (qCompact.length >= 3 && hay.replace(/\s+/g, '').includes(qCompact)) return true;
+        return false;
+      })
     : items;
   return {
     unfilteredTotal: items.length,
     total: filtered.length,
     shown: Math.min(filtered.length, maxItems),
     items: filtered.slice(0, maxItems),
+    ...(filtered.length === 0 && items.length > 0 && q
+      ? {
+          emptyHint: `No items matched filter "${q}", though ${items.length} unfiltered records exist in this section.`,
+        }
+      : {}),
   };
 }
 

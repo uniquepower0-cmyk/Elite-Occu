@@ -1,4 +1,9 @@
 import dotenv from 'dotenv';
+import {
+  matchFastPathIntent,
+  detectUserLanguage,
+  formatFriendlyError,
+} from './telegramNlu.js';
 
 dotenv.config({ quiet: true });
 
@@ -266,14 +271,17 @@ export class TelegramBotService {
 
     const chatId = message.chat.id;
     const messageId = message.message_id;
-    const command = normalizeTelegramCommand(message.text);
-
-    if (!command) {
+    const startedAt = Date.now();
+    const rawText = message.text.trim();
+    if (!rawText) {
       return { handled: false };
     }
 
+    const fastIntent = matchFastPathIntent(rawText);
+    const userLang = detectUserLanguage(rawText);
+
     try {
-      if (command === 'refined') {
+      if (fastIntent === 'refined') {
         await this.sendChatAction(chatId, 'upload_document');
         const doc = await handlers.onRefined();
         await this.sendDocument({
@@ -283,10 +291,11 @@ export class TelegramBotService {
           caption: doc.caption,
           replyToMessageId: messageId,
         });
+        console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:refined', durationMs: Date.now() - startedAt }));
         return { handled: true, command: 'refined' };
       }
 
-      if (command === 'duty') {
+      if (fastIntent === 'duty') {
         await this.sendChatAction(chatId, 'upload_document');
         const doc = await handlers.onDuty();
         await this.sendDocument({
@@ -296,10 +305,11 @@ export class TelegramBotService {
           caption: doc.caption,
           replyToMessageId: messageId,
         });
+        console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:duty', durationMs: Date.now() - startedAt }));
         return { handled: true, command: 'duty' };
       }
 
-      if (command === 'whatsapp') {
+      if (fastIntent === 'whatsapp') {
         await this.sendChatAction(chatId, 'typing');
         const result = await handlers.onWhatsapp();
         if (result.success) {
@@ -311,10 +321,11 @@ export class TelegramBotService {
             messageId
           );
         }
+        console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:whatsapp', ok: result.success, durationMs: Date.now() - startedAt }));
         return { handled: true, command: 'whatsapp' };
       }
 
-      if (command === 'image') {
+      if (fastIntent === 'image') {
         await this.sendChatAction(chatId, 'typing');
         const result = await handlers.onImage();
         if (result.success) {
@@ -332,23 +343,32 @@ export class TelegramBotService {
             messageId
           );
         }
+        console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:image', ok: result.success, durationMs: Date.now() - startedAt }));
         return { handled: true, command: 'image' };
       }
 
-      if (command === 'start' || command === 'help') {
-        await this.sendMessage(
-          chatId,
-          [
-            'Hospital Occupancy Bot is ready. Send a quick command or chat naturally:',
-            '• Refined — Get Refined Combined Sheet (.xlsx)',
-            '• Duty — Get Combined Duty Manager Sheet (.xlsx)',
-            '• whatsapp — Send Refined Combined Sheet (.xlsx) to WhatsApp',
-            '• image — Send Refined Combined Sheet Images to WhatsApp',
-            '• Or ask anything in English/Arabic (e.g. "how many ICU patients?", "send vacant rooms sheet", "check gateway ping").',
-          ].join('\n'),
-          messageId
-        );
-        return { handled: true, command };
+      if (fastIntent === 'help') {
+        const helpMsg =
+          userLang === 'ar'
+            ? [
+                'بوت إشغال المستشفى جاهز. يمكنك إرسال أمر سريع أو السؤال بشكل طبيعي:',
+                '• Refined — تحميل شيت المجمع المعدل (.xlsx)',
+                '• Duty — تحميل شيت مدير النوبتجية (.xlsx)',
+                '• whatsapp — إرسال شيت الإكسيل لجروب مازينجرز',
+                '• image — إرسال صور الشيتات لجروب مازينجرز',
+                '• أو اسأل بأي صيغة (مثال: "كم حالة في الرعاية؟"، "ابعت شيت الغرف الفاضية"، "حالة الجيت واي").',
+              ].join('\n')
+            : [
+                'Hospital Occupancy Bot is ready. Send a quick command or chat naturally:',
+                '• Refined — Get Refined Combined Sheet (.xlsx)',
+                '• Duty — Get Combined Duty Manager Sheet (.xlsx)',
+                '• whatsapp — Send Refined Combined Sheet (.xlsx) to WhatsApp',
+                '• image — Send Refined Combined Sheet Images to WhatsApp',
+                '• Or ask anything in English/Arabic (e.g. "how many ICU patients?", "send vacant rooms sheet", "check gateway ping").',
+              ].join('\n');
+        await this.sendMessage(chatId, helpMsg, messageId);
+        console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:help', durationMs: Date.now() - startedAt }));
+        return { handled: true, command: normalizeTelegramCommand(rawText) || 'help' };
       }
 
       if (handlers.onNaturalLanguage) {
@@ -394,17 +414,25 @@ export class TelegramBotService {
               }
             }
           }
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'nemotron_nl', docCount: docs.length, durationMs: Date.now() - startedAt }));
           return { handled: true, command: 'natural_language' };
         }
       }
 
-      return { handled: false, command };
+      return { handled: false, command: normalizeTelegramCommand(rawText) };
     } catch (err: any) {
-      console.error(`[TelegramBotService] Error handling "${command}":`, err);
+      console.error(
+        JSON.stringify({
+          event: 'telegram_update_error',
+          route: fastIntent || 'natural_language',
+          error: err?.message || String(err),
+          durationMs: Date.now() - startedAt,
+        })
+      );
       try {
         await this.sendMessage(
           chatId,
-          `Error processing "${command}": ${err?.message || 'Internal error'}`,
+          formatFriendlyError(err, userLang),
           messageId
         );
       } catch (replyErr: any) {
@@ -413,7 +441,7 @@ export class TelegramBotService {
           replyErr?.message || replyErr
         );
       }
-      return { handled: true, command };
+      return { handled: true, command: fastIntent || 'natural_language' };
     }
   }
 
