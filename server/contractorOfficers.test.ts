@@ -10,9 +10,125 @@ describe('contractorOfficers', () => {
     expect(getResponsibleOfficer('El Rayad')).toBe('السياحة العلاجية');
   });
 
-  it('still maps cash contractors to حسابات المرضى', () => {
-    expect(isCashContractor('Cash')).toBe(true);
-    expect(getResponsibleOfficer('Cash')).toBe(CASH_OFFICER_NAME);
+  it('routes all cash, cash-insured, and marketing cash contracts to حسابات المرضى', () => {
+    const cashCases = [
+      'Cash',
+      '(CBE) البنك المركزي المصري cash',
+      '(AMOC)الاسكندرية للزيوت المعدنية (اموك) Cash',
+      'كاش - Bupa International - بوبا انترناشونال',
+      'MT Cash',
+      'MTالمرضي الكاش',
+      '2026 Summer offers',
+      'April-offer',
+      'Elite M A',
+      'VIP card',
+      'Loyalty',
+      'Billing at Cost',
+      'British School of Alexandria',
+      'Smile Train',
+      'نادى الاتحاد لاعبين',
+      'Sporting Clinics',
+      'EQAS samples & alernative\u00a0to\u00a0PT',
+    ];
+    for (const c of cashCases) {
+      expect(isCashContractor(c), `isCashContractor(${c})`).toBe(true);
+      expect(getResponsibleOfficer(c), `getResponsibleOfficer(${c})`).toBe(CASH_OFFICER_NAME);
+    }
+    // Financial status cash override
+    expect(getResponsibleOfficer('شركة فاركو', 'Cash')).toBe(CASH_OFFICER_NAME);
+  });
+
+  it('uses canonical officer names from the sheet and applies all reassignments', () => {
+    // محمد ابو الوفا
+    expect(getResponsibleOfficer('البنك المركزي Main')).toBe('محمد ابو الوفا');
+    expect(getResponsibleOfficer('(MOPCO) (موبكو)شركة مصر لإنتاج الأسمدة')).toBe('محمد ابو الوفا');
+    expect(getResponsibleOfficer('شركة سوميد Main')).toBe('محمد ابو الوفا');
+
+    // ديانا (including former Hamza & Midor / EPROM Midor / Fathallah)
+    expect(getResponsibleOfficer('(AMOC)شركة الاسكندرية للزيوت المعدنية (اموك)')).toBe('ديانا');
+    expect(getResponsibleOfficer('شركة أنربك')).toBe('ديانا');
+    expect(getResponsibleOfficer('(asppc) شركة اسبك')).toBe('ديانا');
+    expect(getResponsibleOfficer('Next Care نكست كير')).toBe('ديانا');
+    expect(getResponsibleOfficer('شركة الشرق الاوسط لتكرير البترول (ميدور)')).toBe('ديانا');
+    expect(getResponsibleOfficer('(EPROM) ايبروم ميدور')).toBe('ديانا');
+    expect(getResponsibleOfficer('شركة عائلة فتح الله')).toBe('ديانا');
+
+    // محمد جابر (including DMS, Amreya Cement, EPROM ELAB, Seha One + Al-Mohandes, Petrolog Pharmacy)
+    expect(getResponsibleOfficer('(EPROM) ايبروم ايلاب و مجمع')).toBe('محمد جابر');
+    expect(getResponsibleOfficer('شركة الماسية للخدمات الطبية (D M S )')).toBe('محمد جابر');
+    expect(getResponsibleOfficer('شركة اسمنت العامرية')).toBe('محمد جابر');
+    expect(getResponsibleOfficer('صحة وان / المهندس للتأمين')).toBe('محمد جابر');
+    expect(getResponsibleOfficer('بترولوج pls - صيدليه')).toBe('محمد جابر');
+
+    // زياد (including Wadi El Nile, Petromaint, and WEPCO Pharmacy per approval)
+    expect(getResponsibleOfficer('wadi el nile شركة وادى النيل للتأمين')).toBe('زياد');
+    expect(getResponsibleOfficer('Alexandria Petroleum Maintenance CO.(Petromaint) بترومنت (الاسكندرية للصيانة البترولية)')).toBe('زياد');
+    expect(getResponsibleOfficer('(wepco)شركة بترول الصحراء الغرييه')).toBe('زياد');
+    expect(getResponsibleOfficer('الصيدلية لشركة ويبكو')).toBe('زياد');
+
+    // زياد / طارق
+    expect(getResponsibleOfficer('شركة مياه شرب الاسكندرية')).toBe('زياد / طارق');
+    expect(getResponsibleOfficer('شركة مياة الشرب والصرف الصحى مطروح - صيدلية')).toBe('زياد / طارق');
+
+    // طارق (including Exxon, North Sinai, NileSat, Suez Canal Authority, pharmacy variants)
+    expect(getResponsibleOfficer('اكسون -اجل')).toBe('طارق');
+    expect(getResponsibleOfficer('صيدلية شركة اكسون')).toBe('طارق');
+    expect(getResponsibleOfficer('شمال سيناء للبترول - صيدليه')).toBe('طارق');
+    expect(getResponsibleOfficer('شركة نايل سات - صيدلية')).toBe('طارق');
+    expect(getResponsibleOfficer('هيئة قناة السويس - اجل')).toBe('طارق');
+
+    // نادين (including Abu Qir Repeat Clinics & Ethydco 2026 typo)
+    expect(getResponsibleOfficer('عيادات تكرار معاشات شركة ابوقير')).toBe('نادين');
+    expect(getResponsibleOfficer('فحص ايثدكو 2026')).toBe('نادين');
+
+    // ياسر سويلم
+    expect(getResponsibleOfficer('El Ahly مؤسسة الاهلي للمشروعات')).toBe('ياسر سويلم');
+    expect(getResponsibleOfficer('عقد فحص ELNG')).toBe('ياسر سويلم');
+
+    // التسويق (non-cash Marketing)
+    expect(getResponsibleOfficer('مصحة المستقبل')).toBe('التسويق');
+  });
+
+  it('maps Medical Tourism companies (including blank-officer MT contracts) to السياحة العلاجية', () => {
+    const mtCases = [
+      'الخليج الدولي',
+      'Hussem Medical',
+      'Bupa International - بوبا انترناشونال',
+      'EMSA - TECHNIP',
+      'Pan Marine شركة بان مارين',
+      'WESIA GROUP',
+      'Four Seasons Hotels and Resorts فنادق فور سيزونز',
+      'SOS International',
+      'WHO',
+      // Blank-officer Medical Tourism Contracts
+      'Connex',
+      'Macrocare-VIP International',
+      'Orch Med International',
+      'أورك ميد – VIP',
+      'QATAR ENERGY CHECKUP',
+      'Royal Medical Service',
+      'Valaris',
+      'United Arab Emirates (UAE) Embassy سفارة دولة الامارات العربية المتحدة',
+    ];
+    for (const c of mtCases) {
+      expect(getResponsibleOfficer(c), `MT(${c})`).toBe('السياحة العلاجية');
+    }
+  });
+
+  it('inherits parent officer for blank sub-contracts and avoids false positives on unassigned companies', () => {
+    // Parent-inherited blank sub-contracts
+    expect(getResponsibleOfficer('انبي - الرعايه المنزليه')).toBe('نادين');
+    expect(getResponsibleOfficer('فحص غازتك')).toBe('محمد جابر');
+    expect(getResponsibleOfficer('فاركو سيف فارم')).toBe('زياد');
+    expect(getResponsibleOfficer('فحص اسمنت العامريه')).toBe('محمد جابر');
+
+    // Explicitly unassigned blank contracts (previously hit substring false positives)
+    expect(getResponsibleOfficer('Agricultural Bank of Egypt (ABE) البنك الزراعي المصري')).toBe('-');
+    expect(getResponsibleOfficer('مديرية الشباب و الرياضة')).toBe('-');
+    expect(getResponsibleOfficer('شركة صيدليتى')).toBe('-');
+    expect(getResponsibleOfficer('فحص طبى المهندس للتأمين')).toBe('-');
+    expect(getResponsibleOfficer('القابضه للكهرباء فرع دمنهور')).toBe('-');
+    expect(getResponsibleOfficer('MediConsult ميدى كونسلت للتأمين')).toBe('-');
   });
 });
 
