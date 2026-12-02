@@ -339,11 +339,14 @@ export function getAvailableVacantRooms(occRows: any[][]): { [key: string]: stri
   }
 
   const MENTIONED_ROOMS = [
-    "301", "302", "303", "304", "305", "401 A", "401 B", "402 A", "402 B", "403 A", "403 B", "404 A", "404 B", "405 A", "405 B",
-    "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327",
+    "102", "103", "106", "107",
+    "301", "302", "303", "304", "305",
+    "330 A", "330 B", "331 A", "331 B", "332 A", "332 B",
+    "401 A", "401 B", "402 A", "402 B", "403 A", "403 B", "404 A", "404 B", "405 A", "405 B",
+    "314", "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327",
     "415", "416", "417", "418", "419", "420", "421", "422",
     "307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411",
-    "309", "310", "311", "312", "313", "314", "412", "413", "414",
+    "309", "310", "311", "312", "313", "412", "413", "414",
     "408"
   ];
 
@@ -352,17 +355,19 @@ export function getAvailableVacantRooms(occRows: any[][]): { [key: string]: stri
   MENTIONED_ROOMS.forEach(room => {
     if (room === "108") return;
 
-    const match = room.match(/^(40[1-5])\s*([AB])$/);
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
       const base = match[1];
       const variant = match[2];
       
       const isBaseOccupied = occupiedRooms.has(base);
-      const isAOccupied = occupiedRooms.has(`${base}A`);
-      const isBOccupied = occupiedRooms.has(`${base}B`);
+      const isAOccupied = occupiedRooms.has(`${base}A`) || occupiedRooms.has(`${base} A`);
+      const isBOccupied = occupiedRooms.has(`${base}B`) || occupiedRooms.has(`${base} B`);
       
-      if (!isBaseOccupied && !isAOccupied) {
-        if (!isBOccupied || variant === 'A') {
+      if (!isBaseOccupied) {
+        if (variant === 'A' && !isAOccupied) {
+          vacantRoomsRaw.push(room);
+        } else if (variant === 'B' && !isBOccupied) {
           vacantRoomsRaw.push(room);
         }
       }
@@ -380,10 +385,11 @@ export function getAvailableVacantRooms(occRows: any[][]): { [key: string]: stri
   const processedBases = new Set<string>();
 
   vacantRoomsRaw.forEach(room => {
-    const match = room.match(/^(40[1-5])\s*([AB])$/);
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
       const base = match[1];
-      if (emptyRoomsSet.has(`${base} A`) && emptyRoomsSet.has(`${base} B`)) {
+      if ((emptyRoomsSet.has(`${base} A`) || emptyRoomsSet.has(`${base}A`)) &&
+          (emptyRoomsSet.has(`${base} B`) || emptyRoomsSet.has(`${base}B`))) {
         if (!processedBases.has(base)) {
           vacantRooms.push(base);
           processedBases.add(base);

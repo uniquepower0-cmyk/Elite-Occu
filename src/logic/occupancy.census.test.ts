@@ -43,13 +43,13 @@ describe('computeOccupancyCensus & Bed Census Logic', () => {
 
     // Active patients after filtering: 101, 305, 410, ICU Room 1 = 4 total occupied
     expect(census.totalOccupied).toBe(4);
-    expect(census.totalCapacity).toBe(110);
+    expect(census.totalCapacity).toBe(111);
 
     // Inpatient occupied = 101 (1st Floor) + 305 (Zone A) + 410 (4th Floor) = 3
     // (ICU is in CLOSED_UNIT_ZONES and excluded from inpatient)
     expect(census.inpatientOccupied).toBe(3);
-    // Inpatient capacity = 7 (1st Fl) + 19 (Zone A) + 10 (Zone B) + 5 (Zone C) + 27 (4th Fl) = 68
-    expect(census.inpatientCapacity).toBe(68);
+    // Inpatient capacity = 7 (1st Fl) + 19 (Zone A) + 10 (Zone B) + 6 (Zone C) + 27 (4th Fl) = 69
+    expect(census.inpatientCapacity).toBe(69);
 
     // Verify all zones are present
     expect(census.zones.length).toBe(10);
@@ -79,11 +79,11 @@ describe('computeOccupancyCensus & Bed Census Logic', () => {
 
     // Total occupied: 5 patients
     expect(census.totalOccupied).toBe(5);
-    expect(census.totalCapacity).toBe(110);
+    expect(census.totalCapacity).toBe(111);
 
     // Inpatient: Room 102 (1st Fl) + Room 305 (Zone A) + Room 325 (Zone B) + Room 415 (4th Fl) = 4
     expect(census.inpatientOccupied).toBe(4);
-    expect(census.inpatientCapacity).toBe(68);
+    expect(census.inpatientCapacity).toBe(69);
 
     // Verify zone counts
     const zoneA = census.zones.find(z => z.name === 'Zone A');

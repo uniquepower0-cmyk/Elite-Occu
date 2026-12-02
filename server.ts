@@ -45,7 +45,7 @@ import { cumulativeOccupancy } from './server/cumulativeOccupancy/service.js';
 import { isLastDayOfMonth } from './server/cumulativeOccupancy/calculator.js';
 import { computeFeedFreshness, dedupeProcedureCases, enrichOpdLiveWithScheduleCapacity } from './server/newFeedsLogic.js';
 import { buildColumnIndexResolver, buildDeterministicUnknownMrn, formatMrnForSheet, formatRoomForSheet } from './server/columnResolver.js';
-import { isCompanionBed, isNonInpatientRoomForOR, hasConflictingRealMrns } from './server/nameUtils.js';
+import { isCompanionBed, isNonInpatientRoomForOR, hasConflictingRealMrns, getAccommodationCategory } from './server/nameUtils.js';
 import {
   findPatientRowInRows,
   upsertRestoredHmisOverride,
@@ -1067,6 +1067,7 @@ function deduplicateZoneC(body: any[][]): any[][] {
   const normalizedRooms = new Set(body.map(row => normalizeRoom(row[0])));
   const has330Specific = normalizedRooms.has("330A") || normalizedRooms.has("330B");
   const has331Specific = normalizedRooms.has("331A") || normalizedRooms.has("331B");
+  const has332Specific = normalizedRooms.has("332A") || normalizedRooms.has("332B");
 
   return body.filter(row => {
     const room = row[0];
@@ -1078,6 +1079,9 @@ function deduplicateZoneC(body: any[][]): any[][] {
     }
     if (norm === "331" && has331Specific) {
       return false; // Skip generic 331 row because we have 331A or 331B specific beds
+    }
+    if (norm === "332" && has332Specific) {
+      return false; // Skip generic 332 row because we have 332A or 332B specific beds
     }
     
     if (name) {
@@ -1098,6 +1102,14 @@ function deduplicateZoneC(body: any[][]): any[][] {
                    other[1] && other[1].toLowerCase().trim() === nameLower;
           });
           if (hasBetter331) return false;
+        }
+        if (norm === "332") {
+          const hasBetter332 = body.some(other => {
+            const otherNorm = normalizeRoom(other[0]);
+            return (otherNorm === "332A" || otherNorm === "332B") && 
+                   other[1] && other[1].toLowerCase().trim() === nameLower;
+          });
+          if (hasBetter332) return false;
         }
       }
     }
@@ -12507,114 +12519,7 @@ app.post('/api/reports/vip_cases_medical_updates', async (req, res) => {
 });
 
 
-function getAccommodationCategory(roomStr: string): string {
-  if (!roomStr) return "غير مصنف";
-  
-  let r = roomStr.toUpperCase()
-    .replace(/ROOM/g, "")
-    .replace(/BED/g, "")
-    .replace(/الغرفة/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
-
-  // Zone C mapping
-  if (r.startsWith("330 A") || r.startsWith("330-A") || r.startsWith("330A") || 
-      r.startsWith("331 A") || r.startsWith("331-A") || r.startsWith("331A") || 
-      r.startsWith("330 B") || r.startsWith("330-B") || r.startsWith("330B") || 
-      r.startsWith("331 B") || r.startsWith("331-B") || r.startsWith("331B")) {
-    return "مميز جنوبي";
-  }
-  if (r.startsWith("330") || r.startsWith("331")) {
-    return "امبريال سويت";
-  }
-  if (r.startsWith("332")) {
-    return "رويال سويت";
-  }
-
-  // Specific override for rooms 101-107
-  const match10 = r.match(/^10([1-7])(?:\s*-\s*([12]))?$/);
-  if (match10) {
-    const x = match10[1]; // "1", "2", "3", "4", "5", "6", "7"
-    if (x === "1" || x === "4" || x === "5") {
-      return "Day Case";
-    }
-    if (x === "2" || x === "3" || x === "6" || x === "7") {
-      return "مميز جنوبي";
-    }
-  }
-
-  const specMatch = r.match(/\d+/);
-  if (specMatch) {
-    const num = specMatch[0];
-    if (num === "101" || num === "104" || num === "105") {
-      return "Day Case";
-    }
-    if (num === "102" || num === "103" || num === "106" || num === "107") {
-      return "مميز جنوبي";
-    }
-  }
-
-  // Day case beds on the first floor
-  if (r.match(/^10[1-7]\s*-\s*[12]$/) || r.includes("DAYCASE") || r.includes("DAY CASE")) {
-    return "Day Case";
-  }
-
-  // 4th floor flexible suites (401 to 405)
-  // 401 A to 405 B are "مميز شمالي"
-  if (r.match(/^40[1-5]\s*[AB]$/) || r.match(/^40[1-5]-[AB]$/)) {
-    return "مميز شمالي";
-  }
-  // 401 to 405 as whole rooms are "رويال سويت"
-  if (r === "401" || r === "402" || r === "403" || r === "404" || r === "405") {
-    return "رويال سويت";
-  }
-
-  const premiumNorth = ["301", "302", "303", "304", "305"];
-  const premiumSouth = [
-    "102", "103", "106", "107",
-    "314", "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327", 
-    "415", "416", "417", "418", "419", "420", "421", "422"
-  ];
-  const firstClass = ["307 INTERMEDIATE CARE", "307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"];
-  const juniorSuite = ["309", "310", "311", "312", "313", "412", "413", "414"];
-  const royalSuite = ["408"];
-  const panorama = ["306"];
-
-  if (premiumNorth.some(x => r === x || r.startsWith(x + " ") || r.endsWith(" " + x))) {
-    return "مميز شمالي";
-  }
-  if (premiumSouth.some(x => r === x || r.startsWith(x + " ") || r.endsWith(" " + x))) {
-    return "مميز جنوبي";
-  }
-  if (firstClass.some(x => r === x || r.includes(x) || r.startsWith(x) || r.startsWith("307"))) {
-    return "أولي عاديه";
-  }
-  if (juniorSuite.some(x => r === x || r.startsWith(x + " ") || r.endsWith(" " + x))) {
-    return "جونيور سويت";
-  }
-  if (royalSuite.some(x => r === x || r.startsWith(x + " ") || r.endsWith(" " + x))) {
-    return "رويال سويت";
-  }
-  if (panorama.some(x => r === x || r.startsWith(x + " ") || r.endsWith(" " + x))) {
-    return "بانوراما";
-  }
-
-  const numMatch = r.match(/\d+/);
-  if (numMatch) {
-    const num = numMatch[0];
-    if (["101", "104", "105"].includes(num)) return "Day Case";
-    if (["102", "103", "106", "107"].includes(num)) return "مميز جنوبي";
-    if (["301", "302", "303", "304", "305"].includes(num)) return "مميز شمالي";
-    if (["314", "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327"].includes(num)) return "مميز جنوبي";
-    if (["415", "416", "417", "418", "419", "420", "421", "422"].includes(num)) return "مميز جنوبي";
-    if (["307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"].includes(num)) return "أولي عاديه";
-    if (["309", "310", "311", "312", "313", "412", "413", "414"].includes(num)) return "جونيور سويت";
-    if (["401", "402", "403", "404", "405", "408"].includes(num)) return "رويال سويت";
-    if (num === "306") return "بانوراما";
-  }
-
-  return "غير مصنف";
-}
+// getAccommodationCategory is imported from ./server/nameUtils.js (single source of truth)
 
 async function addGridOccupancyWithAccommodationSheet(workbook: ExcelJS.Workbook, data: any[][]) {
   const sheet = workbook.addWorksheet('Inpatient Floor & Accomm', {
@@ -12829,11 +12734,13 @@ async function addVacantRoomsByCategorySheet(workbook: ExcelJS.Workbook, data: a
 
   const MENTIONED_ROOMS = [
     "102", "103", "106", "107",
-    "301", "302", "303", "304", "305", "401 A", "401 B", "402 A", "402 B", "403 A", "403 B", "404 A", "404 B", "405 A", "405 B",
-    "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327",
+    "301", "302", "303", "304", "305",
+    "330 A", "330 B", "331 A", "331 B", "332 A", "332 B",
+    "401 A", "401 B", "402 A", "402 B", "403 A", "403 B", "404 A", "404 B", "405 A", "405 B",
+    "314", "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327",
     "415", "416", "417", "418", "419", "420", "421", "422",
     "307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411",
-    "309", "310", "311", "312", "313", "314", "412", "413", "414",
+    "309", "310", "311", "312", "313", "412", "413", "414",
     "408",
     "306",
     ...FIRST_FLOOR_BEDS
@@ -12842,15 +12749,15 @@ async function addVacantRoomsByCategorySheet(workbook: ExcelJS.Workbook, data: a
   const vacantRoomsRaw: string[] = [];
 
   MENTIONED_ROOMS.forEach(room => {
-    // Check if the room has an A/B variant (using regex on the room label, e.g. "401 A" or "402 B")
-    const match = room.match(/^(40[1-5])\s*([AB])$/);
+    // Check if the room has an A/B variant (330-332 and 401-405)
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
-      const base = match[1]; // "401", "402", "403", "404", "405"
+      const base = match[1];
       const variant = match[2]; // "A" or "B"
       
       const isBaseOccupied = occupiedRooms.has(base);
-      const isAOccupied = occupiedRooms.has(`${base}A`);
-      const isBOccupied = occupiedRooms.has(`${base}B`);
+      const isAOccupied = occupiedRooms.has(`${base}A`) || occupiedRooms.has(`${base} A`);
+      const isBOccupied = occupiedRooms.has(`${base}B`) || occupiedRooms.has(`${base} B`);
       
       if (!isBaseOccupied) {
         if (variant === 'A' && !isAOccupied) {
@@ -12868,16 +12775,17 @@ async function addVacantRoomsByCategorySheet(workbook: ExcelJS.Workbook, data: a
     }
   });
 
-  // Now, group 401-405 A/B rooms if both are empty, exactly like in the client
+  // Group 330-332 and 401-405 A/B rooms if both are empty, matching the client
   const emptyRoomsSet = new Set(vacantRoomsRaw);
   const vacantRooms: string[] = [];
   const processedBases = new Set<string>();
 
   vacantRoomsRaw.forEach(room => {
-    const match = room.match(/^(40[1-5])\s*([AB])$/);
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
       const base = match[1];
-      if (emptyRoomsSet.has(`${base} A`) && emptyRoomsSet.has(`${base} B`)) {
+      if ((emptyRoomsSet.has(`${base} A`) || emptyRoomsSet.has(`${base}A`)) &&
+          (emptyRoomsSet.has(`${base} B`) || emptyRoomsSet.has(`${base}B`))) {
         if (!processedBases.has(base)) {
           vacantRooms.push(base);
           processedBases.add(base);
@@ -13108,14 +13016,14 @@ async function addVacantRoomsAscendingSheet(workbook: ExcelJS.Workbook, data: an
     "415", "416", "417", "418", "419", "420", "421", "422",
     "307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411",
     "309", "310", "311", "312", "313", "314", "412", "413", "414",
-    "408", "306", "330 A", "330 B", "331 A", "331 B", "332",
+    "408", "306", "330 A", "330 B", "331 A", "331 B", "332 A", "332 B",
     ...FIRST_FLOOR_BEDS
   ];
 
   const vacantRoomsRaw: string[] = [];
 
   MENTIONED_ROOMS.forEach(room => {
-    const match = room.match(/^(33[01]|40[1-5])\s*([AB])$/);
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
       const base = match[1];
       const variant = match[2];
@@ -13143,7 +13051,7 @@ async function addVacantRoomsAscendingSheet(workbook: ExcelJS.Workbook, data: an
   const processedBases = new Set<string>();
 
   vacantRoomsRaw.forEach(room => {
-    const match = room.match(/^(33[01]|40[1-5])\s*([AB])$/);
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
     if (match) {
       const base = match[1];
       if ((emptyRoomsSet.has(`${base} A`) || emptyRoomsSet.has(`${base}A`)) && 
@@ -17322,8 +17230,21 @@ async function addORAdmissionsSheet(workbook: ExcelJS.Workbook, orList: any[], o
 
     // 1. أولي عادية
     if (category === "أولي عاديه") {
-      const candidates = ["307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"];
-      const vacantCandidates = candidates.filter(item => !occupiedOrAssigned.has(normalizeRoom(item)));
+      const mainCandidates = ["307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"];
+      const splitCandidates: { base: string; bedName: string }[] = [
+        { base: "330", bedName: "330 B" },
+        { base: "401", bedName: "401 B" },
+        { base: "405", bedName: "405 A" },
+        { base: "405", bedName: "405 B" },
+      ];
+      const vacantMain = mainCandidates.filter(item => !occupiedOrAssigned.has(normalizeRoom(item)));
+      const vacantSplit = splitCandidates
+        .filter(({ base, bedName }) => {
+          const normWhole = normalizeRoom(base);
+          return !bookedAsWholePrivate.has(normWhole) && !occupiedOrAssigned.has(normWhole) && !occupiedOrAssigned.has(normalizeRoom(bedName));
+        })
+        .map(x => x.bedName);
+      const vacantCandidates = [...vacantMain, ...vacantSplit];
       if (vacantCandidates.length > 0) {
         const chosen = randomize 
           ? vacantCandidates[Math.floor(Math.random() * vacantCandidates.length)] 
@@ -17339,7 +17260,7 @@ async function addORAdmissionsSheet(workbook: ExcelJS.Workbook, orList: any[], o
     // 2. مميز جنوبي
     if (category === "مميز جنوبي") {
       // General 1st/3rd/4th Floor premium south rooms
-      const mainCandidates = ["102", "103", "106", "107", "315", "316", "317", "321", "322", "323", "324", "325", "326", "327", "415", "416", "417", "418", "419", "420", "421", "422"];
+      const mainCandidates = ["102", "103", "106", "107", "314", "315", "316", "317", "320", "321", "322", "323", "324", "325", "326", "327", "415", "416", "417", "418", "419", "420", "421", "422"];
       const vacantMain = mainCandidates.filter(item => !occupiedOrAssigned.has(normalizeRoom(item)));
 
       if (vacantMain.length > 0) {
@@ -17355,16 +17276,24 @@ async function addORAdmissionsSheet(workbook: ExcelJS.Workbook, orList: any[], o
     // 3. مميز شمالي
     if (category === "مميز شمالي") {
       const mainCandidates = ["301", "302", "303", "304", "305"];
-      // Check split A/B beds for flexible 4th floor rooms (401 to 405)
-      const suiteBases = ["401", "402", "403", "404", "405"];
-      // First floor rooms are no longer available as Premium North
+      // Split A/B beds classified as Premium North per accommodation mapping:
+      // 330 A, 401 A, plus both A & B of 331, 332, 402, 403, 404
+      const splitSuiteDefs: { base: string; suffixes: string[] }[] = [
+        { base: "330", suffixes: [" A"] },
+        { base: "331", suffixes: [" A", " B"] },
+        { base: "332", suffixes: [" A", " B"] },
+        { base: "401", suffixes: [" A"] },
+        { base: "402", suffixes: [" A", " B"] },
+        { base: "403", suffixes: [" A", " B"] },
+        { base: "404", suffixes: [" A", " B"] },
+      ];
 
       const getVacantFlexibleSuites = () => {
         const results: { base: string; suffix: string; bedName: string }[] = [];
-        for (const base of suiteBases) {
+        for (const { base, suffixes } of splitSuiteDefs) {
           const normWhole = normalizeRoom(base);
           if (!bookedAsWholePrivate.has(normWhole) && !occupiedOrAssigned.has(normWhole)) {
-            for (const suffix of [" A", " B"]) {
+            for (const suffix of suffixes) {
               const bedName = base + suffix;
               const normBed = normalizeRoom(bedName);
               if (!occupiedOrAssigned.has(normBed)) {
@@ -17409,24 +17338,36 @@ async function addORAdmissionsSheet(workbook: ExcelJS.Workbook, orList: any[], o
       return "";
     }
 
-    // امبريال سويت
+    // امبريال سويت (whole suites: 331, 332, 402, 403, 404)
     if (category === "امبريال سويت") {
-      const candidates = ["330 A", "330 B", "331 A", "331 B"];
-      const vacantCandidates = candidates.filter(item => !occupiedOrAssigned.has(normalizeRoom(item)));
-      if (vacantCandidates.length > 0) {
+      const wholeSuiteCandidates = ["331", "332", "402", "403", "404"];
+      const vacantWhole = wholeSuiteCandidates.filter(base => {
+        const normWhole = normalizeRoom(base);
+        const normA = normalizeRoom(base + " A");
+        const normB = normalizeRoom(base + " B");
+        return !occupiedOrAssigned.has(normWhole) &&
+               !occupiedOrAssigned.has(normA) &&
+               !occupiedOrAssigned.has(normB) &&
+               !bookedAsWholePrivate.has(normWhole);
+      });
+      if (vacantWhole.length > 0) {
         const chosen = randomize 
-          ? vacantCandidates[Math.floor(Math.random() * vacantCandidates.length)] 
-          : vacantCandidates[0];
-        occupiedOrAssigned.add(normalizeRoom(chosen));
+          ? vacantWhole[Math.floor(Math.random() * vacantWhole.length)] 
+          : vacantWhole[0];
+        const normWhole = normalizeRoom(chosen);
+        occupiedOrAssigned.add(normWhole);
+        occupiedOrAssigned.add(normalizeRoom(chosen + " A"));
+        occupiedOrAssigned.add(normalizeRoom(chosen + " B"));
+        bookedAsWholePrivate.add(normWhole);
         return chosen;
       }
       return "";
     }
 
-    // 5. رويال سويت
+    // 5. رويال سويت (408 + whole suites: 330, 401, 405)
     if (category === "رويال سويت") {
       const mainCandidates = ["408"];
-      const wholeSuiteCandidates = ["401", "402", "403", "404", "405"];
+      const wholeSuiteCandidates = ["330", "401", "405"];
 
       const getVacantWholeSuites = () => {
         return wholeSuiteCandidates.filter(base => {

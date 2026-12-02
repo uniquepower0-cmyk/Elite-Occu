@@ -187,13 +187,44 @@ describe('Hospital Occupancy Business Logic', () => {
   });
 
   describe('getAccommodationCategory', () => {
-    it('identifies VIP, Suite, Daycase, and Special room categories', () => {
-      expect(getAccommodationCategory('330')).toBe('امبريال سويت');
-      expect(getAccommodationCategory('331')).toBe('امبريال سويت');
-      expect(getAccommodationCategory('332')).toBe('رويال سويت');
-      expect(getAccommodationCategory('330 A')).toBe('مميز جنوبي');
-      expect(getAccommodationCategory('101 - 1')).toBe('Day Case');
-      expect(getAccommodationCategory('102')).toBe('مميز جنوبي');
+    it('matches the authoritative accommodation degree sheet for all rooms and flexible suites', () => {
+      // Panorama
+      expect(getAccommodationCategory('306')).toBe('بانوراما');
+
+      // Royal Suite (whole 330, 401, 405, 408)
+      for (const r of ['330', '401', '405', '408']) {
+        expect(getAccommodationCategory(r)).toBe('رويال سويت');
+      }
+
+      // Imperial Suite (whole 331, 332, 402, 403, 404)
+      for (const r of ['331', '332', '402', '403', '404']) {
+        expect(getAccommodationCategory(r)).toBe('امبريال سويت');
+      }
+
+      // First Normal (أولي عاديه)
+      for (const r of ['307', '308', '318', '319', '328', '329', '406', '407', '409', '410', '411', '330 B', '330B', '401 B', '401B', '405 A', '405A', '405 B', '405B']) {
+        expect(getAccommodationCategory(r)).toBe('أولي عاديه');
+      }
+
+      // Premium South (مميز جنوبي)
+      for (const r of ['102', '103', '106', '107', '314', '315', '316', '317', '320', '321', '322', '323', '324', '325', '326', '327', '415', '416', '417', '418', '419', '420', '421', '422']) {
+        expect(getAccommodationCategory(r)).toBe('مميز جنوبي');
+      }
+
+      // Premium North (مميز شمالي)
+      for (const r of ['301', '302', '303', '304', '305', '330 A', '330A', '331 A', '331 B', '332 A', '332 B', '401 A', '401A', '402 A', '402 B', '403 A', '403 B', '404 A', '404 B']) {
+        expect(getAccommodationCategory(r)).toBe('مميز شمالي');
+      }
+
+      // Junior Suite (جونيور سويت)
+      for (const r of ['309', '310', '311', '312', '313', '412', '413', '414']) {
+        expect(getAccommodationCategory(r)).toBe('جونيور سويت');
+      }
+
+      // Day Case
+      for (const r of ['101 - 1', '101-2', '104 - 1', '104-2', '105 - 1', '105-2']) {
+        expect(getAccommodationCategory(r)).toBe('Day Case');
+      }
     });
   });
 

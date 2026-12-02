@@ -309,8 +309,8 @@ const STATIC_ALL_ROOMS: readonly string[] = Object.freeze([
   ...Array.from({ length: 19 }, (_, i) => `3${String(i + 1).padStart(2, '0')}`),
   // Zone B (10 rooms: 320-329)
   ...Array.from({ length: 10 }, (_, i) => `3${i + 20}`),
-  // Zone C (3 rooms: 330-332, with 330-331 having A/B variants)
-  "330 A", "330 B", "331 A", "331 B", "332",
+  // Zone C (3 rooms: 330-332, all with A/B variants)
+  "330 A", "330 B", "331 A", "331 B", "332 A", "332 B",
   // 4th Floor (22 rooms: 401-422, with 401-405 having A/B variants)
   ...Array.from({ length: 22 }, (_, i) => {
     const n = i + 1;
@@ -333,8 +333,8 @@ const STATIC_ALL_ROOMS: readonly string[] = Object.freeze([
 ]);
 
 const REGEX_ROOM_NUM = /\d+/;
-const REGEX_AB_VARIANT = /^(33[01]|40[1-5])\s*([AB])$/;
-const REGEX_AB_MATCH = /(33[01]|40[1-5])\s*[-/]?\s*([AB])/;
+const REGEX_AB_VARIANT = /^(33[0-2]|40[1-5])\s*([AB])$/;
+const REGEX_AB_MATCH = /(33[0-2]|40[1-5])\s*[-/]?\s*([AB])/;
 const REGEX_1ST_FLOOR = /(10[145])\s*[-A-B1-2]?\s*([1-2])/;
 
 export function extractEmptyRooms(patients: PatientRow[]): string[] {
@@ -533,7 +533,7 @@ export function calculateStats(patients: PatientRow[]): ZoneStats[] {
     "1st Floor": { occupied: 0, total: 7 },
     "Zone A": { occupied: 0, total: 19 },
     "Zone B": { occupied: 0, total: 10 },
-    "Zone C": { occupied: 0, total: 5 }, // 330 A/B (2) + 331 A/B (2) + 332 (1) = 5 total beds
+    "Zone C": { occupied: 0, total: 6 }, // 330 A/B (2) + 331 A/B (2) + 332 A/B (2) = 6 total beds
     "4th Floor": { occupied: 0, total: 27 },
     "ICU & VIP": { occupied: 0, total: 21 }, // 15 ICU + 6 VIP
     "NICU": { occupied: 0, total: 4 },
@@ -711,21 +711,27 @@ export function getAccommodationCategory(roomStr: string): string {
     .replace(/ROOM/g, "")
     .replace(/BED/g, "")
     .replace(/الغرفة/g, "")
+    .replace(/غرفة/g, "")
     .replace(/\s+/g, " ")
     .trim();
 
-  // 3rd floor flexible suites (330 to 331)
-  // 330 A, 330 B, 331 A, 331 B are "مميز جنوبي"
-  if (r.match(/^33[01]\s*[-/]?\s*[AB]$/)) {
-    return "مميز جنوبي";
+  // 3rd floor flexible suites (330 to 332)
+  // 330 A -> مميز شمالي | 330 B -> أولي عاديه | 330 whole -> رويال سويت
+  if (r.match(/^330\s*[-/]?\s*A$/)) {
+    return "مميز شمالي";
   }
-  // 330 and 331 as whole rooms are "امبريال سويت"
-  if (r === "330" || r === "331") {
-    return "امبريال سويت";
+  if (r.match(/^330\s*[-/]?\s*B$/)) {
+    return "أولي عاديه";
   }
-  // 332 is a whole room "رويال سويت"
-  if (r === "332") {
+  if (r === "330") {
     return "رويال سويت";
+  }
+  // 331 A/B, 332 A/B -> مميز شمالي | 331, 332 whole -> امبريال سويت
+  if (r.match(/^33[12]\s*[-/]?\s*[AB]$/)) {
+    return "مميز شمالي";
+  }
+  if (r === "331" || r === "332") {
+    return "امبريال سويت";
   }
 
   // Specific override for rooms 101-107
@@ -757,12 +763,28 @@ export function getAccommodationCategory(roomStr: string): string {
   }
 
   // 4th floor flexible suites (401 to 405)
-  // 401 A to 405 B are "مميز شمالي"
-  if (r.match(/^40[1-5]\s*[-/]?\s*[AB]$/)) {
+  // 401 A -> مميز شمالي | 401 B -> أولي عاديه | 401 whole -> رويال سويت
+  if (r.match(/^401\s*[-/]?\s*A$/)) {
     return "مميز شمالي";
   }
-  // 401 to 405 as whole rooms are "رويال سويت"
-  if (r === "401" || r === "402" || r === "403" || r === "404" || r === "405") {
+  if (r.match(/^401\s*[-/]?\s*B$/)) {
+    return "أولي عاديه";
+  }
+  if (r === "401") {
+    return "رويال سويت";
+  }
+  // 402 A/B, 403 A/B, 404 A/B -> مميز شمالي | 402, 403, 404 whole -> امبريال سويت
+  if (r.match(/^40[2-4]\s*[-/]?\s*[AB]$/)) {
+    return "مميز شمالي";
+  }
+  if (r === "402" || r === "403" || r === "404") {
+    return "امبريال سويت";
+  }
+  // 405 A, 405 B -> أولي عاديه | 405 whole -> رويال سويت
+  if (r.match(/^405\s*[-/]?\s*[AB]$/)) {
+    return "أولي عاديه";
+  }
+  if (r === "405") {
     return "رويال سويت";
   }
 
@@ -806,7 +828,8 @@ export function getAccommodationCategory(roomStr: string): string {
     if (["415", "416", "417", "418", "419", "420", "421", "422"].includes(num)) return "مميز جنوبي";
     if (["307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"].includes(num)) return "أولي عاديه";
     if (["309", "310", "311", "312", "313", "412", "413", "414"].includes(num)) return "جونيور سويت";
-    if (["401", "402", "403", "404", "405", "408"].includes(num)) return "رويال سويت";
+    if (["331", "332", "402", "403", "404"].includes(num)) return "امبريال سويت";
+    if (["330", "401", "405", "408"].includes(num)) return "رويال سويت";
     if (num === "306") return "بانوراما";
   }
 

@@ -636,7 +636,7 @@ export function normalizeCategoryName(catStr: string): string {
   if (s.includes("مميز شمالي") || s.toLowerCase().includes("premium north")) return "مميز شمالي";
   if (s.includes("مميز جنوبي") || s.toLowerCase().includes("premium south")) return "مميز جنوبي";
   if (s.includes("أولي عاديه") || s.includes("أولى عادية") || s.includes("أولى عاديه") || s.includes("اولى عاديه") || s.toLowerCase().includes("first class")) return "أولي عاديه";
-  if (s.includes("جونيور سويت") || s.toLowerCase().includes("junior suite")) return "جونيور سويت";
+  if (s.includes("جونيور سويت") || s.includes("چونيور سويت") || s.includes("جونيور") || s.includes("چونيور") || s.toLowerCase().includes("junior suite")) return "جونيور سويت";
   if (s.includes("رويال سويت") || s.toLowerCase().includes("royal suite")) return "رويال سويت";
   if (s.includes("امبريال سويت") || s.toLowerCase().includes("imperial suite")) return "امبريال سويت";
   if (s.includes("بانوراما") || s.toLowerCase().includes("panorama")) return "بانوراما";
@@ -655,14 +655,23 @@ export function getAccommodationCategory(roomStr: string): string {
     .replace(/\s+/g, " ")
     .trim();
 
-  if (r.match(/^33[01]\s*[-/]?\s*[AB]$/)) {
-    return "مميز جنوبي";
+  // 3rd floor flexible suites (330 to 332)
+  // 330 A -> مميز شمالي | 330 B -> أولي عاديه | 330 whole -> رويال سويت
+  if (r.match(/^330\s*[-/]?\s*A$/)) {
+    return "مميز شمالي";
   }
-  if (r === "330" || r === "331") {
-    return "امبريال سويت";
+  if (r.match(/^330\s*[-/]?\s*B$/)) {
+    return "أولي عاديه";
   }
-  if (r === "332") {
+  if (r === "330") {
     return "رويال سويت";
+  }
+  // 331 A/B, 332 A/B -> مميز شمالي | 331, 332 whole -> امبريال سويت
+  if (r.match(/^33[12]\s*[-/]?\s*[AB]$/)) {
+    return "مميز شمالي";
+  }
+  if (r === "331" || r === "332") {
+    return "امبريال سويت";
   }
 
   const match10 = r.match(/^10([1-7])(?:\s*-\s*([12]))?$/);
@@ -691,10 +700,29 @@ export function getAccommodationCategory(roomStr: string): string {
     return "Day Case";
   }
 
-  if (r.match(/^40[1-5]\s*[-/]?\s*[AB]$/)) {
+  // 4th floor flexible suites (401 to 405)
+  // 401 A -> مميز شمالي | 401 B -> أولي عاديه | 401 whole -> رويال سويت
+  if (r.match(/^401\s*[-/]?\s*A$/)) {
     return "مميز شمالي";
   }
-  if (r === "401" || r === "402" || r === "403" || r === "404" || r === "405") {
+  if (r.match(/^401\s*[-/]?\s*B$/)) {
+    return "أولي عاديه";
+  }
+  if (r === "401") {
+    return "رويال سويت";
+  }
+  // 402 A/B, 403 A/B, 404 A/B -> مميز شمالي | 402, 403, 404 whole -> امبريال سويت
+  if (r.match(/^40[2-4]\s*[-/]?\s*[AB]$/)) {
+    return "مميز شمالي";
+  }
+  if (r === "402" || r === "403" || r === "404") {
+    return "امبريال سويت";
+  }
+  // 405 A, 405 B -> أولي عاديه | 405 whole -> رويال سويت
+  if (r.match(/^405\s*[-/]?\s*[AB]$/)) {
+    return "أولي عاديه";
+  }
+  if (r === "405") {
     return "رويال سويت";
   }
 
@@ -738,7 +766,8 @@ export function getAccommodationCategory(roomStr: string): string {
     if (["415", "416", "417", "418", "419", "420", "421", "422"].includes(num)) return "مميز جنوبي";
     if (["307", "308", "318", "319", "328", "329", "406", "407", "409", "410", "411"].includes(num)) return "أولي عاديه";
     if (["309", "310", "311", "312", "313", "412", "413", "414"].includes(num)) return "جونيور سويت";
-    if (["401", "402", "403", "404", "405", "408"].includes(num)) return "رويال سويت";
+    if (["331", "332", "402", "403", "404"].includes(num)) return "امبريال سويت";
+    if (["330", "401", "405", "408"].includes(num)) return "رويال سويت";
     if (num === "306") return "بانوراما";
   }
 
