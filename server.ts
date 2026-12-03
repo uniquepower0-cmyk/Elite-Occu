@@ -11,7 +11,10 @@ import {
   CronMonitorHistoryStore,
   buildMorning9amItems,
   buildNight1150pmItems,
+  buildMidnight1230amVipSbarItems,
   buildEmptyProcedureWhatsAppNotice,
+  extractSbarAuthorAndTimestamp,
+  formatDateTimeDisplay12h,
   formatVipSbarMessageChunks,
   isAuthorizedCronRequest,
   REPORT_ITEM_LABELS,
@@ -20121,7 +20124,10 @@ async function executeScheduledWhatsAppReports(params: {
   const cairo = getCairoDateTime();
   const cairoToday = cairo.dateStr;
   const tomorrowDateStr = addIsoDays(cairoToday, 1);
-  const isScheduledAuto = params.jobKey === 'whatsapp_morning' || params.jobKey === 'whatsapp_night';
+  const isScheduledAuto =
+    params.jobKey === 'whatsapp_morning' ||
+    params.jobKey === 'whatsapp_night' ||
+    params.jobKey === 'whatsapp_vip_sbar_midnight';
 
   if (isScheduledAuto && !params.force) {
     const alreadyRan = await cronMonitorHistoryStore.hasAutoRunForDate(params.jobKey, cairoToday);
@@ -20243,8 +20249,14 @@ async function executeScheduledWhatsAppReports(params: {
           Object.values(patientRoomRegistry || {}),
         ]);
 
+        const allowedParts = Array.isArray(spec.combinedSubset) && spec.combinedSubset.length > 0
+          ? new Set(spec.combinedSubset)
+          : null;
+        const includePart = (part: 'occupancy' | 'admissions' | 'dialysis' | 'discharges' | 'debts' | 'transfers') =>
+          !allowedParts || allowedParts.has(part);
+
         let queuedForCombined = 0;
-        if (occupancyRows && occupancyRows.length > 0) {
+        if (includePart('occupancy') && occupancyRows && occupancyRows.length > 0) {
           const occRes = await sheetGen.generateOccupancyJpeg(occupancyRows, dateLabel, isPatientVip, ds.cumulativeDialysis || [], mrnLookups);
           if (occRes.count > 0) {
             const occWeekday = getArabicWeekday(dateLabel);
@@ -20259,7 +20271,7 @@ async function executeScheduledWhatsAppReports(params: {
             queuedForCombined++;
           }
         }
-        if (uniqueTodayEntries.length > 0) {
+        if (includePart('admissions') && uniqueTodayEntries.length > 0) {
           const entriesRes = await sheetGen.generateEntriesJpeg(uniqueTodayEntries, dateLabel, mrnLookups, ds.cumulativeDialysis || []);
           if (entriesRes.count > 0) {
             batchEntries.push({
@@ -20272,7 +20284,7 @@ async function executeScheduledWhatsAppReports(params: {
             queuedForCombined++;
           }
         }
-        if (ds.cumulativeDialysis && ds.cumulativeDialysis.length > 0) {
+        if (includePart('dialysis') && ds.cumulativeDialysis && ds.cumulativeDialysis.length > 0) {
           const diaRes = await sheetGen.generateDialysisJpeg(ds.cumulativeDialysis, dateLabel, mrnLookups);
           if (diaRes.count > 0) {
             batchEntries.push({
@@ -20285,7 +20297,7 @@ async function executeScheduledWhatsAppReports(params: {
             queuedForCombined++;
           }
         }
-        if (uniqueCleanDischarged.length > 0) {
+        if (includePart('discharges') && uniqueCleanDischarged.length > 0) {
           const exitRes = await sheetGen.generateExitJpeg(uniqueCleanDischarged, dateLabel, mrnLookups, ds.cumulativeDialysis || [], isPatientVip);
           if (exitRes.count > 0) {
             batchEntries.push({
@@ -20298,7 +20310,7 @@ async function executeScheduledWhatsAppReports(params: {
             queuedForCombined++;
           }
         }
-        if (ds.cumulativeDebts && ds.cumulativeDebts.length > 0) {
+        if (includePart('debts') && ds.cumulativeDebts && ds.cumulativeDebts.length > 0) {
           const debtsRes = await sheetGen.generateDebtsJpeg(ds.cumulativeDebts, dateLabel, mrnLookups, isPatientVip);
           if (debtsRes.count > 0) {
             const formattedPosRem = debtsRes.positiveRemaining.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -20312,11 +20324,13 @@ async function executeScheduledWhatsAppReports(params: {
             queuedForCombined++;
           }
         }
-        const todayOnlyTransfers = (ds.cumulativeTransfers || []).filter(t => {
-          const rawDate = t.lastTransferDate || t.date || (t.history && t.history.length > 0 ? t.history[t.history.length - 1].date : '') || '';
-          if (!rawDate) return false;
-          return isToday(rawDate, cairoToday) || isToday(rawDate) || isToday(String(rawDate).split(' ')[0], cairoToday);
-        });
+        const todayOnlyTransfers = includePart('transfers')
+          ? (ds.cumulativeTransfers || []).filter(t => {
+              const rawDate = t.lastTransferDate || t.date || (t.history && t.history.length > 0 ? t.history[t.history.length - 1].date : '') || '';
+              if (!rawDate) return false;
+              return isToday(rawDate, cairoToday) || isToday(rawDate) || isToday(String(rawDate).split(' ')[0], cairoToday);
+            })
+          : [];
         if (todayOnlyTransfers.length > 0) {
           const transRes = await sheetGen.generateTransfersJpeg(todayOnlyTransfers, dateLabel, mrnLookups);
           if (transRes.count > 0) {
@@ -20331,6 +20345,7 @@ async function executeScheduledWhatsAppReports(params: {
           }
         }
 
+        const subsetTag = allowedParts ? ` (${Array.from(allowedParts).join(', ')})` : '';
         outcomes.push({
           key: itemKey,
           label: itemLabel,
@@ -20338,7 +20353,36 @@ async function executeScheduledWhatsAppReports(params: {
           targetDate: dateLabel,
           status: queuedForCombined > 0 ? 'sent' : 'skipped',
           sentCount: queuedForCombined,
-          note: queuedForCombined > 0 ? `${queuedForCombined} sheet image(s)` : 'No combined sheet rows',
+          note: queuedForCombined > 0 ? `${queuedForCombined} sheet image(s)${subsetTag}` : 'No combined sheet rows',
+        });
+      } else if (itemKey === 'insured_non_cash') {
+        const ds = await getOccDs();
+        if (!ds.hospitalData || ds.hospitalData.length === 0) {
+          outcomes.push({ key: itemKey, label: itemLabel, dayMode: 'today', targetDate: cairoToday, status: 'skipped', sentCount: 0, note: 'No occupancy data available' });
+          continue;
+        }
+        const insuredList = getInsuredNonCashOccupancy(ds.hospitalData);
+        if (!insuredList || insuredList.length === 0) {
+          outcomes.push({ key: itemKey, label: itemLabel, dayMode: 'today', targetDate: cairoToday, status: 'skipped', sentCount: 0, note: 'No insured & non-cash patients' });
+          continue;
+        }
+        const dateLabel = ds.dateLabel || cairoToday;
+        const insRes = await sheetGen.generateInsuredNonCashJpeg(insuredList, dateLabel, isPatientVip);
+        batchEntries.push({
+          kind: 'image',
+          itemKey,
+          fileBuffer: insRes.buffer,
+          fileName: `Insured_Non_Cash_Patients_${dateLabel}.jpg`,
+          caption: `مرضى التعاقدات والتأمين الطبي (${dateLabel})\nإجمالي الحالات: ${insRes.count}`,
+        });
+        outcomes.push({
+          key: itemKey,
+          label: itemLabel,
+          dayMode: 'today',
+          targetDate: dateLabel,
+          status: 'sent',
+          sentCount: 1,
+          note: `${insRes.count} insured patient(s)`,
         });
       } else if (itemKey === 'simple_or_list') {
         let orListData: any[] = [];
@@ -20591,17 +20635,22 @@ async function executeScheduledWhatsAppReports(params: {
           continue;
         }
 
-        const sbarEntries = vipPlans.map((p: any) => ({
-          patientName: String(p.colD || '').trim(),
-          room: formatRoomForSheet(p.colB) || String(p.colB || '-').trim(),
-          physician: String(p.colW || '').trim(),
-          updatedDate: formatDateForSheet(p.updateDate || p.colAG || p.colAF || '') || '',
-          sbarText: String(
-            p.colAH || p.colAI || p.planText || p.notes || p.handover || p.progressNotes || p.colI || 'خطة علاجية تحت المتابعة السريرية'
-          ).trim(),
-        }));
+        const sbarEntries = vipPlans.map((p: any) => {
+          const { writtenBy, updatedDateTime } = extractSbarAuthorAndTimestamp(p);
+          return {
+            patientName: String(p.colD || '').trim(),
+            room: formatRoomForSheet(p.colB) || String(p.colB || '-').trim(),
+            physician: String(p.colW || '').trim(),
+            writtenBy,
+            updatedDateTime,
+            sbarText: String(
+              p.colAH || p.colAI || p.planText || p.notes || p.handover || p.progressNotes || p.colI || 'خطة علاجية تحت المتابعة السريرية'
+            ).trim(),
+          };
+        });
 
-        const chunks = formatVipSbarMessageChunks(sbarEntries, cairoToday);
+        const headerDateTime = formatDateTimeDisplay12h(cairo.fullStr) || cairo.fullStr;
+        const chunks = formatVipSbarMessageChunks(sbarEntries, headerDateTime);
         for (const chunk of chunks) {
           batchEntries.push({
             kind: 'text',
@@ -20755,6 +20804,36 @@ app.all('/api/cron/whatsapp-night', async (req, res) => {
   }
 });
 
+// 12:30 AM Cairo VIP SBAR WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
+app.all('/api/cron/whatsapp-vip-sbar-midnight', async (req, res) => {
+  if (!isAuthorizedCronRequest(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized cron secret.' });
+  }
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const nodeLabel = resolveDeploymentNodeLabel();
+  if (nodeLabel === 'mirror' && !force) {
+    const primaryUp = await isPrimaryNodeHealthy({ force: true });
+    if (primaryUp) {
+      return res.json({ success: true, skipped: true, reason: 'primary_healthy', node: nodeLabel });
+    }
+  }
+  try {
+    const result = await executeScheduledWhatsAppReports({
+      jobKey: 'whatsapp_vip_sbar_midnight',
+      label: '12:30 AM VIP SBAR WhatsApp',
+      items: buildMidnight1230amVipSbarItems(),
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'cron_job_org',
+      triggeredBy: 'cron',
+      force,
+    });
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
+  } catch (err: any) {
+    console.error('[CronWhatsApp:whatsapp_vip_sbar_midnight] Fatal error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+
 // Admin-only Cron Monitor status & history endpoint (1 compact read, cached 30s unless force=1)
 app.get('/api/cron/monitor', async (req, res) => {
   if (!isMaintenanceAdmin(req)) {
@@ -20823,6 +20902,7 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
     const preset = String(req.body?.preset || '').trim();
     const validKeys = new Set<CronReportItemKey>([
       'combined_sheets',
+      'insured_non_cash',
       'simple_or_list',
       'endoscopy_list',
       'cathlab_list',
@@ -20841,13 +20921,23 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
     } else if (preset === 'night_1150pm') {
       items = buildNight1150pmItems();
       label = 'Manual: Full 11:50 PM Bundle';
+    } else if (preset === 'vip_sbar_midnight') {
+      items = buildMidnight1230amVipSbarItems();
+      label = 'Manual: 12:30 AM VIP SBAR';
     } else if (Array.isArray(req.body?.items)) {
+      const validCombinedParts = new Set(['occupancy', 'admissions', 'dialysis', 'discharges', 'debts', 'transfers']);
       items = req.body.items
         .filter((it: any) => it && validKeys.has(it.key))
-        .map((it: any) => ({
-          key: it.key as CronReportItemKey,
-          dayMode: it.dayMode === 'tomorrow' ? 'tomorrow' : 'today',
-        }));
+        .map((it: any) => {
+          const subset = Array.isArray(it.combinedSubset)
+            ? it.combinedSubset.filter((p: any) => validCombinedParts.has(p))
+            : undefined;
+          return {
+            key: it.key as CronReportItemKey,
+            dayMode: it.dayMode === 'tomorrow' ? 'tomorrow' : 'today',
+            combinedSubset: subset && subset.length > 0 ? subset : undefined,
+          };
+        });
       if (items.length === 1) {
         label = `Manual: ${REPORT_ITEM_LABELS[items[0].key]}`;
       } else {

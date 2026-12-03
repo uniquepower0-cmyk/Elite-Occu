@@ -2118,3 +2118,155 @@ export async function generateOpdScheduleJpeg(
   const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
   return { buffer, count: grid.totalClinics, titleText: grid.titleText };
 }
+
+/**
+ * 11. Insured & Non-Cash Patients Sheet (mirrors addInsuredNonCashOccupancySheet)
+ * Columns (8): ['# / الرقم', 'Room / الغرفة', 'Patient / اسم المريض', 'Physician / الطبيب المعالج', 'Contract / التعاقد', 'مسئول التعاقد', 'Booking Date / تاريخ الحجز', 'VIP STATUS']
+ */
+export async function generateInsuredNonCashJpeg(
+  insuredPatients: Array<{
+    room: string;
+    name: string;
+    physician?: string;
+    contractor?: string;
+    date?: string;
+  }>,
+  dateLabel: string,
+  isVipFn?: (name: string) => boolean
+): Promise<{ buffer: Buffer; count: number }> {
+  const width = 1540;
+  const headerHeight = 180;
+  const tableHeaderHeight = 38;
+  const sectionHeight = 34;
+  const rowHeight = 32;
+
+  const cols = [
+    { label: '# / الرقم', width: 65 },
+    { label: 'Room / الغرفة', width: 135 },
+    { label: 'Patient / اسم المريض', width: 295 },
+    { label: 'Physician / الطبيب المعالج', width: 255 },
+    { label: 'Contract / التعاقد', width: 265 },
+    { label: 'مسئول التعاقد', width: 195 },
+    { label: 'Booking Date / تاريخ الحجز', width: 205 },
+    { label: 'VIP STATUS', width: 125 },
+  ];
+
+  const sorted = [...(insuredPatients || [])].sort((a, b) => {
+    const roomA = String(a.room || '').toUpperCase();
+    const roomB = String(b.room || '').toUpperCase();
+    const getRank = (str: string) => {
+      if (str.includes('PICU')) return 6;
+      if (str.includes('NICU')) return 5;
+      if (str.includes('CCU')) return 4;
+      if (str.includes('SICU')) return 3;
+      if (str.includes('VIP') || str.includes('VIP ISOLATION')) return 2;
+      if (str.includes('ICU')) return 1;
+      return 10;
+    };
+    const rankA = getRank(roomA);
+    const rankB = getRank(roomB);
+    if (rankA !== rankB) return rankA - rankB;
+    const numA = parseInt(roomA.match(/\d+/)?.[0] || '0', 10);
+    const numB = parseInt(roomB.match(/\d+/)?.[0] || '0', 10);
+    if (numA !== numB) return numA - numB;
+    return roomA.localeCompare(roomB);
+  });
+
+  const groupedItems: { groupName: string; items: typeof sorted }[] = [];
+  sorted.forEach((p) => {
+    const groupName = String(p.contractor || '').trim() || 'جهة أخرى / Other';
+    let existing = groupedItems.find((g) => g.groupName.toLowerCase() === groupName.toLowerCase());
+    if (!existing) {
+      existing = { groupName, items: [] };
+      groupedItems.push(existing);
+    }
+    existing.items.push(p);
+  });
+  groupedItems.sort((a, b) => a.groupName.localeCompare(b.groupName));
+
+  const companyColors = [
+    { badge: '#1565C0', row: '#EBF5FB' },
+    { badge: '#2E7D32', row: '#EBF5EB' },
+    { badge: '#3F889E', row: '#EBF2F5' },
+    { badge: '#5C5A7F', row: '#F1EFF5' },
+    { badge: '#EF6C00', row: '#FFF5EB' },
+    { badge: '#455A64', row: '#F5F7F8' },
+  ];
+
+  const totalTableHeight =
+    tableHeaderHeight +
+    groupedItems.length * sectionHeight +
+    Math.max(sorted.length, 1) * rowHeight +
+    30;
+
+  let tableSvgContent = `
+    <rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>
+    <rect y="0" width="${width}" height="${tableHeaderHeight}" fill="#0D47A1"/>
+  `;
+
+  let colX = 0;
+  cols.forEach((col, idx) => {
+    const hdrCellId = `cp_inshdr_${idx}`;
+    tableSvgContent += `
+      <clipPath id="${hdrCellId}"><rect x="${colX + 2}" y="0" width="${col.width - 4}" height="${tableHeaderHeight}"/></clipPath>
+      <rect x="${colX}" y="0" width="${col.width}" height="${tableHeaderHeight}" fill="#0D47A1" stroke="#B2B2B2" stroke-width="0.8"/>
+      <text clip-path="url(#${hdrCellId})" x="${colX + col.width / 2}" y="${tableHeaderHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(col.label)}</text>
+    `;
+    colX += col.width;
+  });
+
+  let currentY = tableHeaderHeight;
+  let serial = 1;
+
+  groupedItems.forEach((group, gIdx) => {
+    const rColors = companyColors[gIdx % companyColors.length];
+    const bannerLabel = `■  ${group.groupName} (${group.items.length})  ■`;
+
+    tableSvgContent += `
+      <rect x="0" y="${currentY}" width="${width}" height="${sectionHeight}" fill="${rColors.badge}" stroke="#FFFFFF" stroke-width="0.6"/>
+      <text x="${width / 2}" y="${currentY + sectionHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(bannerLabel)}</text>
+    `;
+    currentY += sectionHeight;
+
+    group.items.forEach((p) => {
+      const formattedDate = formatDateForSheet(p.date || '') || '-';
+      const responsibleOfficer = getResponsibleOfficer(p.contractor || '') || '-';
+      const cleanedContractor = cleanContractorForDisplay(p.contractor || '') || p.contractor || '-';
+      const isVip = Boolean(isVipFn && isVipFn(p.name));
+
+      const rowValues = [
+        String(serial++),
+        formatRoomForSheet(p.room) || p.room || '-',
+        p.name || '-',
+        p.physician || '-',
+        cleanedContractor,
+        responsibleOfficer,
+        formattedDate,
+        isVip ? 'VIP' : '',
+      ];
+
+      let cellX = 0;
+      rowValues.forEach((val, colIdx) => {
+        const colDef = cols[colIdx];
+        const cellId = `cp_ins_${serial}_${colIdx}`;
+        const maxChars = Math.max(Math.floor(colDef.width / 6.8), 6);
+        const displayVal = truncateText(val, maxChars);
+        const isBold = (colIdx >= 1 && colIdx <= 5) || (colIdx === 7 && isVip);
+        const textColor = colIdx === 7 && isVip ? '#D32F2F' : '#000000';
+
+        tableSvgContent += `
+          <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
+          <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${rColors.row}" stroke="#D2D7D9" stroke-width="0.8"/>
+          <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="${isBold ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
+        `;
+        cellX += colDef.width;
+      });
+      currentY += rowHeight;
+    });
+  });
+
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(`المرضى المؤمنين (غير النقديين) (${dateLabel})`, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: sorted.length };
+}

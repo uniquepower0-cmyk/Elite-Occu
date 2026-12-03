@@ -15,6 +15,7 @@ import {
 
 type CronReportItemKey =
   | 'combined_sheets'
+  | 'insured_non_cash'
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
@@ -93,6 +94,13 @@ const MANUAL_ITEMS: Array<{
     kindLabel: 'Images',
   },
   {
+    key: 'insured_non_cash',
+    label: 'Insured & Non-Cash Patients',
+    description: 'Active insured and contracted patients grouped by company.',
+    supportsDayMode: false,
+    kindLabel: 'Image',
+  },
+  {
     key: 'simple_or_list',
     label: 'Simple OR List',
     description: 'Operating room schedule image for the chosen day.',
@@ -151,6 +159,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const [selectedKeys, setSelectedKeys] = useState<Record<CronReportItemKey, boolean>>({
     combined_sheets: true,
+    insured_non_cash: true,
     simple_or_list: true,
     endoscopy_list: true,
     cathlab_list: true,
@@ -165,6 +174,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     cathlab_list: 'today',
     opd_schedule: 'today',
   });
+  const [combinedMode, setCombinedMode] = useState<'all' | 'occ_debts'>('all');
   const [triggeringLabel, setTriggeringLabel] = useState<string | null>(null);
   const [lastTriggerFeedback, setLastTriggerFeedback] = useState<{
     ok: boolean;
@@ -216,6 +226,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
   const setAllSelected = (val: boolean) => {
     setSelectedKeys({
       combined_sheets: val,
+      insured_non_cash: val,
       simple_or_list: val,
       endoscopy_list: val,
       cathlab_list: val,
@@ -237,8 +248,8 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const executeManualTrigger = async (
     payload:
-      | { preset: 'morning_9am' | 'night_1150pm' }
-      | { items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode }> },
+      | { preset: 'morning_9am' | 'night_1150pm' | 'vip_sbar_midnight' }
+      | { items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode; combinedSubset?: string[] }> },
     actionLabel: string
   ) => {
     setTriggeringLabel(actionLabel);
@@ -281,6 +292,9 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     const items = MANUAL_ITEMS.filter((it) => selectedKeys[it.key]).map((it) => ({
       key: it.key,
       dayMode: it.supportsDayMode ? (dayModes[it.key] || 'today') : 'today',
+      ...(it.key === 'combined_sheets' && combinedMode === 'occ_debts'
+        ? { combinedSubset: ['occupancy', 'debts'] }
+        : {}),
     }));
     if (items.length === 0) return;
     executeManualTrigger({ items }, `Sending ${items.length} selected...`);
@@ -544,6 +558,33 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
                     </p>
                   </div>
                 </button>
+
+                {item.key === 'combined_sheets' && (
+                  <div className="inline-flex rounded-md border border-slate-200 dark:border-[#1E3B33] overflow-hidden shrink-0 text-[12px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setCombinedMode('all')}
+                      className={`px-2.5 py-1 cursor-pointer transition-colors ${
+                        combinedMode === 'all'
+                          ? 'bg-brand-primary text-white dark:text-[#062019] font-semibold'
+                          : 'bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+                      }`}
+                    >
+                      All 6
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCombinedMode('occ_debts')}
+                      className={`px-2.5 py-1 cursor-pointer transition-colors ${
+                        combinedMode === 'occ_debts'
+                          ? 'bg-brand-primary text-white dark:text-[#062019] font-semibold'
+                          : 'bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+                      }`}
+                    >
+                      Occ &amp; Debts
+                    </button>
+                  </div>
+                )}
 
                 {item.supportsDayMode && (
                   <div className="inline-flex rounded-md border border-slate-200 dark:border-[#1E3B33] overflow-hidden shrink-0 text-[12px] font-medium">

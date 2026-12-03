@@ -3,12 +3,14 @@ import { formatArabicWeekdayAndDate } from '../procedureExcelGenerator.js';
 export type CronJobKey =
   | 'whatsapp_morning'
   | 'whatsapp_night'
+  | 'whatsapp_vip_sbar_midnight'
   | 'opd_purge'
   | 'daily_reset'
   | 'manual_whatsapp';
 
 export type CronReportItemKey =
   | 'combined_sheets'
+  | 'insured_non_cash'
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
@@ -19,9 +21,18 @@ export type CronReportItemKey =
 
 export type ReportDayMode = 'today' | 'tomorrow';
 
+export type CombinedSheetPart =
+  | 'occupancy'
+  | 'admissions'
+  | 'dialysis'
+  | 'discharges'
+  | 'debts'
+  | 'transfers';
+
 export interface SelectedReportItem {
   key: CronReportItemKey;
   dayMode?: ReportDayMode;
+  combinedSubset?: CombinedSheetPart[];
 }
 
 export interface CronRunItemOutcome {
@@ -64,6 +75,7 @@ const CACHE_TTL_MS = 30_000;
 
 export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
   combined_sheets: "Combined Mohanad's Sheets (All Images)",
+  insured_non_cash: 'Insured & Non-Cash Patients',
   simple_or_list: 'Simple OR List Sheet',
   endoscopy_list: 'Endoscopy List Sheet',
   cathlab_list: 'Cath Lab List Sheet',
@@ -75,13 +87,9 @@ export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
 
 export function buildMorning9amItems(): SelectedReportItem[] {
   return [
-    { key: 'combined_sheets', dayMode: 'today' },
+    { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
+    { key: 'insured_non_cash', dayMode: 'today' },
     { key: 'simple_or_list', dayMode: 'today' },
-    { key: 'endoscopy_list', dayMode: 'today' },
-    { key: 'cathlab_list', dayMode: 'today' },
-    { key: 'opd_schedule', dayMode: 'today' },
-    { key: 'empty_rooms_ascending', dayMode: 'today' },
-    { key: 'vip_cases_text', dayMode: 'today' },
     { key: 'vip_sbar_text', dayMode: 'today' },
   ];
 }
@@ -95,16 +103,110 @@ export function buildNight1150pmItems(): SelectedReportItem[] {
     { key: 'opd_schedule', dayMode: 'tomorrow' },
     { key: 'empty_rooms_ascending', dayMode: 'today' },
     { key: 'vip_cases_text', dayMode: 'today' },
-    { key: 'vip_sbar_text', dayMode: 'today' },
   ];
+}
+
+export function buildMidnight1230amVipSbarItems(): SelectedReportItem[] {
+  return [{ key: 'vip_sbar_text', dayMode: 'today' }];
 }
 
 export interface VipSbarEntryInput {
   patientName: string;
   room: string;
   physician?: string;
-  updatedDate?: string;
+  writtenBy?: string;
+  updatedDateTime?: string;
   sbarText: string;
+}
+
+/**
+ * Formats a date/time string (YYYY-MM-DD HH:MM[:SS], DD-MM-YYYY HH:MM, M/D/YY H:MM, etc.)
+ * into "DD/MM/YYYY hh:mm AM/PM" preserving time when present.
+ */
+export function formatDateTimeDisplay12h(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s || s === '-') return '';
+
+  const formatParts = (day: number, month: number, year: number, hour?: number, minute?: number): string => {
+    const fullYear = year < 100 ? 2000 + year : year;
+    const dd = String(day).padStart(2, '0');
+    const mm = String(month).padStart(2, '0');
+    if (hour === undefined || minute === undefined || isNaN(hour) || isNaN(minute)) {
+      return `${dd}/${mm}/${fullYear}`;
+    }
+    const period = hour >= 12 ? 'PM' : 'AM';
+    const h12 = hour % 12 === 0 ? 12 : hour % 12;
+    const hh = String(h12).padStart(2, '0');
+    const mi = String(minute).padStart(2, '0');
+    return `${dd}/${mm}/${fullYear} ${hh}:${mi} ${period}`;
+  };
+
+  // 1) ISO: YYYY-MM-DD[ T]HH:MM[:SS]
+  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::\d{2})?)?/);
+  if (isoMatch) {
+    return formatParts(
+      parseInt(isoMatch[3], 10),
+      parseInt(isoMatch[2], 10),
+      parseInt(isoMatch[1], 10),
+      isoMatch[4] !== undefined ? parseInt(isoMatch[4], 10) : undefined,
+      isoMatch[5] !== undefined ? parseInt(isoMatch[5], 10) : undefined
+    );
+  }
+
+  // 2) DD-MM-YYYY HH:MM or DD/MM/YYYY HH:MM
+  const dmyMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:\s+(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?)?/i);
+  if (dmyMatch) {
+    const first = parseInt(dmyMatch[1], 10);
+    const second = parseInt(dmyMatch[2], 10);
+    const yearRaw = parseInt(dmyMatch[3], 10);
+    // 2-digit year like "10/7/26 0:30" comes from PowerBI US M/D/YY format
+    const isUsShort = dmyMatch[3].length === 2 && first <= 12;
+    const day = isUsShort ? second : first;
+    const month = isUsShort ? first : second;
+    let hour = dmyMatch[4] !== undefined ? parseInt(dmyMatch[4], 10) : undefined;
+    const minute = dmyMatch[5] !== undefined ? parseInt(dmyMatch[5], 10) : undefined;
+    const ampm = dmyMatch[6]?.toUpperCase();
+    if (hour !== undefined && ampm) {
+      if (ampm === 'PM' && hour < 12) hour += 12;
+      if (ampm === 'AM' && hour === 12) hour = 0;
+    }
+    return formatParts(day, month, yearRaw, hour, minute);
+  }
+
+  return s;
+}
+
+/**
+ * Extracts the SBAR note author ("Written by") and date+time from colAI/notes
+ * (e.g. "Amr Mohamed Fawzy Mohamed - 2026-10-07 00:30:55 - Situation: ..."),
+ * falling back to colAG / creationDate with time preserved.
+ */
+export function extractSbarAuthorAndTimestamp(plan: any): {
+  writtenBy: string;
+  updatedDateTime: string;
+} {
+  const rawNotes = String(plan?.colAI || plan?.notes || '').trim();
+  let writtenBy = String(plan?.writtenBy || plan?.createdBy || '').trim();
+  let rawTimestamp = '';
+
+  const prefixMatch = rawNotes.match(
+    /^\s*([^-\r\n]+?)\s*-\s*(\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}(?::\d{2})?)\s*-/
+  );
+  if (prefixMatch) {
+    if (!writtenBy) {
+      writtenBy = prefixMatch[1].replace(/\s+/g, ' ').trim();
+    }
+    rawTimestamp = prefixMatch[2].trim();
+  }
+
+  if (!rawTimestamp) {
+    rawTimestamp = String(plan?.creationDate || plan?.updateDate || plan?.colAG || plan?.colAF || '').trim();
+  }
+
+  return {
+    writtenBy,
+    updatedDateTime: formatDateTimeDisplay12h(rawTimestamp),
+  };
 }
 
 /**
@@ -114,7 +216,7 @@ export interface VipSbarEntryInput {
  */
 export function formatVipSbarMessageChunks(
   entries: VipSbarEntryInput[],
-  dateLabel: string,
+  headerDateTimeLabel: string,
   maxChunkChars = 3500
 ): string[] {
   if (!Array.isArray(entries) || entries.length === 0) {
@@ -126,14 +228,17 @@ export function formatVipSbarMessageChunks(
     if (e.physician && e.physician !== '-') {
       lines.push(`Physician: ${e.physician}`);
     }
-    if (e.updatedDate && e.updatedDate !== '-') {
-      lines.push(`Updated: ${e.updatedDate}`);
+    if (e.writtenBy && e.writtenBy !== '-') {
+      lines.push(`Written by: ${e.writtenBy}`);
+    }
+    if (e.updatedDateTime && e.updatedDateTime !== '-') {
+      lines.push(`Updated: ${e.updatedDateTime}`);
     }
     lines.push(`SBAR: ${e.sbarText || 'خطة علاجية تحت المتابعة السريرية'}`);
     return lines.join('\n');
   });
 
-  const baseHeader = `*VIP Cases SBAR Medical Updates (${dateLabel})*`;
+  const baseHeader = `*VIP Cases SBAR Medical Updates (${headerDateTimeLabel})*`;
   const singleAttempt = `${baseHeader}\n\n${blocks.join('\n\n')}`;
   if (singleAttempt.length <= maxChunkChars) {
     return [singleAttempt];
@@ -160,7 +265,7 @@ export function formatVipSbarMessageChunks(
   const totalParts = rawChunks.length;
   return rawChunks.map(
     (partBlocks, i) =>
-      `*VIP Cases SBAR Medical Updates (${dateLabel}) - Part ${i + 1}/${totalParts}*\n\n${partBlocks.join('\n\n')}`
+      `*VIP Cases SBAR Medical Updates (${headerDateTimeLabel}) - Part ${i + 1}/${totalParts}*\n\n${partBlocks.join('\n\n')}`
   );
 }
 

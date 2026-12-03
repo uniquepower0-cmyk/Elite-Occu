@@ -5,6 +5,9 @@ import {
   buildEmptyProcedureWhatsAppNotice,
   buildMorning9amItems,
   buildNight1150pmItems,
+  buildMidnight1230amVipSbarItems,
+  extractSbarAuthorAndTimestamp,
+  formatDateTimeDisplay12h,
   formatVipSbarMessageChunks,
   isAuthorizedCronRequest,
   type CronRunRecord,
@@ -14,6 +17,7 @@ import {
   generateProcedureListJpeg,
   generateVacantRoomsAscendingJpeg,
   generateOpdScheduleJpeg,
+  generateInsuredNonCashJpeg,
 } from './services/sheetImageGenerator.js';
 
 describe('cronMonitorService', () => {
@@ -43,19 +47,14 @@ describe('cronMonitorService', () => {
     );
   });
 
-  it('configures 9:00 AM bundle as all same-day and 11:50 PM bundle with next-day OR/Endo/Cath/OPD', () => {
+  it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule', () => {
     const morning = buildMorning9amItems();
-    expect(morning.map((i) => i.key)).toEqual([
-      'combined_sheets',
-      'simple_or_list',
-      'endoscopy_list',
-      'cathlab_list',
-      'opd_schedule',
-      'empty_rooms_ascending',
-      'vip_cases_text',
-      'vip_sbar_text',
+    expect(morning).toEqual([
+      { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
+      { key: 'insured_non_cash', dayMode: 'today' },
+      { key: 'simple_or_list', dayMode: 'today' },
+      { key: 'vip_sbar_text', dayMode: 'today' },
     ]);
-    expect(morning.every((i) => i.dayMode === 'today')).toBe(true);
 
     const night = buildNight1150pmItems();
     const byKey = Object.fromEntries(night.map((i) => [i.key, i.dayMode]));
@@ -67,28 +66,48 @@ describe('cronMonitorService', () => {
       opd_schedule: 'tomorrow',
       empty_rooms_ascending: 'today',
       vip_cases_text: 'today',
-      vip_sbar_text: 'today',
     });
+
+    const midnight = buildMidnight1230amVipSbarItems();
+    expect(midnight).toEqual([{ key: 'vip_sbar_text', dayMode: 'today' }]);
   });
 
-  it('formats VIP SBAR text cleanly and chunks long lists without splitting a patient', () => {
+  it('extracts SBAR author and date+time from colAI/notes and falls back to colAG', () => {
+    const parsed = extractSbarAuthorAndTimestamp({
+      colAI: 'Eyad  Abo Elenean  Abdo  AbdelFattah - 2026-10-07 01:02:06 - Situation: Post-op',
+      colAG: '10/7/26 1:01',
+    });
+    expect(parsed.writtenBy).toBe('Eyad Abo Elenean Abdo AbdelFattah');
+    expect(parsed.updatedDateTime).toBe('07/10/2026 01:02 AM');
+
+    const fallback = extractSbarAuthorAndTimestamp({
+      colAG: '10/7/26 0:30',
+    });
+    expect(fallback.writtenBy).toBe('');
+    expect(fallback.updatedDateTime).toBe('07/10/2026 12:30 AM');
+    expect(formatDateTimeDisplay12h('2026-12-04 00:30:00')).toBe('04/12/2026 12:30 AM');
+  });
+
+  it('formats VIP SBAR text cleanly with Written by and date+time and chunks long lists', () => {
     const single = formatVipSbarMessageChunks(
       [
         {
           patientName: 'أحمد محمود',
           room: 'ICU VIP 2',
           physician: 'Dr. Tarek',
-          updatedDate: '03/12/2026',
+          writtenBy: 'Amr Mohamed Fawzy Mohamed',
+          updatedDateTime: '04/12/2026 12:30 AM',
           sbarText: 'Stable post-op',
         },
       ],
-      '2026-12-03'
+      '04/12/2026 12:30 AM'
     );
     expect(single).toHaveLength(1);
-    expect(single[0]).toContain('*VIP Cases SBAR Medical Updates (2026-12-03)*');
+    expect(single[0]).toContain('*VIP Cases SBAR Medical Updates (04/12/2026 12:30 AM)*');
     expect(single[0]).toContain('1- *أحمد محمود* | ICU VIP 2');
     expect(single[0]).toContain('Physician: Dr. Tarek');
-    expect(single[0]).toContain('Updated: 03/12/2026');
+    expect(single[0]).toContain('Written by: Amr Mohamed Fawzy Mohamed');
+    expect(single[0]).toContain('Updated: 04/12/2026 12:30 AM');
     expect(single[0]).toContain('SBAR: Stable post-op');
 
     const chunked = formatVipSbarMessageChunks(
@@ -265,6 +284,25 @@ describe('New Sheet JPEG Generators', () => {
         } as any,
       ],
       '2026-12-03'
+    );
+    expect(res.count).toBe(1);
+    expect(res.buffer[0]).toBe(0xff);
+    expect(res.buffer[1]).toBe(0xd8);
+  });
+
+  it('generates valid JPEG for Insured & Non-Cash Patients', async () => {
+    const res = await generateInsuredNonCashJpeg(
+      [
+        {
+          room: '306',
+          name: 'Mona Ibrahim',
+          physician: 'Dr. Khaled',
+          contractor: 'AXA Egypt',
+          date: '2026-12-03',
+        },
+      ],
+      '2026-12-03',
+      () => true
     );
     expect(res.count).toBe(1);
     expect(res.buffer[0]).toBe(0xff);
