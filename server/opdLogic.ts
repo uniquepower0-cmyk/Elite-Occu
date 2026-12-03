@@ -701,6 +701,67 @@ export async function addRefinedOPDScheduleSheet(
   }
 }
 
+export interface OPDScheduleGridDoctorCell {
+  shortAr: string;
+  note: string;
+  timeText: string;
+  nameColor: string;
+  noteColor: string;
+  timeColor: string;
+}
+
+export interface OPDScheduleGridGroup {
+  labelAr: string;
+  rows: OPDScheduleGridDoctorCell[][];
+}
+
+export function buildRefinedOPDScheduleGridData(
+  items: OPDClinicSession[],
+  opdDate: string
+): { titleText: string; totalClinics: number; groups: OPDScheduleGridGroup[] } {
+  const titleText = formatArabicOPDFullDateTitle(opdDate, items || []);
+  const validSessions = filterOPDSessions(items || []);
+  const groups: OPDScheduleGridGroup[] = [];
+  let totalClinics = 0;
+
+  for (const cfg of OPD_SPECIALTY_ROWS) {
+    const matched = validSessions
+      .filter(cfg.match)
+      .sort((a, b) => (parseTimeToMinutes(a.startTime) ?? 9999) - (parseTimeToMinutes(b.startTime) ?? 9999));
+
+    if (matched.length === 0) continue;
+    totalClinics += matched.length;
+
+    const chunkSize = cfg.maxPerRow || 7;
+    const rows: OPDScheduleGridDoctorCell[][] = [];
+    for (let i = 0; i < matched.length; i += chunkSize) {
+      const chunk = matched.slice(i, i + chunkSize);
+      rows.push(
+        chunk.map((s) => {
+          const shortAr = getShortArabicDoctorName(s);
+          const note = cfg.subNote ? cfg.subNote(s) : '';
+          const timeText = formatArabicShortTime(s.startTime, shortAr.includes('كامل البطاط'));
+          const isBlackText =
+            Number(s.maxOccupancy || 0) === 0 ||
+            String(s.supervisoryLevel || '').toLowerCase() === 'specialist';
+          return {
+            shortAr,
+            note,
+            timeText,
+            nameColor: isBlackText ? '#000000' : '#305496',
+            noteColor: note.includes('سنتر الرئيسي') ? '#305496' : '#C00000',
+            timeColor: '#D99600',
+          };
+        })
+      );
+    }
+
+    groups.push({ labelAr: cfg.labelAr, rows });
+  }
+
+  return { titleText, totalClinics, groups };
+}
+
 /**
  * Sheet 2: OPD Timeline (Grouped by Hospital Specialties, placeholders filtered, duplicates kept)
  */

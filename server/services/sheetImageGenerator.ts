@@ -6,6 +6,7 @@ import { isNameMatch, normalizeArabicName, isOperatingRoom, isOrXRoom, cleanRoom
 import { formatRoomForSheet, formatMrnForSheet } from '../columnResolver.js';
 import { buildProcedureHeaderTitle } from '../procedureExcelGenerator.js';
 import { dedupeProcedureCases, cleanProcedureOpName, parseProcedureTimeMinutes } from '../newFeedsLogic.js';
+import { buildRefinedOPDScheduleGridData, type OPDClinicSession } from '../opdLogic.js';
 
 if (process.env.VERCEL) {
   try { sharp.concurrency(2); } catch (_) {}
@@ -2018,4 +2019,102 @@ export async function generateVacantRoomsAscendingJpeg(
   const headerBuf = await createExcelHeaderBuffer(`الغرف الشاغرة بترتيب أرقام الغرف (${dateLabel})`, width, headerHeight);
   const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
   return { buffer, count: vacantRooms.length };
+}
+
+/**
+ * 10. Refined OPD Doctors Schedule Sheet (mirrors addRefinedOPDScheduleSheet / عيادات ايليت)
+ * 7 doctor slots right-to-left (cols 0..6, rightmost slot is 1st doctor) + rightmost specialty column.
+ */
+export async function generateOpdScheduleJpeg(
+  items: OPDClinicSession[],
+  opdDate: string
+): Promise<{ buffer: Buffer; count: number; titleText: string }> {
+  const grid = buildRefinedOPDScheduleGridData(items || [], opdDate);
+  const slotWidth = 175;
+  const specWidth = 225;
+  const width = slotWidth * 7 + specWidth; // 1450
+  const headerHeight = 180;
+  const rowHeight = 64;
+
+  const totalRows = Math.max(
+    grid.groups.reduce((sum, g) => sum + g.rows.length, 0),
+    1
+  );
+  const totalTableHeight = totalRows * rowHeight + 24;
+
+  let tableSvgContent = `<rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>`;
+  let currentY = 0;
+
+  grid.groups.forEach((group, gIdx) => {
+    const groupStartY = currentY;
+    const groupHeight = group.rows.length * rowHeight;
+
+    group.rows.forEach((rowCells, rIdx) => {
+      const y = currentY;
+      // Draw 7 doctor slot cells (left to right: idx 6..0 so rightmost slot is 1st doctor)
+      for (let col = 0; col < 7; col++) {
+        const x = col * slotWidth;
+        const docIdx = 6 - col;
+        const doc = rowCells[docIdx];
+        tableSvgContent += `<rect x="${x}" y="${y}" width="${slotWidth}" height="${rowHeight}" fill="#FFFFFF" stroke="#B2B2B2" stroke-width="0.9"/>`;
+
+        if (doc) {
+          const cellId = `cp_opd_${gIdx}_${rIdx}_${col}`;
+          const safeName = escapeXml(truncateText(doc.shortAr, 24));
+          const safeNote = doc.note ? escapeXml(truncateText(doc.note, 26)) : '';
+          const safeTime = escapeXml(truncateText(doc.timeText, 24));
+          const cx = x + slotWidth / 2;
+
+          if (safeNote) {
+            tableSvgContent += `
+              <clipPath id="${cellId}"><rect x="${x + 3}" y="${y + 2}" width="${slotWidth - 6}" height="${rowHeight - 4}"/></clipPath>
+              <g clip-path="url(#${cellId})">
+                <text x="${cx}" y="${y + 20}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="${doc.nameColor}" text-anchor="middle">${safeName}</text>
+                <text x="${cx}" y="${y + 37}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="10" font-weight="bold" fill="${doc.noteColor}" text-anchor="middle">${safeNote}</text>
+                <text x="${cx}" y="${y + 54}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11" font-weight="bold" fill="${doc.timeColor}" text-anchor="middle">${safeTime}</text>
+              </g>
+            `;
+          } else {
+            tableSvgContent += `
+              <clipPath id="${cellId}"><rect x="${x + 3}" y="${y + 2}" width="${slotWidth - 6}" height="${rowHeight - 4}"/></clipPath>
+              <g clip-path="url(#${cellId})">
+                <text x="${cx}" y="${y + 26}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="12" font-weight="bold" fill="${doc.nameColor}" text-anchor="middle">${safeName}</text>
+                <text x="${cx}" y="${y + 47}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="${doc.timeColor}" text-anchor="middle">${safeTime}</text>
+              </g>
+            `;
+          }
+        }
+      }
+      currentY += rowHeight;
+    });
+
+    // Rightmost merged specialty cell (#00FFCC background, matching Excel sheet)
+    const specX = slotWidth * 7;
+    const specClipId = `cp_opd_spec_${gIdx}`;
+    const specLines = String(group.labelAr || '').split('\n').filter(Boolean);
+    const specCenterX = specX + specWidth / 2;
+    const specMidY = groupStartY + groupHeight / 2;
+
+    tableSvgContent += `
+      <clipPath id="${specClipId}"><rect x="${specX + 4}" y="${groupStartY + 2}" width="${specWidth - 8}" height="${groupHeight - 4}"/></clipPath>
+      <rect x="${specX}" y="${groupStartY}" width="${specWidth}" height="${groupHeight}" fill="#00FFCC" stroke="#000000" stroke-width="1.4"/>
+    `;
+    if (specLines.length <= 1) {
+      tableSvgContent += `<text clip-path="url(#${specClipId})" x="${specCenterX}" y="${specMidY + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#000000" text-anchor="middle">${escapeXml(group.labelAr)}</text>`;
+    } else {
+      const lineStep = 18;
+      const startY = specMidY - ((specLines.length - 1) * lineStep) / 2 + 5;
+      specLines.forEach((line, lIdx) => {
+        tableSvgContent += `<text clip-path="url(#${specClipId})" x="${specCenterX}" y="${startY + lIdx * lineStep}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#000000" text-anchor="middle">${escapeXml(line)}</text>`;
+      });
+    }
+
+    // Thick separator border around each specialty group
+    tableSvgContent += `<rect x="0" y="${groupStartY}" width="${width}" height="${groupHeight}" fill="none" stroke="#000000" stroke-width="1.6"/>`;
+  });
+
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(grid.titleText, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: grid.totalClinics, titleText: grid.titleText };
 }

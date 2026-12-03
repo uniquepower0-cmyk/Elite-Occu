@@ -18,8 +18,10 @@ type CronReportItemKey =
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
+  | 'opd_schedule'
   | 'empty_rooms_ascending'
-  | 'vip_cases_text';
+  | 'vip_cases_text'
+  | 'vip_sbar_text';
 
 type ReportDayMode = 'today' | 'tomorrow';
 
@@ -112,6 +114,13 @@ const MANUAL_ITEMS: Array<{
     kindLabel: 'Image / Text',
   },
   {
+    key: 'opd_schedule',
+    label: 'OPD Schedule',
+    description: 'Refined OPD doctors schedule image for the chosen day.',
+    supportsDayMode: true,
+    kindLabel: 'Image',
+  },
+  {
     key: 'empty_rooms_ascending',
     label: 'Empty Rooms (Ascending by Floor & Room)',
     description: 'Current vacant rooms ordered by floor and room number.',
@@ -122,6 +131,13 @@ const MANUAL_ITEMS: Array<{
     key: 'vip_cases_text',
     label: 'Formatted VIP Cases',
     description: 'Current admitted VIP cases formatted as a WhatsApp text message.',
+    supportsDayMode: false,
+    kindLabel: 'Text',
+  },
+  {
+    key: 'vip_sbar_text',
+    label: 'VIP Cases SBAR Notes',
+    description: 'Current VIP medical SBAR handover notes sent as WhatsApp text.',
     supportsDayMode: false,
     kindLabel: 'Text',
   },
@@ -138,13 +154,16 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     simple_or_list: true,
     endoscopy_list: true,
     cathlab_list: true,
+    opd_schedule: true,
     empty_rooms_ascending: true,
     vip_cases_text: true,
+    vip_sbar_text: true,
   });
   const [dayModes, setDayModes] = useState<Record<string, ReportDayMode>>({
     simple_or_list: 'today',
     endoscopy_list: 'today',
     cathlab_list: 'today',
+    opd_schedule: 'today',
   });
   const [triggeringLabel, setTriggeringLabel] = useState<string | null>(null);
   const [lastTriggerFeedback, setLastTriggerFeedback] = useState<{
@@ -200,8 +219,10 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
       simple_or_list: val,
       endoscopy_list: val,
       cathlab_list: val,
+      opd_schedule: val,
       empty_rooms_ascending: val,
       vip_cases_text: val,
+      vip_sbar_text: val,
     });
   };
 
@@ -210,6 +231,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
       simple_or_list: mode,
       endoscopy_list: mode,
       cathlab_list: mode,
+      opd_schedule: mode,
     });
   };
 
@@ -447,7 +469,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
               Clear
             </button>
             <span className="text-slate-300 dark:text-[#274D43]">|</span>
-            <span className="text-slate-600 dark:text-[#9FB3AC]">OR / Endoscopy / Cath Lab day:</span>
+            <span className="text-slate-600 dark:text-[#9FB3AC]">OR / Endoscopy / Cath Lab / OPD day:</span>
             <button
               type="button"
               onClick={() => setProcedureDayModes('today')}

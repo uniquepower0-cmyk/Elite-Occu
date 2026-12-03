@@ -12,6 +12,7 @@ import {
   buildMorning9amItems,
   buildNight1150pmItems,
   buildEmptyProcedureWhatsAppNotice,
+  formatVipSbarMessageChunks,
   isAuthorizedCronRequest,
   REPORT_ITEM_LABELS,
   type CronJobKey,
@@ -20441,6 +20442,52 @@ async function executeScheduledWhatsAppReports(params: {
             note: `${procRes.count} case(s)`,
           });
         }
+      } else if (itemKey === 'opd_schedule') {
+        const loadedOpdRaw = opdListDate || cumulativeOPDList[0]?.opdDate || '';
+        const loadedOpdIso = normalizeToISODate(String(loadedOpdRaw).trim()) || String(loadedOpdRaw).trim();
+        if (!Array.isArray(cumulativeOPDList) || cumulativeOPDList.length === 0 || (loadedOpdIso && loadedOpdIso !== targetDate)) {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'skipped',
+            sentCount: 0,
+            note: loadedOpdIso && loadedOpdIso !== targetDate
+              ? `Loaded OPD is for ${loadedOpdIso}, not ${targetDate}`
+              : `No OPD schedule loaded for ${targetDate}`,
+          });
+          continue;
+        }
+        const opdRes = await sheetGen.generateOpdScheduleJpeg(cumulativeOPDList, targetDate);
+        if (opdRes.count > 0) {
+          batchEntries.push({
+            kind: 'image',
+            itemKey,
+            fileBuffer: opdRes.buffer,
+            fileName: `OPD_Schedule_${targetDate}.jpg`,
+            caption: `${opdRes.titleText}\nإجمالي العيادات: ${opdRes.count}`,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'sent',
+            sentCount: 1,
+            note: `${opdRes.count} clinic(s)`,
+          });
+        } else {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'skipped',
+            sentCount: 0,
+            note: `No active OPD clinics for ${targetDate}`,
+          });
+        }
       } else if (itemKey === 'empty_rooms_ascending') {
         const ds = await getOccDs();
         if (!ds.hospitalData || ds.hospitalData.length === 0) {
@@ -20504,6 +20551,72 @@ async function executeScheduledWhatsAppReports(params: {
           status: 'sent',
           sentCount: 1,
           note: `${vipRes.count} VIP case(s)`,
+        });
+      } else if (itemKey === 'vip_sbar_text') {
+        await ensureVipCasesLoaded();
+        const rawPlans = Array.isArray(cumulativeMedicalPlans) ? cumulativeMedicalPlans : [];
+        const vipPlans = rawPlans
+          .filter((p: any) => p && isPatientVip(p.colD))
+          .sort((a: any, b: any) => {
+            const roomA = String(a.colB || '').toUpperCase();
+            const roomB = String(b.colB || '').toUpperCase();
+            const getRank = (str: string) => {
+              if (str.includes('PICU')) return 6;
+              if (str.includes('NICU')) return 5;
+              if (str.includes('CCU')) return 4;
+              if (str.includes('SICU')) return 3;
+              if (str.includes('VIP') || str.includes('VIP ISOLATION')) return 2;
+              if (str.includes('ICU')) return 1;
+              return 10;
+            };
+            const rankA = getRank(roomA);
+            const rankB = getRank(roomB);
+            if (rankA !== rankB) return rankA - rankB;
+            const numA = parseInt(roomA.match(/\d+/)?.[0] || '0', 10);
+            const numB = parseInt(roomB.match(/\d+/)?.[0] || '0', 10);
+            if (numA !== numB) return numA - numB;
+            return roomA.localeCompare(roomB);
+          });
+
+        if (vipPlans.length === 0) {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode: 'today',
+            targetDate: cairoToday,
+            status: 'skipped',
+            sentCount: 0,
+            note: 'No VIP SBAR cases found',
+          });
+          continue;
+        }
+
+        const sbarEntries = vipPlans.map((p: any) => ({
+          patientName: String(p.colD || '').trim(),
+          room: formatRoomForSheet(p.colB) || String(p.colB || '-').trim(),
+          physician: String(p.colW || '').trim(),
+          updatedDate: formatDateForSheet(p.updateDate || p.colAG || p.colAF || '') || '',
+          sbarText: String(
+            p.colAH || p.colAI || p.planText || p.notes || p.handover || p.progressNotes || p.colI || 'خطة علاجية تحت المتابعة السريرية'
+          ).trim(),
+        }));
+
+        const chunks = formatVipSbarMessageChunks(sbarEntries, cairoToday);
+        for (const chunk of chunks) {
+          batchEntries.push({
+            kind: 'text',
+            itemKey,
+            message: chunk,
+          });
+        }
+        outcomes.push({
+          key: itemKey,
+          label: itemLabel,
+          dayMode: 'today',
+          targetDate: cairoToday,
+          status: 'sent',
+          sentCount: chunks.length,
+          note: `${vipPlans.length} VIP SBAR case(s)${chunks.length > 1 ? ` (${chunks.length} parts)` : ''}`,
         });
       }
     } catch (itemErr: any) {
@@ -20713,8 +20826,10 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
       'simple_or_list',
       'endoscopy_list',
       'cathlab_list',
+      'opd_schedule',
       'empty_rooms_ascending',
       'vip_cases_text',
+      'vip_sbar_text',
     ]);
 
     let items: SelectedReportItem[] = [];

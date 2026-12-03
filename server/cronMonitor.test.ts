@@ -5,6 +5,7 @@ import {
   buildEmptyProcedureWhatsAppNotice,
   buildMorning9amItems,
   buildNight1150pmItems,
+  formatVipSbarMessageChunks,
   isAuthorizedCronRequest,
   type CronRunRecord,
 } from './services/cronMonitorService.js';
@@ -12,6 +13,7 @@ import {
   generateSimpleOrListJpeg,
   generateProcedureListJpeg,
   generateVacantRoomsAscendingJpeg,
+  generateOpdScheduleJpeg,
 } from './services/sheetImageGenerator.js';
 
 describe('cronMonitorService', () => {
@@ -41,15 +43,17 @@ describe('cronMonitorService', () => {
     );
   });
 
-  it('configures 9:00 AM bundle as all same-day and 11:50 PM bundle with next-day OR/Endo/Cath', () => {
+  it('configures 9:00 AM bundle as all same-day and 11:50 PM bundle with next-day OR/Endo/Cath/OPD', () => {
     const morning = buildMorning9amItems();
     expect(morning.map((i) => i.key)).toEqual([
       'combined_sheets',
       'simple_or_list',
       'endoscopy_list',
       'cathlab_list',
+      'opd_schedule',
       'empty_rooms_ascending',
       'vip_cases_text',
+      'vip_sbar_text',
     ]);
     expect(morning.every((i) => i.dayMode === 'today')).toBe(true);
 
@@ -60,9 +64,44 @@ describe('cronMonitorService', () => {
       simple_or_list: 'tomorrow',
       endoscopy_list: 'tomorrow',
       cathlab_list: 'tomorrow',
+      opd_schedule: 'tomorrow',
       empty_rooms_ascending: 'today',
       vip_cases_text: 'today',
+      vip_sbar_text: 'today',
     });
+  });
+
+  it('formats VIP SBAR text cleanly and chunks long lists without splitting a patient', () => {
+    const single = formatVipSbarMessageChunks(
+      [
+        {
+          patientName: 'أحمد محمود',
+          room: 'ICU VIP 2',
+          physician: 'Dr. Tarek',
+          updatedDate: '03/12/2026',
+          sbarText: 'Stable post-op',
+        },
+      ],
+      '2026-12-03'
+    );
+    expect(single).toHaveLength(1);
+    expect(single[0]).toContain('*VIP Cases SBAR Medical Updates (2026-12-03)*');
+    expect(single[0]).toContain('1- *أحمد محمود* | ICU VIP 2');
+    expect(single[0]).toContain('Physician: Dr. Tarek');
+    expect(single[0]).toContain('Updated: 03/12/2026');
+    expect(single[0]).toContain('SBAR: Stable post-op');
+
+    const chunked = formatVipSbarMessageChunks(
+      [
+        { patientName: 'Patient 1', room: '301', sbarText: 'A'.repeat(120) },
+        { patientName: 'Patient 2', room: '302', sbarText: 'B'.repeat(120) },
+      ],
+      '2026-12-03',
+      220
+    );
+    expect(chunked.length).toBe(2);
+    expect(chunked[0]).toContain('Part 1/2');
+    expect(chunked[1]).toContain('Part 2/2');
   });
 
   it('validates CRON_SECRET via Bearer token, x-cron-secret header, or query secret', () => {
@@ -202,6 +241,32 @@ describe('New Sheet JPEG Generators', () => {
       () => 'Single Room'
     );
     expect(res.count).toBeGreaterThan(0);
+    expect(res.buffer[0]).toBe(0xff);
+    expect(res.buffer[1]).toBe(0xd8);
+  });
+
+  it('generates valid JPEG for OPD Schedule', async () => {
+    const res = await generateOpdScheduleJpeg(
+      [
+        {
+          id: 'opd-1',
+          opdDate: '2026-12-03',
+          dayName: 'Thursday',
+          specialty: 'Cardiology',
+          doctorNameEn: 'Dr. Tarek Hassan',
+          doctorNameAr: 'د. طارق حسن',
+          startTime: '10:00 AM',
+          endTime: '02:00 PM',
+          startMinutes: 600,
+          endMinutes: 840,
+          supervisoryLevel: 'Consultant',
+          maxOccupancy: 20,
+          clinicLocation: 'Main Center',
+        } as any,
+      ],
+      '2026-12-03'
+    );
+    expect(res.count).toBe(1);
     expect(res.buffer[0]).toBe(0xff);
     expect(res.buffer[1]).toBe(0xd8);
   });

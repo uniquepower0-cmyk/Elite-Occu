@@ -12,8 +12,10 @@ export type CronReportItemKey =
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
+  | 'opd_schedule'
   | 'empty_rooms_ascending'
-  | 'vip_cases_text';
+  | 'vip_cases_text'
+  | 'vip_sbar_text';
 
 export type ReportDayMode = 'today' | 'tomorrow';
 
@@ -65,8 +67,10 @@ export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
   simple_or_list: 'Simple OR List Sheet',
   endoscopy_list: 'Endoscopy List Sheet',
   cathlab_list: 'Cath Lab List Sheet',
+  opd_schedule: 'OPD Schedule Sheet',
   empty_rooms_ascending: 'Empty Rooms (Ascending by Floor & Room)',
   vip_cases_text: 'Formatted VIP Cases (Text)',
+  vip_sbar_text: 'VIP Cases SBAR Notes (Text)',
 };
 
 export function buildMorning9amItems(): SelectedReportItem[] {
@@ -75,8 +79,10 @@ export function buildMorning9amItems(): SelectedReportItem[] {
     { key: 'simple_or_list', dayMode: 'today' },
     { key: 'endoscopy_list', dayMode: 'today' },
     { key: 'cathlab_list', dayMode: 'today' },
+    { key: 'opd_schedule', dayMode: 'today' },
     { key: 'empty_rooms_ascending', dayMode: 'today' },
     { key: 'vip_cases_text', dayMode: 'today' },
+    { key: 'vip_sbar_text', dayMode: 'today' },
   ];
 }
 
@@ -86,9 +92,76 @@ export function buildNight1150pmItems(): SelectedReportItem[] {
     { key: 'simple_or_list', dayMode: 'tomorrow' },
     { key: 'endoscopy_list', dayMode: 'tomorrow' },
     { key: 'cathlab_list', dayMode: 'tomorrow' },
+    { key: 'opd_schedule', dayMode: 'tomorrow' },
     { key: 'empty_rooms_ascending', dayMode: 'today' },
     { key: 'vip_cases_text', dayMode: 'today' },
+    { key: 'vip_sbar_text', dayMode: 'today' },
   ];
+}
+
+export interface VipSbarEntryInput {
+  patientName: string;
+  room: string;
+  physician?: string;
+  updatedDate?: string;
+  sbarText: string;
+}
+
+/**
+ * Formats matched VIP SBAR medical updates into emoji-free WhatsApp text message(s).
+ * Splits cleanly between patients if total length exceeds maxChunkChars so Green API
+ * never truncates long clinical handover notes.
+ */
+export function formatVipSbarMessageChunks(
+  entries: VipSbarEntryInput[],
+  dateLabel: string,
+  maxChunkChars = 3500
+): string[] {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return [];
+  }
+
+  const blocks = entries.map((e, idx) => {
+    const lines = [`${idx + 1}- *${e.patientName}* | ${e.room}`];
+    if (e.physician && e.physician !== '-') {
+      lines.push(`Physician: ${e.physician}`);
+    }
+    if (e.updatedDate && e.updatedDate !== '-') {
+      lines.push(`Updated: ${e.updatedDate}`);
+    }
+    lines.push(`SBAR: ${e.sbarText || 'خطة علاجية تحت المتابعة السريرية'}`);
+    return lines.join('\n');
+  });
+
+  const baseHeader = `*VIP Cases SBAR Medical Updates (${dateLabel})*`;
+  const singleAttempt = `${baseHeader}\n\n${blocks.join('\n\n')}`;
+  if (singleAttempt.length <= maxChunkChars) {
+    return [singleAttempt];
+  }
+
+  const rawChunks: string[][] = [];
+  let current: string[] = [];
+  let currentLen = baseHeader.length + 18;
+
+  for (const block of blocks) {
+    if (current.length > 0 && currentLen + block.length + 2 > maxChunkChars) {
+      rawChunks.push(current);
+      current = [block];
+      currentLen = baseHeader.length + 18 + block.length;
+    } else {
+      current.push(block);
+      currentLen += block.length + 2;
+    }
+  }
+  if (current.length > 0) {
+    rawChunks.push(current);
+  }
+
+  const totalParts = rawChunks.length;
+  return rawChunks.map(
+    (partBlocks, i) =>
+      `*VIP Cases SBAR Medical Updates (${dateLabel}) - Part ${i + 1}/${totalParts}*\n\n${partBlocks.join('\n\n')}`
+  );
 }
 
 /**
