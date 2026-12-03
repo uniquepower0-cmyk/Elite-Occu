@@ -7,6 +7,18 @@ import type ExcelJS from 'exceljs';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import { greenApiService } from './server/services/greenApiService.js';
+import {
+  CronMonitorHistoryStore,
+  buildMorning9amItems,
+  buildNight1150pmItems,
+  buildEmptyProcedureWhatsAppNotice,
+  isAuthorizedCronRequest,
+  REPORT_ITEM_LABELS,
+  type CronJobKey,
+  type CronReportItemKey,
+  type CronRunItemOutcome,
+  type SelectedReportItem,
+} from './server/services/cronMonitorService.js';
 import { telegramBotService, type TelegramBotHandlers } from './server/services/telegramBotService.js';
 import { nemotronAgentService } from './server/services/nemotronAgentService.js';
 import {
@@ -64,6 +76,7 @@ import {
   isPrimaryNodeHealthy,
 } from './server/vipDischargeNotifier.js';
 import {
+  addIsoDays,
   evaluateOpdAutoPurge,
   getActiveProcedureTargetDate,
   rolloverProcedureFeed,
@@ -9002,32 +9015,30 @@ app.get('/api/vip-cases', async (req, res) => {
   res.json({ text: vipCasesText });
 });
 
-app.all('/api/vip-cases/formatted', async (req, res) => {
+async function buildFormattedVipCasesText(
+  overrideText?: string,
+  reqDate?: string | null
+): Promise<{ text: string; count: number; error?: string }> {
   await ensureVipCasesLoaded();
-  const currentText = (req.body && typeof req.body.text === 'string') ? req.body.text : vipCasesText;
+  const currentText = typeof overrideText === 'string' ? overrideText : vipCasesText;
   if (!currentText) {
-    return res.json({ text: "*Admitted VIP Cases as of " + new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Cairo' }) + "*\n(No VIP cases in the text box)" });
+    return {
+      text: "*Admitted VIP Cases as of " + new Date().toLocaleDateString('en-GB', { timeZone: 'Africa/Cairo' }) + "*\n(No VIP cases in the text box)",
+      count: 0,
+    };
   }
 
   function isPatientVipCustom(patientName: string, text: string): boolean {
     if (!patientName || !text) return false;
-    
     const pWords = getNormalizedWords(patientName);
     if (pWords.length < 2) return false;
-
     const vipNamesList = extractVipNames(text);
-
     for (const name of vipNamesList) {
       const nWords = getNormalizedWords(name);
       if (nWords.length < 2) continue;
-
-      // First name must match (after normalization and stripping)
       if (pWords[0] !== nWords[0]) continue;
-
       const shorterLen = Math.min(pWords.length, nWords.length);
       const lcsLen = getLcsLength(pWords, nWords);
-
-      // Exact sequential subsequence match: the shorter name's words must fully match with order preserved
       if (lcsLen === shorterLen && lcsLen >= 2) {
         return true;
       }
@@ -9040,13 +9051,13 @@ app.all('/api/vip-cases/formatted', async (req, res) => {
   }
   let targetHospitalData = hospitalData;
   if (!targetHospitalData || targetHospitalData.length === 0) {
-    const resolved = await resolveOccupancyDataset(req.body?.date || (req.query?.date as string));
+    const resolved = await resolveOccupancyDataset(reqDate || undefined);
     if (resolved && resolved.hospitalData && resolved.hospitalData.length > 0) {
       targetHospitalData = resolved.hospitalData;
     }
   }
   if (!targetHospitalData || targetHospitalData.length === 0) {
-    return res.status(400).json({ error: "Please upload data first." });
+    return { text: '', count: 0, error: 'Please upload data first.' };
   }
 
   const dataRows = getOccupancyRows(targetHospitalData).slice(3);
@@ -9057,7 +9068,7 @@ app.all('/api/vip-cases/formatted', async (req, res) => {
     const room = String(row[0] || "").trim();
     const name = String(row[1] || "").trim();
     if (!room || !name) continue;
-    
+
     const rowAsString = row.join(" ").toLowerCase();
     const isHeader = room.toLowerCase() === "bed" || room.toLowerCase() === "room" || room === "الغرفة" || name.toLowerCase() === "patient" || name === "المريض";
     const isOR = isOperatingRoom(room);
@@ -9075,7 +9086,6 @@ app.all('/api/vip-cases/formatted', async (req, res) => {
     }
   }
 
-  // Sort VIP cases according to their presence in the occupancy sheets
   detectedVips.sort((a, b) => {
     const roomA = a.room.toUpperCase();
     const roomB = b.room.toUpperCase();
@@ -9112,8 +9122,17 @@ app.all('/api/vip-cases/formatted', async (req, res) => {
     });
   }
 
-  const text = outputLines.join("\n");
-  res.json({ text });
+  return { text: outputLines.join("\n"), count: detectedVips.length };
+}
+
+app.all('/api/vip-cases/formatted', async (req, res) => {
+  const overrideText = (req.body && typeof req.body.text === 'string') ? req.body.text : undefined;
+  const reqDate = (req.body?.date || (req.query?.date as string)) || null;
+  const result = await buildFormattedVipCasesText(overrideText, reqDate);
+  if (result.error) {
+    return res.status(400).json({ error: result.error });
+  }
+  res.json({ text: result.text });
 });
 
 app.post('/api/vip-cases', async (req, res) => {
@@ -10683,6 +10702,7 @@ if (!IS_VERCEL) {
 
 // Webhook endpoint for external schedulers (Vercel Cron, GitHub Actions, cloud crons)
 app.all('/api/cron/opd-purge', async (req, res) => {
+  const startedAtMs = Date.now();
   const cairo = getCairoDateTime();
   const nodeLabel = resolveDeploymentNodeLabel();
   const force = req.query.force === '1' || req.query.force === 'true';
@@ -10705,6 +10725,21 @@ app.all('/api/cron/opd-purge', async (req, res) => {
       await loadData();
     }
     const result = await checkOpdAutoPurge({ force });
+    await cronMonitorHistoryStore.recordRun({
+      id: `opd_purge_${Date.now()}`,
+      jobKey: 'opd_purge',
+      label: 'OPD Auto-Purge (9:59 PM)',
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'external_cron',
+      triggeredBy: 'cron',
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs: Date.now() - startedAtMs,
+      status: (result as any)?.purged ? 'success' : 'skipped',
+      sentImages: 0,
+      sentTexts: 0,
+      skippedCount: (result as any)?.purged ? 0 : 1,
+      summary: (result as any)?.purged ? `OPD purged for ${cairo.dateStr}` : `OPD purge skipped (${(result as any)?.reason || 'already done'})`,
+    });
     res.json({
       success: true,
       node: nodeLabel,
@@ -10714,11 +10749,28 @@ app.all('/api/cron/opd-purge', async (req, res) => {
     });
   } catch (cronErr: any) {
     console.error('[Cron Webhook] Error executing OPD auto-purge webhook:', cronErr);
+    await cronMonitorHistoryStore.recordRun({
+      id: `opd_purge_${Date.now()}`,
+      jobKey: 'opd_purge',
+      label: 'OPD Auto-Purge (9:59 PM)',
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'external_cron',
+      triggeredBy: 'cron',
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs: Date.now() - startedAtMs,
+      status: 'error',
+      sentImages: 0,
+      sentTexts: 0,
+      skippedCount: 0,
+      summary: 'OPD auto-purge failed',
+      errors: [cronErr?.message || String(cronErr)],
+    });
     res.status(500).json({ error: cronErr?.message || 'Failed to execute OPD auto-purge' });
   }
 });
 
 app.all('/api/cron/daily-reset', async (req, res) => {
+  const startedAtMs = Date.now();
   const cairo = getCairoDateTime();
   const nodeLabel = resolveDeploymentNodeLabel();
   const force = req.query.force === '1' || req.query.force === 'true';
@@ -10755,6 +10807,21 @@ app.all('/api/cron/daily-reset', async (req, res) => {
       console.warn('[Cron Webhook] Non-fatal VIP pre-rollover sweep notice:', vipPreErr);
     }
     const success = await performDailyRollover(targetDate);
+    await cronMonitorHistoryStore.recordRun({
+      id: `daily_reset_${Date.now()}`,
+      jobKey: 'daily_reset',
+      label: 'Daily Rollover & Reset (11:55 PM)',
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'external_cron',
+      triggeredBy: 'cron',
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs: Date.now() - startedAtMs,
+      status: success ? 'success' : 'skipped',
+      sentImages: 0,
+      sentTexts: 0,
+      skippedCount: success ? 0 : 1,
+      summary: success ? `Daily rollover completed for ${targetDate}` : `Daily rollover skipped for ${targetDate}`,
+    });
     res.json({
       success: true,
       node: nodeLabel,
@@ -10765,6 +10832,22 @@ app.all('/api/cron/daily-reset', async (req, res) => {
     });
   } catch (cronErr: any) {
     console.error('[Cron Webhook] Error executing daily reset webhook:', cronErr);
+    await cronMonitorHistoryStore.recordRun({
+      id: `daily_reset_${Date.now()}`,
+      jobKey: 'daily_reset',
+      label: 'Daily Rollover & Reset (11:55 PM)',
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'external_cron',
+      triggeredBy: 'cron',
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs: Date.now() - startedAtMs,
+      status: 'error',
+      sentImages: 0,
+      sentTexts: 0,
+      skippedCount: 0,
+      summary: 'Daily reset failed',
+      errors: [cronErr?.message || String(cronErr)],
+    });
     res.status(500).json({ error: cronErr?.message || 'Failed to execute daily reset' });
   }
 });
@@ -20002,13 +20085,676 @@ async function addSpecialtyOccupancySheet(
   ];
 }
 
-// --- SYNC SUPERVISOR & MAINTENANCE API ROUTES ---
+// --- SYNC SUPERVISOR, CRON MONITOR & MAINTENANCE API ROUTES ---
 const syncSupervisor = new SyncSupervisor(supabaseAdmin);
+const cronMonitorHistoryStore = new CronMonitorHistoryStore(supabaseAdmin);
 
 function isMaintenanceAdmin(req: any): boolean {
   const email = String(req.headers['x-user-email'] || req.body?.email || req.query?.email || '').trim().toLowerCase();
   return email === 'mohanad.md07@gmail.com';
 }
+
+async function executeScheduledWhatsAppReports(params: {
+  jobKey: CronJobKey;
+  label: string;
+  items: SelectedReportItem[];
+  triggerSource: 'cron_job_org' | 'vercel_cron' | 'manual_ui' | 'external_cron';
+  triggeredBy: string;
+  force?: boolean;
+}): Promise<{
+  statusCode: number;
+  success: boolean;
+  skipped?: boolean;
+  reason?: string;
+  sentImages: number;
+  sentTexts: number;
+  durationMs: number;
+  cairoTime: string;
+  items: CronRunItemOutcome[];
+  errors: string[];
+}> {
+  const startedAtMs = Date.now();
+  const cairo = getCairoDateTime();
+  const cairoToday = cairo.dateStr;
+  const tomorrowDateStr = addIsoDays(cairoToday, 1);
+  const isScheduledAuto = params.jobKey === 'whatsapp_morning' || params.jobKey === 'whatsapp_night';
+
+  if (isScheduledAuto && !params.force) {
+    const alreadyRan = await cronMonitorHistoryStore.hasAutoRunForDate(params.jobKey, cairoToday);
+    if (alreadyRan) {
+      return {
+        statusCode: 200,
+        success: true,
+        skipped: true,
+        reason: 'already_ran_today',
+        sentImages: 0,
+        sentTexts: 0,
+        durationMs: Date.now() - startedAtMs,
+        cairoTime: cairo.fullStr,
+        items: [],
+        errors: [],
+      };
+    }
+  }
+
+  if (!greenApiService.isConfigured()) {
+    const errMsg = 'Green API is not configured (missing GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, or GREEN_API_GROUP_IDS).';
+    await cronMonitorHistoryStore.recordRun({
+      id: `${params.jobKey}_${Date.now()}`,
+      jobKey: params.jobKey,
+      label: params.label,
+      triggerSource: params.triggerSource,
+      triggeredBy: params.triggeredBy,
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs: Date.now() - startedAtMs,
+      status: 'error',
+      sentImages: 0,
+      sentTexts: 0,
+      skippedCount: 0,
+      summary: errMsg,
+      errors: [errMsg],
+    });
+    return {
+      statusCode: 400,
+      success: false,
+      sentImages: 0,
+      sentTexts: 0,
+      durationMs: Date.now() - startedAtMs,
+      cairoTime: cairo.fullStr,
+      items: [],
+      errors: [errMsg],
+    };
+  }
+
+  // Single hydration for the entire batch to minimize Supabase egress & Vercel compute
+  if (!isServerHydrated || !hospitalData || hospitalData.length === 0) {
+    await loadData();
+  }
+
+  const sheetGen = await getSheetGen();
+  const batchEntries: Array<
+    | { kind: 'image'; itemKey: string; fileBuffer: Buffer; fileName: string; caption?: string; mimeType?: string }
+    | { kind: 'text'; itemKey: string; message: string }
+  > = [];
+  const outcomes: CronRunItemOutcome[] = [];
+  const errors: string[] = [];
+
+  // Lazy-resolved occupancy dataset shared by combined_sheets & empty_rooms_ascending
+  let occDsCache: Awaited<ReturnType<typeof resolveOccupancyDataset>> | null = null;
+  const getOccDs = async () => {
+    if (!occDsCache) {
+      occDsCache = await resolveOccupancyDataset(null);
+    }
+    return occDsCache;
+  };
+
+  for (const spec of params.items) {
+    const itemKey = spec.key;
+    const itemLabel = REPORT_ITEM_LABELS[itemKey] || itemKey;
+    const dayMode = spec.dayMode || 'today';
+    const targetDate = dayMode === 'tomorrow' ? tomorrowDateStr : cairoToday;
+
+    try {
+      if (itemKey === 'combined_sheets') {
+        const ds = await getOccDs();
+        if (!ds.hospitalData || ds.hospitalData.length === 0) {
+          outcomes.push({ key: itemKey, label: itemLabel, dayMode: 'today', targetDate: cairoToday, status: 'skipped', sentCount: 0, note: 'No occupancy data available' });
+          continue;
+        }
+        const activePatients = extractRawPatientsFromRows(ds.hospitalData);
+        const cleanDischarged = (ds.cumulativeDischarged || []).filter(discPt => {
+          if (isCompanionDischargedEntry(discPt)) return false;
+          const isStillPresent = activePatients.some(activePt =>
+            isPatientMatch(discPt, activePt) || isNameMatch(discPt.name, activePt.name)
+          );
+          if (isStillPresent) return false;
+          const dischargeDateVal = discPt.dischargeDate || discPt.date;
+          if (dischargeDateVal && !isToday(dischargeDateVal, cairoToday)) return false;
+          return true;
+        });
+        const uniqueCleanDischarged: any[] = [];
+        cleanDischarged.forEach(p => {
+          if (!uniqueCleanDischarged.some(existing => isPatientMatch(existing, p) || isNameMatch(existing.name, p.name))) {
+            uniqueCleanDischarged.push(p);
+          }
+        });
+        const todayEntries = (ds.cumulativeEntries || []).filter(
+          entryPt => isToday(entryPt.date) || isToday((entryPt.date || '').split(' ')[0])
+        );
+        const uniqueTodayEntries: any[] = [];
+        todayEntries.forEach(p => {
+          if (!uniqueTodayEntries.some(existing => isPatientMatch(existing, p))) {
+            uniqueTodayEntries.push(p);
+          }
+        });
+
+        const occupancyRows = getOccupancyRows(ds.hospitalData);
+        const dateLabel = ds.dateLabel || cairoToday;
+        const mrnLookups = sheetGen.buildMrnLookup(ds.hospitalData, [
+          uniqueTodayEntries,
+          uniqueCleanDischarged,
+          ds.cumulativeDialysis || [],
+          ds.cumulativeTransfers || [],
+          Object.values(patientRoomRegistry || {}),
+        ]);
+
+        let queuedForCombined = 0;
+        if (occupancyRows && occupancyRows.length > 0) {
+          const occRes = await sheetGen.generateOccupancyJpeg(occupancyRows, dateLabel, isPatientVip, ds.cumulativeDialysis || [], mrnLookups);
+          if (occRes.count > 0) {
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: occRes.buffer,
+              fileName: '01_Occupancy.jpg',
+              caption: `📊 تقرير الإشغال العام (${dateLabel})\nالمستشفى: Elite Hospital\nإجمالي الحالات: ${occRes.count}`,
+            });
+            queuedForCombined++;
+          }
+        }
+        if (uniqueTodayEntries.length > 0) {
+          const entriesRes = await sheetGen.generateEntriesJpeg(uniqueTodayEntries, dateLabel, mrnLookups, ds.cumulativeDialysis || []);
+          if (entriesRes.count > 0) {
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: entriesRes.buffer,
+              fileName: '02_Admissions.jpg',
+              caption: `📥 حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`,
+            });
+            queuedForCombined++;
+          }
+        }
+        if (ds.cumulativeDialysis && ds.cumulativeDialysis.length > 0) {
+          const diaRes = await sheetGen.generateDialysisJpeg(ds.cumulativeDialysis, dateLabel, mrnLookups);
+          if (diaRes.count > 0) {
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: diaRes.buffer,
+              fileName: '03_Dialysis.jpg',
+              caption: `🩺 مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`,
+            });
+            queuedForCombined++;
+          }
+        }
+        if (uniqueCleanDischarged.length > 0) {
+          const exitRes = await sheetGen.generateExitJpeg(uniqueCleanDischarged, dateLabel, mrnLookups, ds.cumulativeDialysis || [], isPatientVip);
+          if (exitRes.count > 0) {
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: exitRes.buffer,
+              fileName: '04_Discharges.jpg',
+              caption: `🚪 حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`,
+            });
+            queuedForCombined++;
+          }
+        }
+        if (ds.cumulativeDebts && ds.cumulativeDebts.length > 0) {
+          const debtsRes = await sheetGen.generateDebtsJpeg(ds.cumulativeDebts, dateLabel, mrnLookups, isPatientVip);
+          if (debtsRes.count > 0) {
+            const formattedPosRem = debtsRes.positiveRemaining.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: debtsRes.buffer,
+              fileName: '05_Debts.jpg',
+              caption: `💰 تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`,
+            });
+            queuedForCombined++;
+          }
+        }
+        const todayOnlyTransfers = (ds.cumulativeTransfers || []).filter(t => {
+          const rawDate = t.lastTransferDate || t.date || (t.history && t.history.length > 0 ? t.history[t.history.length - 1].date : '') || '';
+          if (!rawDate) return false;
+          return isToday(rawDate, cairoToday) || isToday(rawDate) || isToday(String(rawDate).split(' ')[0], cairoToday);
+        });
+        if (todayOnlyTransfers.length > 0) {
+          const transRes = await sheetGen.generateTransfersJpeg(todayOnlyTransfers, dateLabel, mrnLookups);
+          if (transRes.count > 0) {
+            batchEntries.push({
+              kind: 'image',
+              itemKey,
+              fileBuffer: transRes.buffer,
+              fileName: '06_Transfers.jpg',
+              caption: `🔄 سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`,
+            });
+            queuedForCombined++;
+          }
+        }
+
+        outcomes.push({
+          key: itemKey,
+          label: itemLabel,
+          dayMode: 'today',
+          targetDate: dateLabel,
+          status: queuedForCombined > 0 ? 'sent' : 'skipped',
+          sentCount: queuedForCombined,
+          note: queuedForCombined > 0 ? `${queuedForCombined} sheet image(s)` : 'No combined sheet rows',
+        });
+      } else if (itemKey === 'simple_or_list') {
+        let orListData: any[] = [];
+        let resolvedDateLabel = targetDate;
+
+        if (dayMode === 'tomorrow') {
+          const nextDs = await resolveORDataset(tomorrowDateStr);
+          if (nextDs.orList && nextDs.orList.length > 0) {
+            orListData = nextDs.orList;
+            resolvedDateLabel = nextDs.dateLabel || tomorrowDateStr;
+          } else if (Array.isArray(cumulativeORList) && cumulativeORList.length > 0) {
+            const firstDateNorm = normalizeToISODate(String(cumulativeORList[0]?.orListDate || '').trim());
+            if (firstDateNorm === tomorrowDateStr) {
+              orListData = cumulativeORList;
+              resolvedDateLabel = tomorrowDateStr;
+            }
+          }
+        } else {
+          const todayDs = await resolveORDataset(null);
+          orListData = todayDs.orList || [];
+          resolvedDateLabel = todayDs.dateLabel || cairoToday;
+        }
+
+        if (!orListData || orListData.length === 0) {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'skipped',
+            sentCount: 0,
+            note: `No OR cases found for ${targetDate}`,
+          });
+          continue;
+        }
+
+        const { occRows, dischargedOverride } = await resolveOccupancyContextForORDate(
+          dayMode === 'tomorrow' ? tomorrowDateStr : null
+        );
+        const enrichedList = getEnrichedOrListForStats(orListData, occRows, dischargedOverride);
+        const orRes = await sheetGen.generateSimpleOrListJpeg(enrichedList, resolvedDateLabel, getORCaseType);
+
+        batchEntries.push({
+          kind: 'image',
+          itemKey,
+          fileBuffer: orRes.buffer,
+          fileName: `OR_Simple_List_${resolvedDateLabel}.jpg`,
+          caption: `🏥 لستة العمليات الجراحية (${resolvedDateLabel})\nإجمالي الحالات: ${orRes.count}`,
+        });
+        outcomes.push({
+          key: itemKey,
+          label: itemLabel,
+          dayMode,
+          targetDate: resolvedDateLabel,
+          status: 'sent',
+          sentCount: 1,
+          note: `${orRes.count} OR case(s)`,
+        });
+      } else if (itemKey === 'endoscopy_list' || itemKey === 'cathlab_list') {
+        const unit: 'endoscopy' | 'cathlab' = itemKey === 'endoscopy_list' ? 'endoscopy' : 'cathlab';
+        const feedPath: 'feeds/endoscopy_list' | 'feeds/cathlab_list' =
+          unit === 'endoscopy' ? 'feeds/endoscopy_list' : 'feeds/cathlab_list';
+        const activeRefDate = getActiveProcedureTargetDate(cairo);
+        const { data } = await rolloverProcedureFeedNode(feedPath, activeRefDate, false);
+        const allItems = dedupeProcedureCases(data?.items || [], unit);
+        const dayItems = allItems.filter((c) => c.procedureDate === targetDate);
+
+        if (dayItems.length === 0) {
+          const emptyMsg = buildEmptyProcedureWhatsAppNotice(unit, targetDate);
+          batchEntries.push({
+            kind: 'text',
+            itemKey,
+            message: emptyMsg,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'sent_empty_notice',
+            sentCount: 1,
+            note: emptyMsg,
+          });
+        } else {
+          const procRes = await sheetGen.generateProcedureListJpeg(unit, dayItems, targetDate, isPatientVip);
+          const emoji = unit === 'endoscopy' ? '🔬' : '❤️';
+          const filePrefix = unit === 'endoscopy' ? 'Endoscopy_List' : 'CathLab_List';
+          batchEntries.push({
+            kind: 'image',
+            itemKey,
+            fileBuffer: procRes.buffer,
+            fileName: `${filePrefix}_${targetDate}.jpg`,
+            caption: `${emoji} ${procRes.headerTitle}\nإجمالي الحالات: ${procRes.count}`,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            status: 'sent',
+            sentCount: 1,
+            note: `${procRes.count} case(s)`,
+          });
+        }
+      } else if (itemKey === 'empty_rooms_ascending') {
+        const ds = await getOccDs();
+        if (!ds.hospitalData || ds.hospitalData.length === 0) {
+          outcomes.push({ key: itemKey, label: itemLabel, dayMode: 'today', targetDate: cairoToday, status: 'skipped', sentCount: 0, note: 'No occupancy data available' });
+          continue;
+        }
+        const occRows = getOccupancyRows(ds.hospitalData);
+        const vacRes = await sheetGen.generateVacantRoomsAscendingJpeg(occRows, cairoToday, getAccommodationCategory);
+        if (vacRes.count > 0) {
+          batchEntries.push({
+            kind: 'image',
+            itemKey,
+            fileBuffer: vacRes.buffer,
+            fileName: `Empty_Rooms_Ascending_${cairoToday}.jpg`,
+            caption: `🛏️ الغرف الشاغرة بترتيب الأدوار والأرقام (${cairoToday})\nإجمالي الغرف الشاغرة: ${vacRes.count}`,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode: 'today',
+            targetDate: cairoToday,
+            status: 'sent',
+            sentCount: 1,
+            note: `${vacRes.count} vacant room(s)`,
+          });
+        } else {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode: 'today',
+            targetDate: cairoToday,
+            status: 'skipped',
+            sentCount: 0,
+            note: 'No vacant rooms',
+          });
+        }
+      } else if (itemKey === 'vip_cases_text') {
+        const vipRes = await buildFormattedVipCasesText(undefined, null);
+        if (vipRes.error || !vipRes.text) {
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode: 'today',
+            targetDate: cairoToday,
+            status: 'skipped',
+            sentCount: 0,
+            note: vipRes.error || 'No VIP text generated',
+          });
+          continue;
+        }
+        batchEntries.push({
+          kind: 'text',
+          itemKey,
+          message: vipRes.text,
+        });
+        outcomes.push({
+          key: itemKey,
+          label: itemLabel,
+          dayMode: 'today',
+          targetDate: cairoToday,
+          status: 'sent',
+          sentCount: 1,
+          note: `${vipRes.count} VIP case(s)`,
+        });
+      }
+    } catch (itemErr: any) {
+      const msg = `${itemLabel}: ${itemErr?.message || String(itemErr)}`;
+      errors.push(msg);
+      outcomes.push({
+        key: itemKey,
+        label: itemLabel,
+        dayMode,
+        targetDate,
+        status: 'error',
+        sentCount: 0,
+        note: itemErr?.message || String(itemErr),
+      });
+    }
+  }
+
+  let sentImages = 0;
+  let sentTexts = 0;
+
+  if (batchEntries.length > 0) {
+    try {
+      const broadcastRes = await greenApiService.broadcastMixedBatch(batchEntries, 450);
+      sentImages = broadcastRes.sentImages;
+      sentTexts = broadcastRes.sentTexts;
+      if (broadcastRes.errors.length > 0) {
+        errors.push(...broadcastRes.errors);
+      }
+    } catch (sendErr: any) {
+      errors.push(sendErr?.message || String(sendErr));
+    }
+  }
+
+  const durationMs = Date.now() - startedAtMs;
+  const skippedCount = outcomes.filter((o) => o.status === 'skipped').length;
+  const totalDelivered = sentImages + sentTexts;
+  const status: 'success' | 'partial' | 'skipped' | 'error' =
+    errors.length > 0
+      ? (totalDelivered > 0 ? 'partial' : 'error')
+      : (totalDelivered > 0 ? 'success' : 'skipped');
+
+  const summary = `Sent ${sentImages} image(s), ${sentTexts} text(s), skipped ${skippedCount}${errors.length > 0 ? `, ${errors.length} error(s)` : ''}`;
+
+  console.log(`[CronWhatsApp:${params.jobKey}] ${status} (${durationMs}ms) — ${summary}`);
+
+  await cronMonitorHistoryStore.recordRun(
+    {
+      id: `${params.jobKey}_${Date.now()}`,
+      jobKey: params.jobKey,
+      label: params.label,
+      triggerSource: params.triggerSource,
+      triggeredBy: params.triggeredBy,
+      startedAt: new Date(startedAtMs).toISOString(),
+      cairoTime: cairo.fullStr,
+      durationMs,
+      status,
+      sentImages,
+      sentTexts,
+      skippedCount,
+      summary,
+      items: outcomes,
+      errors: errors.length > 0 ? errors : undefined,
+    },
+    isScheduledAuto ? cairoToday : undefined
+  );
+
+  return {
+    statusCode: status === 'error' ? 502 : 200,
+    success: status === 'success' || status === 'partial' || status === 'skipped',
+    sentImages,
+    sentTexts,
+    durationMs,
+    cairoTime: cairo.fullStr,
+    items: outcomes,
+    errors,
+  };
+}
+
+// 9:00 AM Cairo WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
+app.all('/api/cron/whatsapp-morning', async (req, res) => {
+  if (!isAuthorizedCronRequest(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized cron secret.' });
+  }
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const nodeLabel = resolveDeploymentNodeLabel();
+  if (nodeLabel === 'mirror' && !force) {
+    const primaryUp = await isPrimaryNodeHealthy({ force: true });
+    if (primaryUp) {
+      return res.json({ success: true, skipped: true, reason: 'primary_healthy', node: nodeLabel });
+    }
+  }
+  try {
+    const result = await executeScheduledWhatsAppReports({
+      jobKey: 'whatsapp_morning',
+      label: '9:00 AM Morning WhatsApp Bundle',
+      items: buildMorning9amItems(),
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'cron_job_org',
+      triggeredBy: 'cron',
+      force,
+    });
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
+  } catch (err: any) {
+    console.error('[CronWhatsApp:whatsapp_morning] Fatal error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+
+// 11:50 PM Cairo WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
+app.all('/api/cron/whatsapp-night', async (req, res) => {
+  if (!isAuthorizedCronRequest(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized cron secret.' });
+  }
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const nodeLabel = resolveDeploymentNodeLabel();
+  if (nodeLabel === 'mirror' && !force) {
+    const primaryUp = await isPrimaryNodeHealthy({ force: true });
+    if (primaryUp) {
+      return res.json({ success: true, skipped: true, reason: 'primary_healthy', node: nodeLabel });
+    }
+  }
+  try {
+    const result = await executeScheduledWhatsAppReports({
+      jobKey: 'whatsapp_night',
+      label: '11:50 PM Night WhatsApp Bundle',
+      items: buildNight1150pmItems(),
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'cron_job_org',
+      triggeredBy: 'cron',
+      force,
+    });
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
+  } catch (err: any) {
+    console.error('[CronWhatsApp:whatsapp_night] Fatal error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+
+// Admin-only Cron Monitor status & history endpoint (1 compact read, cached 30s unless force=1)
+app.get('/api/cron/monitor', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Cron Monitor access restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    const force = req.query.force === '1' || req.query.force === 'true';
+    const history = await cronMonitorHistoryStore.read(force);
+    const cairo = getCairoDateTime();
+    return res.json({
+      success: true,
+      cairoTime: cairo.fullStr,
+      cairoDate: cairo.dateStr,
+      greenApiConfigured: greenApiService.isConfigured(),
+      targetGroupCount: greenApiService.getTargetGroups().length,
+      cronSecretConfigured: Boolean(String(process.env.CRON_SECRET || '').trim()),
+      schedules: [
+        {
+          jobKey: 'whatsapp_morning',
+          name: 'Morning WhatsApp Bundle',
+          scheduleLabel: 'Daily at 9:00 AM Cairo',
+          provider: 'cron-job.org (Hobby-compatible)',
+          endpoint: '/api/cron/whatsapp-morning',
+          lastAutoRunDate: history.lastAutoRunByJob['whatsapp_morning'] || null,
+        },
+        {
+          jobKey: 'whatsapp_night',
+          name: 'Night WhatsApp Bundle',
+          scheduleLabel: 'Daily at 11:50 PM Cairo',
+          provider: 'cron-job.org (Hobby-compatible)',
+          endpoint: '/api/cron/whatsapp-night',
+          lastAutoRunDate: history.lastAutoRunByJob['whatsapp_night'] || null,
+        },
+        {
+          jobKey: 'opd_purge',
+          name: 'OPD Auto-Purge',
+          scheduleLabel: 'Daily at 9:59 PM Cairo (59 19 * * * UTC)',
+          provider: 'Vercel Cron (Slot 1/2)',
+          endpoint: '/api/cron/opd-purge',
+          lastAutoRunDate: lastOpdPurgeDate || null,
+        },
+        {
+          jobKey: 'daily_reset',
+          name: 'Daily Rollover & Reset',
+          scheduleLabel: 'Daily at 11:55 PM Cairo (55 21 * * * UTC)',
+          provider: 'Vercel Cron (Slot 2/2)',
+          endpoint: '/api/cron/daily-reset',
+          lastAutoRunDate: lastEgyptianAutoResetDate || null,
+        },
+      ],
+      runs: history.runs,
+      updatedAt: history.updatedAt,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load cron monitor data' });
+  }
+});
+
+// Admin-only manual WhatsApp trigger endpoint (single, subset, or full 9 AM / 11:50 PM presets)
+app.post('/api/cron/manual-trigger', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Manual cron trigger restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    const email = String(req.headers['x-user-email'] || req.body?.email || 'mohanad.md07@gmail.com').trim();
+    const preset = String(req.body?.preset || '').trim();
+    const validKeys = new Set<CronReportItemKey>([
+      'combined_sheets',
+      'simple_or_list',
+      'endoscopy_list',
+      'cathlab_list',
+      'empty_rooms_ascending',
+      'vip_cases_text',
+    ]);
+
+    let items: SelectedReportItem[] = [];
+    let label = 'Manual WhatsApp Trigger';
+
+    if (preset === 'morning_9am') {
+      items = buildMorning9amItems();
+      label = 'Manual: Full 9:00 AM Bundle';
+    } else if (preset === 'night_1150pm') {
+      items = buildNight1150pmItems();
+      label = 'Manual: Full 11:50 PM Bundle';
+    } else if (Array.isArray(req.body?.items)) {
+      items = req.body.items
+        .filter((it: any) => it && validKeys.has(it.key))
+        .map((it: any) => ({
+          key: it.key as CronReportItemKey,
+          dayMode: it.dayMode === 'tomorrow' ? 'tomorrow' : 'today',
+        }));
+      if (items.length === 1) {
+        label = `Manual: ${REPORT_ITEM_LABELS[items[0].key]}`;
+      } else {
+        label = `Manual: ${items.length} Selected Reports`;
+      }
+    }
+
+    if (items.length === 0) {
+      return res.status(400).json({ success: false, error: 'Please select at least one report item to send.' });
+    }
+
+    const result = await executeScheduledWhatsAppReports({
+      jobKey: 'manual_whatsapp',
+      label,
+      items,
+      triggerSource: 'manual_ui',
+      triggeredBy: email,
+      force: true,
+    });
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
+  } catch (err: any) {
+    console.error('[CronMonitor:manual-trigger] Error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Manual trigger failed' });
+  }
+});
 
 let lastVercelSyncEnsureWriteMs = 0;
 

@@ -97,6 +97,7 @@ const ORHistoryView = React.lazy(() => import('./components/ORHistoryView').then
 const OPDStatusView = React.lazy(() => import('./components/OPDStatusView').then(m => ({ default: m.OPDStatusView })));
 const AuditLogsView = React.lazy(() => import('./components/AuditLogsView'));
 const MaintenanceView = React.lazy(() => import('./components/MaintenanceView'));
+const CronMonitorView = React.lazy(() => import('./components/CronMonitorView'));
 const MedicalDirectorView = React.lazy(() => import('./components/MedicalDirectorView').then(m => ({ default: m.MedicalDirectorView })));
 const DutyManagerView = React.lazy(() => import('./components/DutyManagerView').then(m => ({ default: m.DutyManagerView })));
 const InsuranceApprovalsView = React.lazy(() => import('./components/InsuranceApprovalsView').then(m => ({ default: m.InsuranceApprovalsView })));
@@ -164,7 +165,7 @@ const ViewLoadingFallback = () => (
   </div>
 );
 
-type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance';
+type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance' | 'cron-monitor';
 type MohanadSubTab = 'downloads' | 'inputs' | 'transfers';
 type PaymentFilter = 'all' | 'cash' | 'insured' | 'vip';
 
@@ -208,6 +209,10 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   maintenance: {
     title: 'Automated Sync',
     subtitle: 'Background sync runner status, database parity checks, and manual sync controls.',
+  },
+  'cron-monitor': {
+    title: 'Cron Monitor',
+    subtitle: 'Scheduled WhatsApp sends, system cron history, and manual report triggers.',
   },
 };
 
@@ -3443,6 +3448,12 @@ export default function App() {
                   icon={<Activity />}
                   label="Automated Sync"
                 />
+                <NavItem
+                  active={currentView === 'cron-monitor'}
+                  onClick={() => handleNav('cron-monitor')}
+                  icon={<Calendar />}
+                  label="Cron Monitor"
+                />
               </nav>
             </div>
           )}
@@ -5670,7 +5681,7 @@ export default function App() {
               </div>
             )}
 
-            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance') && (
+            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance' || currentView === 'cron-monitor') && (
               <motion.div 
                 key="role-workflows"
                 initial={{ opacity: 0, y: 10 }}
@@ -6323,6 +6334,18 @@ export default function App() {
                   >
                     <React.Suspense fallback={<ViewLoadingFallback />}>
                       <MaintenanceView userEmail={user.email} />
+                    </React.Suspense>
+                  </ErrorBoundary>
+                )}
+
+                {/* Section: Cron Monitor & Manual WhatsApp Triggers */}
+                {currentView === 'cron-monitor' && user?.email?.toLowerCase() === 'mohanad.md07@gmail.com' && (
+                  <ErrorBoundary
+                    fallbackTitle="Cron Monitor Unavailable"
+                    fallbackSubtitle="Could not load the cron trigger history and manual dispatch controls. Please retry."
+                  >
+                    <React.Suspense fallback={<ViewLoadingFallback />}>
+                      <CronMonitorView userEmail={user.email} />
                     </React.Suspense>
                   </ErrorBoundary>
                 )}

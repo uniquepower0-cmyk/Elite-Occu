@@ -271,6 +271,73 @@ export class GreenApiService {
 
     return results;
   }
+
+  /**
+   * Broadcast a sequential list of mixed items (images and/or text messages) to all
+   * configured target groups using a SINGLE getStateInstance() check to minimize latency
+   * and Vercel Fluid Compute duration.
+   */
+  public async broadcastMixedBatch(
+    entries: Array<
+      | { kind: 'image'; itemKey: string; fileBuffer: Buffer; fileName: string; caption?: string; mimeType?: string }
+      | { kind: 'text'; itemKey: string; message: string }
+    >,
+    delayBetweenMs = 450
+  ): Promise<{
+    groups: string[];
+    sentImages: number;
+    sentTexts: number;
+    perKeySent: Record<string, number>;
+    errors: string[];
+  }> {
+    const groups = this.getTargetGroups();
+    if (groups.length === 0) {
+      throw new Error('No target WhatsApp group IDs configured in GREEN_API_GROUP_IDS.');
+    }
+
+    const state = await this.getStateInstance();
+    if (state !== 'authorized') {
+      throw new Error(
+        `WhatsApp instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
+      );
+    }
+
+    let sentImages = 0;
+    let sentTexts = 0;
+    const perKeySent: Record<string, number> = {};
+    const errors: string[] = [];
+
+    for (const groupId of groups) {
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        try {
+          if (entry.kind === 'image') {
+            await this.sendFileByUpload({
+              chatId: groupId,
+              fileBuffer: entry.fileBuffer,
+              fileName: entry.fileName,
+              caption: entry.caption,
+              mimeType: entry.mimeType,
+            });
+            sentImages++;
+          } else {
+            await this.sendTextMessage(groupId, entry.message);
+            sentTexts++;
+          }
+          perKeySent[entry.itemKey] = (perKeySent[entry.itemKey] || 0) + 1;
+        } catch (err: any) {
+          const label = entry.kind === 'image' ? entry.fileName : `${entry.itemKey} (text)`;
+          errors.push(`${label}: ${err?.message || String(err)}`);
+        }
+
+        if (i < entries.length - 1) {
+          await sleep(delayBetweenMs);
+        }
+      }
+    }
+
+    return { groups, sentImages, sentTexts, perKeySent, errors };
+  }
 }
 
 export const greenApiService = new GreenApiService();

@@ -4,6 +4,8 @@ import path from 'path';
 import { getResponsibleOfficer, formatDateForSheet, cleanContractorForDisplay } from '../contractorOfficers.js';
 import { isNameMatch, normalizeArabicName, isOperatingRoom, isOrXRoom, cleanRoomStr } from '../nameUtils.js';
 import { formatRoomForSheet, formatMrnForSheet } from '../columnResolver.js';
+import { buildProcedureHeaderTitle } from '../procedureExcelGenerator.js';
+import { dedupeProcedureCases, cleanProcedureOpName, parseProcedureTimeMinutes } from '../newFeedsLogic.js';
 
 if (process.env.VERCEL) {
   try { sharp.concurrency(2); } catch (_) {}
@@ -1569,4 +1571,451 @@ export async function generateTransfersJpeg(
   const headerBuf = await createExcelHeaderBuffer('سجل تحويلات المرضى بين الغرف', width, headerHeight);
   const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
   return { buffer, count: list.length };
+}
+
+/**
+ * 7. Simple OR List Sheet (mirrors addRefinedORListSimpleSheet)
+ * Columns (8): ['#', 'التوقيت / Timing', 'غرفة العمليات / OR Room', 'اسم المريض / Patient Name', 'العملية بالإنجليزي / Eng Operation', 'الطبيب المعالج / Treating Physician', 'نوع الحالة / Case Type', 'Status / الحالة']
+ */
+export async function generateSimpleOrListJpeg(
+  enrichedOrList: any[],
+  dateLabel: string,
+  getORCaseTypeFn?: (p: any) => string
+): Promise<{ buffer: Buffer; count: number }> {
+  const width = 1520;
+  const headerHeight = 180;
+  const rowHeight = 34;
+  const tableHeaderHeight = 38;
+
+  const cols = [
+    { label: '#', width: 50 },
+    { label: 'التوقيت / Timing', width: 145 },
+    { label: 'غرفة العمليات / OR Room', width: 135 },
+    { label: 'اسم المريض / Patient Name', width: 255 },
+    { label: 'العملية بالإنجليزي / Eng Operation', width: 385 },
+    { label: 'الطبيب المعالج / Physician', width: 225 },
+    { label: 'نوع الحالة / Case Type', width: 125 },
+    { label: 'Status / الحالة', width: 200 },
+  ];
+
+  const list = Array.isArray(enrichedOrList) ? enrichedOrList : [];
+  const totalTableHeight = tableHeaderHeight + Math.max(list.length, 1) * rowHeight + 30;
+
+  let tableSvgContent = `
+    <rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>
+    <rect y="0" width="${width}" height="${tableHeaderHeight}" fill="#0D47A1"/>
+  `;
+
+  let colX = 0;
+  cols.forEach((col, idx) => {
+    const hdrCellId = `cp_orhdr_${idx}`;
+    tableSvgContent += `
+      <clipPath id="${hdrCellId}"><rect x="${colX + 2}" y="0" width="${col.width - 4}" height="${tableHeaderHeight}"/></clipPath>
+      <rect x="${colX}" y="0" width="${col.width}" height="${tableHeaderHeight}" fill="#0D47A1" stroke="#B2B2B2" stroke-width="0.8"/>
+      <text clip-path="url(#${hdrCellId})" x="${colX + col.width / 2}" y="${tableHeaderHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(col.label)}</text>
+    `;
+    colX += col.width;
+  });
+
+  let currentY = tableHeaderHeight;
+  list.forEach((p, idx) => {
+    const serial = idx + 1;
+    const timingStr = (p.startTime || p.endTime)
+      ? `${p.startTime || '—'} - ${p.endTime || '—'}`
+      : '—';
+    const caseType = getORCaseTypeFn
+      ? getORCaseTypeFn(p)
+      : (String(p.caseType || '').trim() || 'HC');
+    const statusText = String(p.dischargeStatus || 'Not Admitted / غير منوم');
+
+    const rowValues = [
+      String(serial),
+      timingStr,
+      formatRoomForSheet(p.orRoom) || '—',
+      String(p.patientName || '—'),
+      String(p.engOperationName || p.arOperationName || '—'),
+      String(p.surgeonName || '—'),
+      caseType,
+      statusText,
+    ];
+
+    const rowBg = serial % 2 === 0 ? '#FFFFFF' : '#F1EFF5';
+
+    let cellX = 0;
+    rowValues.forEach((val, colIdx) => {
+      const colDef = cols[colIdx];
+      const cellId = `cp_or_${serial}_${colIdx}`;
+      const maxChars = Math.max(Math.floor(colDef.width / 6.8), 6);
+      const displayVal = truncateText(val, maxChars);
+
+      let textColor = '#000000';
+      let isBold = false;
+      if (colIdx === 2 || colIdx === 3 || colIdx === 5) {
+        isBold = true;
+      } else if (colIdx === 6) {
+        isBold = true;
+        textColor = caseType === 'DC' ? '#1565C0' : '#2E7D32';
+      } else if (colIdx === 7) {
+        if (statusText.includes('Discharged')) {
+          isBold = true;
+          textColor = '#A10D0D';
+        } else if (statusText.includes('Admitted')) {
+          isBold = true;
+          textColor = '#0A5C2C';
+        }
+      }
+
+      tableSvgContent += `
+        <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
+        <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${rowBg}" stroke="#D2D7D9" stroke-width="0.8"/>
+        <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="${isBold ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
+      `;
+      cellX += colDef.width;
+    });
+    currentY += rowHeight;
+  });
+
+  const displayDate = formatDateForSheet(list[0]?.orListDate || dateLabel) || dateLabel;
+  const headerTitle = displayDate ? `لستة العمليات ليوم ${displayDate}` : 'ليستة العمليات الجراحية';
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(headerTitle, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: list.length };
+}
+
+/**
+ * 8. Endoscopy & Cath Lab Procedure List Sheet (mirrors addRefinedProcedureSheet)
+ * Columns (9): ['# / الرقم', 'التوقيت / Timing', 'اسم المريض / Patient Name', 'الإجراء / Procedure', 'الطبيب المعالج / Physician', 'التعاقد / Contract', 'مسئول التعاقد', 'نوع الحالة / Case Type', 'VIP STATUS']
+ */
+export async function generateProcedureListJpeg(
+  unit: 'endoscopy' | 'cathlab',
+  cases: any[],
+  targetDate: string,
+  isVipFn?: (name: string) => boolean
+): Promise<{ buffer: Buffer; count: number; headerTitle: string }> {
+  const width = 1620;
+  const headerHeight = 180;
+  const rowHeight = 36;
+  const tableHeaderHeight = 38;
+
+  const cleanCases = dedupeProcedureCases(cases || [], unit).sort(
+    (a, b) => parseProcedureTimeMinutes(a.startTime) - parseProcedureTimeMinutes(b.startTime)
+  );
+  const headerTitle = buildProcedureHeaderTitle(unit, targetDate);
+
+  const cols = [
+    { label: '# / الرقم', width: 55 },
+    { label: 'التوقيت / Timing', width: 145 },
+    { label: 'اسم المريض / Patient Name', width: 245 },
+    { label: 'الإجراء / Procedure', width: 390 },
+    { label: 'الطبيب المعالج / Physician', width: 215 },
+    { label: 'التعاقد / Contract', width: 205 },
+    { label: 'مسئول التعاقد', width: 135 },
+    { label: 'نوع الحالة', width: 120 },
+    { label: 'VIP STATUS', width: 110 },
+  ];
+
+  const stripeBg = unit === 'endoscopy' ? '#EBF5FB' : '#FFEBEF';
+  const accentColor = unit === 'endoscopy' ? '#1565C0' : '#AD1457';
+  const totalTableHeight = tableHeaderHeight + Math.max(cleanCases.length, 1) * rowHeight + 30;
+
+  let tableSvgContent = `
+    <rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>
+    <rect y="0" width="${width}" height="${tableHeaderHeight}" fill="#37474F"/>
+  `;
+
+  let colX = 0;
+  cols.forEach((col, idx) => {
+    const hdrCellId = `cp_prochdr_${unit}_${idx}`;
+    tableSvgContent += `
+      <clipPath id="${hdrCellId}"><rect x="${colX + 2}" y="0" width="${col.width - 4}" height="${tableHeaderHeight}"/></clipPath>
+      <rect x="${colX}" y="0" width="${col.width}" height="${tableHeaderHeight}" fill="#37474F" stroke="#B2B2B2" stroke-width="0.8"/>
+      <text clip-path="url(#${hdrCellId})" x="${colX + col.width / 2}" y="${tableHeaderHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(col.label)}</text>
+    `;
+    colX += col.width;
+  });
+
+  let currentY = tableHeaderHeight;
+  cleanCases.forEach((c, idx) => {
+    const serial = idx + 1;
+    const timingStr = (c.startTime || c.endTime)
+      ? `${c.startTime || '—'} - ${c.endTime || '—'}`
+      : '—';
+    const engOp = cleanProcedureOpName(c.engOperationName);
+    const arOp = cleanProcedureOpName(c.arOperationName);
+    const procDisplay = engOp || arOp || '—';
+    const rawContractor = c.contractorName || c.paidBy || '';
+    const cleanedContractor = cleanContractorForDisplay(rawContractor) || rawContractor || '—';
+    const officer = getResponsibleOfficer(rawContractor) || '—';
+    const cAny = c as any;
+    const caseType = String(cAny.caseType || '').trim() || 'DC';
+    const isVip = Boolean(cAny.isVip || (isVipFn && isVipFn(String(c.patientName || ''))));
+
+    const rowValues = [
+      String(serial),
+      timingStr,
+      String(c.patientName || '—'),
+      procDisplay,
+      String(c.surgeonName || '—'),
+      cleanedContractor,
+      officer,
+      caseType,
+      isVip ? 'VIP' : 'Regular',
+    ];
+
+    const rowBg = idx % 2 === 0 ? '#FFFFFF' : stripeBg;
+
+    let cellX = 0;
+    rowValues.forEach((val, colIdx) => {
+      const colDef = cols[colIdx];
+      const cellId = `cp_proc_${unit}_${serial}_${colIdx}`;
+      const maxChars = Math.max(Math.floor(colDef.width / 6.8), 6);
+      const displayVal = truncateText(val, maxChars);
+
+      let textColor = '#000000';
+      let isBold = false;
+      let cellBg = rowBg;
+      if (colIdx === 2) {
+        isBold = true;
+      } else if (colIdx === 1) {
+        isBold = true;
+        textColor = accentColor;
+      } else if (colIdx === 7) {
+        isBold = true;
+        textColor = caseType === 'DC' ? '#1565C0' : '#2E7D32';
+      } else if (colIdx === 8 && isVip) {
+        isBold = true;
+        textColor = '#78350F';
+        cellBg = '#FEF3C7';
+      }
+
+      tableSvgContent += `
+        <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
+        <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${cellBg}" stroke="#D2D7D9" stroke-width="0.8"/>
+        <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="${isBold ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
+      `;
+      cellX += colDef.width;
+    });
+    currentY += rowHeight;
+  });
+
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(headerTitle, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: cleanCases.length, headerTitle };
+}
+
+/**
+ * 9. Empty Rooms (Ascending by Floor & Room) Sheet (mirrors addVacantRoomsAscendingSheet)
+ * Columns (3): ['#', 'رقم الغرفة / Room Number', 'درجة الإقامة / Accommodation Category']
+ */
+export async function generateVacantRoomsAscendingJpeg(
+  occupancyRows: any[][],
+  dateLabel: string,
+  getAccommodationCategoryFn?: (room: string) => string
+): Promise<{ buffer: Buffer; count: number }> {
+  const width = 1040;
+  const headerHeight = 180;
+  const rowHeight = 32;
+  const sectionHeight = 34;
+  const tableHeaderHeight = 38;
+
+  const normalizeRoomLocal = (roomStr: string): string => {
+    if (!roomStr) return '';
+    return cleanRoomStr(roomStr)
+      .toUpperCase()
+      .replace(/ROOM/g, '')
+      .replace(/BED/g, '')
+      .replace(/الغرفة/g, '')
+      .replace(/غرفة/g, '')
+      .replace(/سرير/g, '')
+      .replace(/[\s\-_]+/g, '')
+      .trim();
+  };
+
+  const occupiedRooms = new Set<string>();
+  if (Array.isArray(occupancyRows)) {
+    occupancyRows.slice(3).forEach((row) => {
+      if (!row) return;
+      const norm = normalizeRoomLocal(String(row[0] || '').trim());
+      if (norm) occupiedRooms.add(norm);
+    });
+  }
+
+  const FIRST_FLOOR_BEDS = [
+    '101 - 1', '101 - 2',
+    '104 - 1', '104 - 2',
+    '105 - 1', '105 - 2',
+  ];
+
+  const MENTIONED_ROOMS = [
+    '102', '103', '106', '107',
+    '301', '302', '303', '304', '305', '401 A', '401 B', '402 A', '402 B', '403 A', '403 B', '404 A', '404 B', '405 A', '405 B',
+    '315', '316', '317', '320', '321', '322', '323', '324', '325', '326', '327',
+    '415', '416', '417', '418', '419', '420', '421', '422',
+    '307', '308', '318', '319', '328', '329', '406', '407', '409', '410', '411',
+    '309', '310', '311', '312', '313', '314', '412', '413', '414',
+    '408', '306', '330 A', '330 B', '331 A', '331 B', '332 A', '332 B',
+    ...FIRST_FLOOR_BEDS,
+  ];
+
+  const vacantRoomsRaw: string[] = [];
+  MENTIONED_ROOMS.forEach((room) => {
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
+    if (match) {
+      const base = match[1];
+      const variant = match[2];
+      const isBaseOccupied = occupiedRooms.has(base);
+      const isAOccupied = occupiedRooms.has(`${base}A`) || occupiedRooms.has(`${base} A`);
+      const isBOccupied = occupiedRooms.has(`${base}B`) || occupiedRooms.has(`${base} B`);
+      if (!isBaseOccupied) {
+        if (variant === 'A' && !isAOccupied) vacantRoomsRaw.push(room);
+        else if (variant === 'B' && !isBOccupied) vacantRoomsRaw.push(room);
+      }
+    } else {
+      const norm = normalizeRoomLocal(room);
+      if (!occupiedRooms.has(norm)) vacantRoomsRaw.push(room);
+    }
+  });
+
+  const emptyRoomsSet = new Set(vacantRoomsRaw);
+  const vacantRooms: string[] = [];
+  const processedBases = new Set<string>();
+  vacantRoomsRaw.forEach((room) => {
+    const match = room.match(/^(33[0-2]|40[1-5])\s*([AB])$/);
+    if (match) {
+      const base = match[1];
+      if (
+        (emptyRoomsSet.has(`${base} A`) || emptyRoomsSet.has(`${base}A`)) &&
+        (emptyRoomsSet.has(`${base} B`) || emptyRoomsSet.has(`${base}B`))
+      ) {
+        if (!processedBases.has(base)) {
+          vacantRooms.push(base);
+          processedBases.add(base);
+        }
+      } else {
+        vacantRooms.push(room);
+      }
+    } else {
+      vacantRooms.push(room);
+    }
+  });
+
+  const getFloorGroup = (roomStr: string) => {
+    const r = roomStr.toUpperCase().trim();
+    const numMatch = r.match(/\d+/);
+    const num = numMatch ? parseInt(numMatch[0], 10) : 9999;
+    if (r.startsWith('1') || (num >= 101 && num <= 199)) {
+      return { floorName: 'First Floor / الدور الأول', num, sub: r };
+    }
+    if (r.startsWith('3') || (num >= 301 && num <= 399)) {
+      return { floorName: 'Third Floor / الدور الثالث', num, sub: r };
+    }
+    if (r.startsWith('4') || (num >= 401 && num <= 499)) {
+      return { floorName: 'Fourth Floor / الدور الرابع', num, sub: r };
+    }
+    return { floorName: 'Critical Care & Other / الوحدات الحرجة والأقسام الأخرى', num, sub: r };
+  };
+
+  const floorOrder = [
+    'First Floor / الدور الأول',
+    'Third Floor / الدور الثالث',
+    'Fourth Floor / الدور الرابع',
+    'Critical Care & Other / الوحدات الحرجة والأقسام الأخرى',
+  ];
+
+  const groupedByFloor: Record<string, string[]> = {};
+  floorOrder.forEach((f) => { groupedByFloor[f] = []; });
+
+  vacantRooms.forEach((room) => {
+    const info = getFloorGroup(room);
+    if (!groupedByFloor[info.floorName]) groupedByFloor[info.floorName] = [];
+    groupedByFloor[info.floorName].push(room);
+  });
+
+  floorOrder.forEach((floorName) => {
+    groupedByFloor[floorName].sort((a, b) => {
+      const infoA = getFloorGroup(a);
+      const infoB = getFloorGroup(b);
+      if (infoA.num !== infoB.num) return infoA.num - infoB.num;
+      return infoA.sub.localeCompare(infoB.sub);
+    });
+  });
+
+  const floorColors: Record<string, { badge: string; row: string }> = {
+    'First Floor / الدور الأول': { badge: '#0D47A1', row: '#E3F2FD' },
+    'Third Floor / الدور الثالث': { badge: '#006064', row: '#E0F7FA' },
+    'Fourth Floor / الدور الرابع': { badge: '#4A148C', row: '#F3E5F5' },
+    'Critical Care & Other / الوحدات الحرجة والأقسام الأخرى': { badge: '#3E2723', row: '#EFEBE9' },
+  };
+
+  const activeSections = floorOrder.filter((f) => (groupedByFloor[f] || []).length > 0);
+  const totalTableHeight =
+    tableHeaderHeight +
+    activeSections.length * sectionHeight +
+    Math.max(vacantRooms.length, 1) * rowHeight +
+    30;
+
+  const cols = [
+    { label: '#', width: 110 },
+    { label: 'رقم الغرفة / Room Number', width: 410 },
+    { label: 'درجة الإقامة / Accommodation Category', width: 520 },
+  ];
+
+  let tableSvgContent = `
+    <rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>
+    <rect y="0" width="${width}" height="${tableHeaderHeight}" fill="#1B5E20"/>
+  `;
+
+  let colX = 0;
+  cols.forEach((col, idx) => {
+    const hdrCellId = `cp_vac_hdr_${idx}`;
+    tableSvgContent += `
+      <clipPath id="${hdrCellId}"><rect x="${colX + 2}" y="0" width="${col.width - 4}" height="${tableHeaderHeight}"/></clipPath>
+      <rect x="${colX}" y="0" width="${col.width}" height="${tableHeaderHeight}" fill="#1B5E20" stroke="#B2B2B2" stroke-width="0.8"/>
+      <text clip-path="url(#${hdrCellId})" x="${colX + col.width / 2}" y="${tableHeaderHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="13" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(col.label)}</text>
+    `;
+    colX += col.width;
+  });
+
+  let currentY = tableHeaderHeight;
+  let serial = 1;
+
+  activeSections.forEach((floorName) => {
+    const list = groupedByFloor[floorName] || [];
+    const colors = floorColors[floorName] || { badge: '#455A64', row: '#F5F7F8' };
+    const sectionLabel = `■  ${floorName} (عدد الغرف الشاغرة: ${list.length})  ■`;
+
+    tableSvgContent += `
+      <rect x="0" y="${currentY}" width="${width}" height="${sectionHeight}" fill="${colors.badge}" stroke="#FFFFFF" stroke-width="0.6"/>
+      <text x="${width / 2}" y="${currentY + sectionHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="14" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(sectionLabel)}</text>
+    `;
+    currentY += sectionHeight;
+
+    list.forEach((room) => {
+      const category = FIRST_FLOOR_BEDS.includes(room)
+        ? 'Day Case'
+        : (getAccommodationCategoryFn ? getAccommodationCategoryFn(room) : 'Inpatient Room');
+      const rowValues = [String(serial++), formatRoomForSheet(room) || room, category];
+
+      let cellX = 0;
+      rowValues.forEach((val, colIdx) => {
+        const colDef = cols[colIdx];
+        const cellId = `cp_vac_${serial}_${colIdx}`;
+        const isBold = colIdx === 1 || colIdx === 2;
+        tableSvgContent += `
+          <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
+          <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${colors.row}" stroke="#D2D7D9" stroke-width="0.8"/>
+          <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="12.5" font-weight="${isBold ? 'bold' : 'normal'}" fill="#000000" text-anchor="middle">${escapeXml(val)}</text>
+        `;
+        cellX += colDef.width;
+      });
+      currentY += rowHeight;
+    });
+  });
+
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(`الغرف الشاغرة بترتيب أرقام الغرف (${dateLabel})`, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: vacantRooms.length };
 }

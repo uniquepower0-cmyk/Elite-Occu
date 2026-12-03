@@ -1,0 +1,208 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import {
+  CronMonitorHistoryStore,
+  MAX_CRON_HISTORY_RUNS,
+  buildEmptyProcedureWhatsAppNotice,
+  buildMorning9amItems,
+  buildNight1150pmItems,
+  isAuthorizedCronRequest,
+  type CronRunRecord,
+} from './services/cronMonitorService.js';
+import {
+  generateSimpleOrListJpeg,
+  generateProcedureListJpeg,
+  generateVacantRoomsAscendingJpeg,
+} from './services/sheetImageGenerator.js';
+
+describe('cronMonitorService', () => {
+  const originalSecret = process.env.CRON_SECRET;
+
+  beforeEach(() => {
+    delete process.env.CRON_SECRET;
+  });
+
+  afterEach(() => {
+    if (originalSecret === undefined) delete process.env.CRON_SECRET;
+    else process.env.CRON_SECRET = originalSecret;
+  });
+
+  it('builds exact Arabic empty-case WhatsApp notices for Endoscopy and Cath Lab', () => {
+    expect(buildEmptyProcedureWhatsAppNotice('endoscopy', '2026-12-03')).toBe(
+      'لا يوجد حالات مناظير ليوم الخميس ٣ ديسمبر ٢٠٢٦'
+    );
+    expect(buildEmptyProcedureWhatsAppNotice('endoscopy', '2026-12-04')).toBe(
+      'لا يوجد حالات مناظير ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
+    );
+    expect(buildEmptyProcedureWhatsAppNotice('cathlab', '2026-12-03')).toBe(
+      'لا يوجد حالات قسطرة مجدولة ليوم الخميس ٣ ديسمبر ٢٠٢٦'
+    );
+    expect(buildEmptyProcedureWhatsAppNotice('cathlab', '2026-12-04')).toBe(
+      'لا يوجد حالات قسطرة مجدولة ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
+    );
+  });
+
+  it('configures 9:00 AM bundle as all same-day and 11:50 PM bundle with next-day OR/Endo/Cath', () => {
+    const morning = buildMorning9amItems();
+    expect(morning.map((i) => i.key)).toEqual([
+      'combined_sheets',
+      'simple_or_list',
+      'endoscopy_list',
+      'cathlab_list',
+      'empty_rooms_ascending',
+      'vip_cases_text',
+    ]);
+    expect(morning.every((i) => i.dayMode === 'today')).toBe(true);
+
+    const night = buildNight1150pmItems();
+    const byKey = Object.fromEntries(night.map((i) => [i.key, i.dayMode]));
+    expect(byKey).toEqual({
+      combined_sheets: 'today',
+      simple_or_list: 'tomorrow',
+      endoscopy_list: 'tomorrow',
+      cathlab_list: 'tomorrow',
+      empty_rooms_ascending: 'today',
+      vip_cases_text: 'today',
+    });
+  });
+
+  it('validates CRON_SECRET via Bearer token, x-cron-secret header, or query secret', () => {
+    expect(isAuthorizedCronRequest({ headers: {}, query: {} })).toBe(true);
+
+    process.env.CRON_SECRET = 'super-secret-token';
+    expect(isAuthorizedCronRequest({ headers: {}, query: {} })).toBe(false);
+    expect(isAuthorizedCronRequest({ headers: { authorization: 'Bearer wrong' }, query: {} })).toBe(false);
+    expect(isAuthorizedCronRequest({ headers: { authorization: 'Bearer super-secret-token' }, query: {} })).toBe(true);
+    expect(isAuthorizedCronRequest({ headers: { 'x-cron-secret': 'super-secret-token' }, query: {} })).toBe(true);
+    expect(isAuthorizedCronRequest({ headers: {}, query: { secret: 'super-secret-token' } })).toBe(true);
+  });
+
+  it('caps history at MAX_CRON_HISTORY_RUNS and tracks per-day idempotency', async () => {
+    let storedData: any = null;
+    const mockSupabase = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({ data: storedData ? { data: storedData } : null, error: null }),
+          }),
+        }),
+        upsert: async (row: any) => {
+          storedData = row.data;
+          return { error: null };
+        },
+      }),
+    };
+
+    const store = new CronMonitorHistoryStore(mockSupabase);
+    expect(await store.hasAutoRunForDate('whatsapp_morning', '2026-12-03')).toBe(false);
+
+    for (let i = 0; i < MAX_CRON_HISTORY_RUNS + 5; i++) {
+      const rec: CronRunRecord = {
+        id: `run_${i}`,
+        jobKey: i === 0 ? 'whatsapp_morning' : 'manual_whatsapp',
+        label: `Run ${i}`,
+        triggerSource: i === 0 ? 'cron_job_org' : 'manual_ui',
+        triggeredBy: 'cron',
+        startedAt: new Date().toISOString(),
+        cairoTime: '2026-12-03 09:00:00',
+        durationMs: 1200,
+        status: 'success',
+        sentImages: 4,
+        sentTexts: 1,
+        skippedCount: 0,
+        summary: `Summary ${i}`,
+      };
+      await store.recordRun(rec, i === 0 ? '2026-12-03' : undefined);
+    }
+
+    const state = await store.read(true);
+    expect(state.runs.length).toBe(MAX_CRON_HISTORY_RUNS);
+    expect(state.runs[0].id).toBe(`run_${MAX_CRON_HISTORY_RUNS + 4}`);
+    expect(await store.hasAutoRunForDate('whatsapp_morning', '2026-12-03')).toBe(true);
+    expect(await store.hasAutoRunForDate('whatsapp_morning', '2026-12-04')).toBe(false);
+  });
+});
+
+describe('New Sheet JPEG Generators', () => {
+  it('generates valid JPEG for Simple OR List', async () => {
+    const res = await generateSimpleOrListJpeg(
+      [
+        {
+          orListDate: '2026-12-03',
+          startTime: '09:00',
+          endTime: '10:30',
+          orRoom: 'OR 1',
+          patientName: 'Ahmed Mohamed Ali',
+          engOperationName: 'Laparoscopic Cholecystectomy',
+          surgeonName: 'Dr. Tarek Hassan',
+          caseType: 'HC',
+          dischargeStatus: 'Admitted / منوم',
+        },
+      ],
+      '2026-12-03'
+    );
+    expect(res.count).toBe(1);
+    expect(res.buffer[0]).toBe(0xff);
+    expect(res.buffer[1]).toBe(0xd8);
+    expect(res.buffer[2]).toBe(0xff);
+  });
+
+  it('generates valid JPEGs for Endoscopy and Cath Lab', async () => {
+    const endo = await generateProcedureListJpeg(
+      'endoscopy',
+      [
+        {
+          procedureDate: '2026-12-03',
+          startTime: '10:00',
+          endTime: '10:45',
+          patientName: 'Mona Ibrahim',
+          engOperationName: 'Upper GI Endoscopy',
+          surgeonName: 'Dr. Khaled',
+          contractorName: 'AXA',
+          caseType: 'DC',
+        },
+      ],
+      '2026-12-03'
+    );
+    expect(endo.count).toBe(1);
+    expect(endo.buffer[0]).toBe(0xff);
+    expect(endo.buffer[1]).toBe(0xd8);
+
+    const cath = await generateProcedureListJpeg(
+      'cathlab',
+      [
+        {
+          procedureDate: '2026-12-04',
+          startTime: '11:00',
+          endTime: '12:00',
+          patientName: 'Mahmoud Saeed',
+          engOperationName: 'Coronary Angiography',
+          surgeonName: 'Dr. Sherif',
+          contractorName: 'Cash',
+          caseType: 'HC',
+        },
+      ],
+      '2026-12-04'
+    );
+    expect(cath.count).toBe(1);
+    expect(cath.buffer[0]).toBe(0xff);
+    expect(cath.buffer[1]).toBe(0xd8);
+  });
+
+  it('generates valid JPEG for Empty Rooms (Ascending by Floor & Room)', async () => {
+    const sampleOccupancyRows = [
+      ['Title'],
+      ['Sub'],
+      ['Room', 'Patient', 'Doctor', 'Contractor', 'Date'],
+      ['301', 'Patient A', 'Dr A', 'Cash', '2026-12-03'],
+      ['401 A', 'Patient B', 'Dr B', 'Cash', '2026-12-03'],
+    ];
+    const res = await generateVacantRoomsAscendingJpeg(
+      sampleOccupancyRows,
+      '2026-12-03',
+      () => 'Single Room'
+    );
+    expect(res.count).toBeGreaterThan(0);
+    expect(res.buffer[0]).toBe(0xff);
+    expect(res.buffer[1]).toBe(0xd8);
+  });
+});
