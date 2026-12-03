@@ -82,6 +82,7 @@ import {
   rolloverProcedureFeed,
   buildEmptyOpdLivePayload,
 } from './server/procedureRollover.js';
+import { getArabicWeekday } from './server/procedureExcelGenerator.js';
 import { classifyInOutFallbackSafe, getORDateContextMode } from './server/orStatusHelpers.js';
 import {
   normalizeArabicNameCached,
@@ -19203,10 +19204,12 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       mrnLookups
     );
     if (occRes.count > 0) {
+      const occWeekday = getArabicWeekday(dateLabel);
+      const occTitle = occWeekday ? `إشغال المستشفى ليوم ${occWeekday} (${dateLabel})` : `إشغال المستشفى (${dateLabel})`;
       items.push({
         fileBuffer: occRes.buffer,
         fileName: '01_Occupancy.jpg',
-        caption: `📊 تقرير الإشغال العام (${dateLabel})\nالمستشفى: Elite Hospital\nإجمالي الحالات: ${occRes.count}`
+        caption: `${occTitle}\nإجمالي الحالات: ${occRes.count}`
       });
     }
   }
@@ -19223,7 +19226,7 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       items.push({
         fileBuffer: entriesRes.buffer,
         fileName: '02_Admissions.jpg',
-        caption: `📥 حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`
+        caption: `حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`
       });
     }
   }
@@ -19239,7 +19242,7 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       items.push({
         fileBuffer: diaRes.buffer,
         fileName: '03_Dialysis.jpg',
-        caption: `🩺 مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`
+        caption: `مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`
       });
     }
   }
@@ -19257,7 +19260,7 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       items.push({
         fileBuffer: exitRes.buffer,
         fileName: '04_Discharges.jpg',
-        caption: `🚪 حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`
+        caption: `حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`
       });
     }
   }
@@ -19270,7 +19273,7 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       items.push({
         fileBuffer: debtsRes.buffer,
         fileName: '05_Debts.jpg',
-        caption: `💰 تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`
+        caption: `تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`
       });
     }
   }
@@ -19288,7 +19291,7 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
       items.push({
         fileBuffer: transRes.buffer,
         fileName: '06_Transfers.jpg',
-        caption: `🔄 سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`
+        caption: `سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`
       });
     }
   }
@@ -19366,7 +19369,7 @@ async function executeSendCombinedExcelToWhatsApp(reqDate: string | null = null)
     };
   }
 
-  const caption = `📊 ملف التقرير المجمع للمستشفى (${dateLabel})\nالمستشفى: Elite Hospital\nالملف: ${fileName}`;
+  const caption = `ملف التقرير المجمع للمستشفى (${dateLabel})\nالمستشفى: Elite Hospital\nالملف: ${fileName}`;
 
   console.log(`[WhatsApp Combined Excel] Broadcasting ${fileName} (${excelBuffer.length} bytes) to WhatsApp...`);
   const results = await greenApiService.broadcastBatch([{
@@ -20243,12 +20246,14 @@ async function executeScheduledWhatsAppReports(params: {
         if (occupancyRows && occupancyRows.length > 0) {
           const occRes = await sheetGen.generateOccupancyJpeg(occupancyRows, dateLabel, isPatientVip, ds.cumulativeDialysis || [], mrnLookups);
           if (occRes.count > 0) {
+            const occWeekday = getArabicWeekday(dateLabel);
+            const occTitle = occWeekday ? `إشغال المستشفى ليوم ${occWeekday} (${dateLabel})` : `إشغال المستشفى (${dateLabel})`;
             batchEntries.push({
               kind: 'image',
               itemKey,
               fileBuffer: occRes.buffer,
               fileName: '01_Occupancy.jpg',
-              caption: `📊 تقرير الإشغال العام (${dateLabel})\nالمستشفى: Elite Hospital\nإجمالي الحالات: ${occRes.count}`,
+              caption: `${occTitle}\nإجمالي الحالات: ${occRes.count}`,
             });
             queuedForCombined++;
           }
@@ -20261,7 +20266,7 @@ async function executeScheduledWhatsAppReports(params: {
               itemKey,
               fileBuffer: entriesRes.buffer,
               fileName: '02_Admissions.jpg',
-              caption: `📥 حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`,
+              caption: `حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`,
             });
             queuedForCombined++;
           }
@@ -20274,7 +20279,7 @@ async function executeScheduledWhatsAppReports(params: {
               itemKey,
               fileBuffer: diaRes.buffer,
               fileName: '03_Dialysis.jpg',
-              caption: `🩺 مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`,
+              caption: `مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`,
             });
             queuedForCombined++;
           }
@@ -20287,7 +20292,7 @@ async function executeScheduledWhatsAppReports(params: {
               itemKey,
               fileBuffer: exitRes.buffer,
               fileName: '04_Discharges.jpg',
-              caption: `🚪 حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`,
+              caption: `حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`,
             });
             queuedForCombined++;
           }
@@ -20301,7 +20306,7 @@ async function executeScheduledWhatsAppReports(params: {
               itemKey,
               fileBuffer: debtsRes.buffer,
               fileName: '05_Debts.jpg',
-              caption: `💰 تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`,
+              caption: `تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`,
             });
             queuedForCombined++;
           }
@@ -20319,7 +20324,7 @@ async function executeScheduledWhatsAppReports(params: {
               itemKey,
               fileBuffer: transRes.buffer,
               fileName: '06_Transfers.jpg',
-              caption: `🔄 سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`,
+              caption: `سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`,
             });
             queuedForCombined++;
           }
@@ -20380,7 +20385,7 @@ async function executeScheduledWhatsAppReports(params: {
           itemKey,
           fileBuffer: orRes.buffer,
           fileName: `OR_Simple_List_${resolvedDateLabel}.jpg`,
-          caption: `🏥 لستة العمليات الجراحية (${resolvedDateLabel})\nإجمالي الحالات: ${orRes.count}`,
+          caption: `لستة العمليات الجراحية (${resolvedDateLabel})\nإجمالي الحالات: ${orRes.count}`,
         });
         outcomes.push({
           key: itemKey,
@@ -20418,14 +20423,13 @@ async function executeScheduledWhatsAppReports(params: {
           });
         } else {
           const procRes = await sheetGen.generateProcedureListJpeg(unit, dayItems, targetDate, isPatientVip);
-          const emoji = unit === 'endoscopy' ? '🔬' : '❤️';
           const filePrefix = unit === 'endoscopy' ? 'Endoscopy_List' : 'CathLab_List';
           batchEntries.push({
             kind: 'image',
             itemKey,
             fileBuffer: procRes.buffer,
             fileName: `${filePrefix}_${targetDate}.jpg`,
-            caption: `${emoji} ${procRes.headerTitle}\nإجمالي الحالات: ${procRes.count}`,
+            caption: `${procRes.headerTitle}\nإجمالي الحالات: ${procRes.count}`,
           });
           outcomes.push({
             key: itemKey,
@@ -20451,7 +20455,7 @@ async function executeScheduledWhatsAppReports(params: {
             itemKey,
             fileBuffer: vacRes.buffer,
             fileName: `Empty_Rooms_Ascending_${cairoToday}.jpg`,
-            caption: `🛏️ الغرف الشاغرة بترتيب الأدوار والأرقام (${cairoToday})\nإجمالي الغرف الشاغرة: ${vacRes.count}`,
+            caption: `الغرف الشاغرة بترتيب الأدوار والأرقام (${cairoToday})\nإجمالي الغرف الشاغرة: ${vacRes.count}`,
           });
           outcomes.push({
             key: itemKey,
