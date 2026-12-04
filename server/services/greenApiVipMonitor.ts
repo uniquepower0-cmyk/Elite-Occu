@@ -96,6 +96,9 @@ const TITLE_WORDS = new Set([
 export function tokenizeNormalizedName(name: string): string[] {
   return normalizeArabicText(name)
     .toLowerCase()
+    // Normalize common Egyptian Arabic compound spacing ("عبد الحليم" -> "عبدالحليم", "ابو الوفا" -> "ابوالوفا")
+    .replace(/(^|\s)عبد\s+ال/g, '$1عبدال')
+    .replace(/(^|\s)ابو\s+ال/g, '$1ابوال')
     .replace(/[^\u0600-\u06FFa-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !TITLE_WORDS.has(w));
@@ -103,38 +106,46 @@ export function tokenizeNormalizedName(name: string): string[] {
 
 /**
  * Checks whether a patient's name appears inside a WhatsApp message using
- * Arabic-normalized sequential word matching (at least first + second name match).
+ * Arabic-normalized token matching:
+ * - Matches if >= 2 distinct tokens of the patient's name appear in the message (in order or adjacent),
+ * - OR if room number (3+ digits) AND at least 1 patient name token appear in the message.
  */
-export function doesMessageMentionPatient(messageText: string, patientName: string): boolean {
+export function doesMessageMentionPatient(
+  messageText: string,
+  patientName: string,
+  patientRoom?: string
+): boolean {
   const pWords = tokenizeNormalizedName(patientName);
   if (pWords.length < 2) return false;
+  const uniquePWords = Array.from(new Set(pWords));
+  if (uniquePWords.length < 2) return false;
   const mWords = tokenizeNormalizedName(messageText);
-  if (mWords.length < 2) return false;
+  if (mWords.length === 0) return false;
 
-  // Find first name token in message, then verify at least 2 sequential tokens (or 3 if 3+ words) match within a tight window
-  for (let i = 0; i < mWords.length; i++) {
-    if (mWords[i] !== pWords[0]) continue;
-    let matched = 1;
-    let lastPos = i;
-    for (let j = 1; j < pWords.length; j++) {
-      const target = pWords[j];
-      let foundAt = -1;
-      for (let k = lastPos + 1; k < Math.min(mWords.length, lastPos + 4); k++) {
-        if (mWords[k] === target) {
-          foundAt = k;
-          break;
-        }
-      }
-      if (foundAt !== -1) {
-        matched++;
-        lastPos = foundAt;
-      }
+  const mSet = new Set(mWords);
+  let totalTokenMatches = 0;
+  for (const pw of uniquePWords) {
+    if (mSet.has(pw)) {
+      totalTokenMatches++;
+    } else if (pw.startsWith('ال') && pw.length >= 4 && mSet.has(pw.slice(2))) {
+      totalTokenMatches++;
+    } else if (!pw.startsWith('ال') && mSet.has(`ال${pw}`)) {
+      totalTokenMatches++;
     }
-    const required = Math.min(2, pWords.length);
-    if (matched >= required) {
+  }
+
+  if (totalTokenMatches >= 2) {
+    return true;
+  }
+
+  // Fallback: if room number (e.g. "317", "401") + at least 1 name token match
+  if (patientRoom && totalTokenMatches >= 1) {
+    const roomDigits = normalizeArabicText(patientRoom).match(/\b\d{3}\b/)?.[0];
+    if (roomDigits && normalizeArabicText(messageText).includes(roomDigits)) {
       return true;
     }
   }
+
   return false;
 }
 
@@ -314,7 +325,7 @@ export function processGreenApiVipWebhook(params: {
   for (const pt of activePatients) {
     const pName = String(pt?.name || '').trim();
     if (!pName) continue;
-    if (!doesMessageMentionPatient(text, pName)) continue;
+    if (!doesMessageMentionPatient(text, pName, pt.room)) continue;
 
     const normKey = normalizeArabicText(pName).toLowerCase();
     if (dismissedSet.has(normKey)) continue;

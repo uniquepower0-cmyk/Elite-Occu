@@ -466,10 +466,13 @@ let vipExplicitlyCleared = false;
 let vipCasesCheckedFromDb = false;
 let autoVipState: AutoVipState | null = null;
 let autoVipStateCheckedFromDb = false;
+let autoVipStateLoadedAt = 0;
+const AUTO_VIP_STATE_TTL_MS = 15_000;
 
 async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
   const cairoDateStr = getCairoDateTime().dateStr;
-  if (!force && autoVipStateCheckedFromDb && autoVipState) {
+  const isFresh = Date.now() - autoVipStateLoadedAt < AUTO_VIP_STATE_TTL_MS;
+  if (!force && autoVipStateCheckedFromDb && autoVipState && isFresh) {
     const { state, rolledOver } = rolloverAutoVipStateIfNeeded(autoVipState, cairoDateStr);
     if (rolledOver) {
       autoVipState = state;
@@ -478,6 +481,7 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
     return autoVipState;
   }
 
+  const prevLastTs = autoVipState?.lastMessageTimestamp || null;
   let loaded: AutoVipState | null = null;
   try {
     const { data: node, error } = await supabaseAdmin
@@ -486,6 +490,7 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
       .eq('path', 'settings/auto_vip_state')
       .maybeSingle();
     autoVipStateCheckedFromDb = true;
+    autoVipStateLoadedAt = Date.now();
     if (!error && node?.data && typeof node.data === 'object') {
       loaded = {
         dayKey: String(node.data.dayKey || cairoDateStr),
@@ -504,6 +509,11 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
   const baseState = loaded || createEmptyAutoVipState(cairoDateStr);
   const { state, rolledOver } = rolloverAutoVipStateIfNeeded(baseState, cairoDateStr);
   autoVipState = state;
+  // If another serverless instance recorded a newer VIP message, also refresh vipCasesText from Supabase
+  if (state.lastMessageTimestamp && state.lastMessageTimestamp !== prevLastTs) {
+    vipCasesCheckedFromDb = false;
+    await ensureVipCasesLoaded().catch(() => {});
+  }
   if (rolledOver && loaded) {
     await saveAutoVipState(state).catch(() => {});
   }
@@ -513,6 +523,7 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
 async function saveAutoVipState(state: AutoVipState): Promise<void> {
   autoVipState = state;
   autoVipStateCheckedFromDb = true;
+  autoVipStateLoadedAt = Date.now();
   try {
     await supabaseAdmin
       .from('rtdb_nodes')
@@ -19633,6 +19644,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
     const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
     const activePatients = [
       ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+      ...(cumulativeLOS || []).map((p: any) => ({ name: String(p?.name || p?.patientName || ''), room: String(p?.room || '') })),
       ...(cumulativeEntries || []).map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
     ].filter((p) => p.name.trim().length > 0);
 
@@ -19655,6 +19667,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
       invalidateOccupancyResponseCache();
     } else if (result.stateChanged) {
       await saveAutoVipState(result.nextState);
+      invalidateOccupancyResponseCache();
     }
 
     return res.status(200).json({

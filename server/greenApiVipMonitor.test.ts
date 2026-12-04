@@ -182,7 +182,14 @@ describe('Green API Auto-VIP Monitor', () => {
 
   it('doesMessageMentionPatient avoids false positives on single common first names', () => {
     expect(doesMessageMentionPatient('أحمد جه النهاردة', 'أحمد محمد علي حسن')).toBe(false);
+    // Repeated token in patient name ("احمد محمد محمد ضيف") must NOT match a single "محمد"
+    expect(doesMessageMentionPatient('محمد جه النهاردة', 'احمد محمد محمد ضيف')).toBe(false);
     expect(doesMessageMentionPatient('أحمد محمد في 401', 'أحمد محمد علي حسن')).toBe(true);
+    // Compound Egyptian Arabic names ("عبد الحليم" vs "عبدالحليم", "ابو الوفا" vs "ابوالوفا")
+    expect(doesMessageMentionPatient('حالة أحمد عبد الحليم مهمة', 'احمد سالم عبدالحليم متولي')).toBe(true);
+    expect(doesMessageMentionPatient('VIP ابو الوفا عبد الحكيم', 'ابوالوفا عبدالحكيم محمود احمد')).toBe(true);
+    // Room number + 1 name token fallback
+    expect(doesMessageMentionPatient('حالة فخري غرفة 317 VIP', 'فخري عبدالحفيظ حبيب سعد', 'Bed 317')).toBe(true);
   });
 
   it('prependVipNamesToText avoids duplicating names already present', () => {
