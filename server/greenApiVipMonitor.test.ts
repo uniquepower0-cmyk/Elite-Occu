@@ -196,4 +196,44 @@ describe('Green API Auto-VIP Monitor', () => {
     const existing = 'أحمد محمد علي حسن\nManual VIP';
     expect(prependVipNamesToText(existing, ['احمد محمد علي'])).toBe(existing);
   });
+
+  it('matches English messages against Arabic hospital patient names via Egyptian phonetic skeleton', () => {
+    const arabicPatients = [
+      { name: 'احمد سالم عبدالحليم متولي', room: 'ICU Bed 7' },
+      { name: 'عمرو ابراهيم عبدالمحسن عبدالباقي', room: 'ICU VIP 3' },
+      { name: 'فخري عبدالحفيظ حبيب سعد', room: 'Bed 317' },
+    ];
+    expect(doesMessageMentionPatient('VIP case Ahmed Salem in ICU', arabicPatients[0].name, arabicPatients[0].room)).toBe(true);
+    expect(doesMessageMentionPatient('Please prioritize Amr Ibrahim', arabicPatients[1].name, arabicPatients[1].room)).toBe(true);
+    expect(doesMessageMentionPatient('Fakhry 317 is VIP', arabicPatients[2].name, arabicPatients[2].room)).toBe(true);
+    // Single common English name must NOT false-match
+    expect(doesMessageMentionPatient('Dr Ahmed arrived', arabicPatients[0].name, arabicPatients[0].room)).toBe(false);
+  });
+
+  it('records non-PII diagnostics (lastOutcome, lastMessageType, lastActivePatientsCount) and supports edited/quoted payloads', () => {
+    const state = createEmptyAutoVipState('2026-12-04');
+    const editedRes = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'outgoingMessageReceived',
+        idMessage: 'EDIT-1',
+        timestamp: 1764815774,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: {
+          typeMessage: 'editedMessage',
+          editedMessageData: { textMessage: 'VIP Ahmed Salem Metwally' },
+        },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Manual VIP',
+      currentState: state,
+      activePatients: [{ name: 'احمد سالم عبدالحليم متولي', room: 'ICU Bed 7' }],
+      currentCairoDateStr: '2026-12-04',
+    });
+
+    expect(editedRes.added).toHaveLength(1);
+    expect(editedRes.nextState.lastWebhookType).toBe('outgoingMessageReceived');
+    expect(editedRes.nextState.lastMessageType).toBe('editedMessage');
+    expect(editedRes.nextState.lastActivePatientsCount).toBe(1);
+    expect(editedRes.nextState.lastOutcome).toBe('matched_1');
+  });
 });

@@ -499,6 +499,11 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
         processedMessageIds: Array.isArray(node.data.processedMessageIds) ? node.data.processedMessageIds : [],
         lastMessageTimestamp: node.data.lastMessageTimestamp ? String(node.data.lastMessageTimestamp) : null,
         lastMessageId: node.data.lastMessageId ? String(node.data.lastMessageId) : null,
+        lastWebhookType: node.data.lastWebhookType ? String(node.data.lastWebhookType) : null,
+        lastMessageType: node.data.lastMessageType ? String(node.data.lastMessageType) : null,
+        lastExtractedTextLength: typeof node.data.lastExtractedTextLength === 'number' ? node.data.lastExtractedTextLength : 0,
+        lastActivePatientsCount: typeof node.data.lastActivePatientsCount === 'number' ? node.data.lastActivePatientsCount : 0,
+        lastOutcome: node.data.lastOutcome ? String(node.data.lastOutcome) : null,
       };
     }
   } catch (err) {
@@ -8888,13 +8893,14 @@ app.get('/api/occupancy/data', async (req, res) => {
   }
 
   const currentEtagTs = lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : 'empty');
-  const currentEtag = `"${currentEtagTs}"`;
+  const vipEtagPart = `${currentAutoVip.lastMessageTimestamp || 'none'}:${currentAutoVip.autoAddedToday.length}`;
+  const currentEtag = `"${currentEtagTs}|${vipEtagPart}"`;
   res.setHeader('ETag', currentEtag);
 
   const clientEtagRaw = typeof req.headers['if-none-match'] === 'string'
     ? req.headers['if-none-match'].replace(/^"|"$/g, '')
     : '';
-  if (!force && !isDataMissing && (req.headers['if-none-match'] === currentEtag || isSameTimestamp(clientEtagRaw, currentEtagTs))) {
+  if (!force && !isDataMissing && (req.headers['if-none-match'] === currentEtag || clientEtagRaw === `${currentEtagTs}|${vipEtagPart}`)) {
     return res.status(304).end();
   }
 
@@ -8904,6 +8910,7 @@ app.get('/api/occupancy/data', async (req, res) => {
 
   const responseCacheKey = [
     currentEtagTs,
+    vipEtagPart,
     cairoTodayStr,
     hospitalData ? hospitalData.length : -1,
     previousHospitalData ? previousHospitalData.length : -1,
@@ -19584,6 +19591,11 @@ app.get('/api/vip-cases/auto-added', async (_req, res) => {
       autoAddedToday: state.autoAddedToday,
       lastMessageTimestamp: state.lastMessageTimestamp,
       lastMessageId: state.lastMessageId,
+      lastWebhookType: state.lastWebhookType ?? null,
+      lastMessageType: state.lastMessageType ?? null,
+      lastExtractedTextLength: state.lastExtractedTextLength ?? 0,
+      lastActivePatientsCount: state.lastActivePatientsCount ?? 0,
+      lastOutcome: state.lastOutcome ?? null,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to load auto-added VIP cases' });
@@ -19633,19 +19645,24 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
       }
     }
 
-    if (!hospitalData || hospitalData.length === 0) {
+    if ((!hospitalData || hospitalData.length === 0) && (!cumulativeLOS || cumulativeLOS.length === 0)) {
       try {
-        await loadData();
+        await loadData(true);
       } catch (_) {}
     }
     await ensureVipCasesLoaded();
     const currentState = await ensureAutoVipStateLoaded(true);
 
     const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
+    const registryPatients = Object.values(patientRoomRegistry || {}).map((p: any) => ({
+      name: String(p?.name || ''),
+      room: String(p?.lastRoom || ''),
+    }));
     const activePatients = [
       ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
       ...(cumulativeLOS || []).map((p: any) => ({ name: String(p?.name || p?.patientName || ''), room: String(p?.room || '') })),
       ...(cumulativeEntries || []).map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+      ...registryPatients,
     ].filter((p) => p.name.trim().length > 0);
 
     const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;

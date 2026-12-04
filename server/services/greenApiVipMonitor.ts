@@ -17,6 +17,12 @@ export interface AutoVipState {
   processedMessageIds: string[]; // Rolling dedupe ring (last 300 message IDs)
   lastMessageTimestamp: string | null;
   lastMessageId: string | null;
+  // Non-PII diagnostics for live verification
+  lastWebhookType?: string | null;
+  lastMessageType?: string | null;
+  lastExtractedTextLength?: number;
+  lastActivePatientsCount?: number;
+  lastOutcome?: string | null;
 }
 
 export function createEmptyAutoVipState(dayKey: string): AutoVipState {
@@ -27,6 +33,11 @@ export function createEmptyAutoVipState(dayKey: string): AutoVipState {
     processedMessageIds: [],
     lastMessageTimestamp: null,
     lastMessageId: null,
+    lastWebhookType: null,
+    lastMessageType: null,
+    lastExtractedTextLength: 0,
+    lastActivePatientsCount: 0,
+    lastOutcome: null,
   };
 }
 
@@ -39,20 +50,24 @@ export function getConfiguredVipGroupId(
 export function extractGreenApiMessageText(payload: any): string {
   const md = payload?.messageData;
   if (!md) return '';
-  if (typeof md?.textMessageData?.textMessage === 'string') {
-    return md.textMessageData.textMessage;
-  }
-  if (typeof md?.extendedTextMessageData?.text === 'string') {
-    return md.extendedTextMessageData.text;
-  }
-  if (typeof md?.quotedMessage?.textMessage === 'string') {
-    return md.quotedMessage.textMessage;
-  }
-  if (typeof md?.imageMessageData?.caption === 'string') {
-    return md.imageMessageData.caption;
-  }
-  if (typeof md?.documentMessageData?.caption === 'string') {
-    return md.documentMessageData.caption;
+  const candidates = [
+    md?.textMessageData?.textMessage,
+    md?.extendedTextMessageData?.text,
+    md?.editedMessageData?.textMessage,
+    md?.editedMessageData?.text,
+    md?.quotedMessage?.textMessage,
+    md?.quotedMessage?.extendedTextMessageData?.text,
+    md?.imageMessageData?.caption,
+    md?.videoMessageData?.caption,
+    md?.documentMessageData?.caption,
+    md?.fileMessageData?.caption,
+    md?.buttonsResponseMessage?.selectedDisplayText,
+    md?.templateButtonReplyMessage?.selectedDisplayText,
+  ];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c;
+    }
   }
   return '';
 }
@@ -96,19 +111,113 @@ const TITLE_WORDS = new Set([
 export function tokenizeNormalizedName(name: string): string[] {
   return normalizeArabicText(name)
     .toLowerCase()
-    // Normalize common Egyptian Arabic compound spacing ("عبد الحليم" -> "عبدالحليم", "ابو الوفا" -> "ابوالوفا")
+    // Normalize common Egyptian Arabic & English compound spacing ("عبد الحليم" -> "عبدالحليم", "abdel halim" -> "abdelhalim")
     .replace(/(^|\s)عبد\s+ال/g, '$1عبدال')
     .replace(/(^|\s)ابو\s+ال/g, '$1ابوال')
+    .replace(/\b(abd\s*el|abdel|abd\s*al|abdal)\s+([a-z]{3,})/g, 'abdel$2')
+    .replace(/\b(abo|abu|abou)\s+(el|al)\s*([a-z]{2,})/g, 'abuel$3')
     .replace(/[^\u0600-\u06FFa-z0-9\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !TITLE_WORDS.has(w));
 }
 
+const ARABIC_TO_LATIN_MAP: Record<string, string> = {
+  ا: 'a',
+  ع: 'a',
+  ء: '',
+  ئ: 'y',
+  ؤ: 'w',
+  ب: 'b',
+  ت: 't',
+  ط: 't',
+  ث: 's',
+  س: 's',
+  ص: 's',
+  ج: 'g',
+  ح: 'h',
+  ه: 'h',
+  خ: 'kh',
+  د: 'd',
+  ض: 'd',
+  ذ: 'z',
+  ز: 'z',
+  ظ: 'z',
+  ر: 'r',
+  ش: 'sh',
+  غ: 'gh',
+  ف: 'f',
+  ق: 'k',
+  ك: 'k',
+  ل: 'l',
+  م: 'm',
+  ن: 'n',
+  و: 'w',
+  ي: 'y',
+};
+
 /**
- * Checks whether a patient's name appears inside a WhatsApp message using
- * Arabic-normalized token matching:
- * - Matches if >= 2 distinct tokens of the patient's name appear in the message (in order or adjacent),
- * - OR if room number (3+ digits) AND at least 1 patient name token appear in the message.
+ * Converts either an Arabic or English name token into a shared Egyptian phonetic consonant skeleton
+ * so English messages ("Ahmed Salem", "Fakhry", "Amr Ibrahim") match Arabic hospital records.
+ */
+export function toEgyptianPhoneticKey(rawToken: string): string {
+  let token = normalizeArabicText(rawToken).toLowerCase().trim();
+  if (!token) return '';
+
+  // Strip Arabic definite article prefix ("ال") when not part of a short root
+  if (token.startsWith('ال') && token.length >= 4) {
+    token = token.slice(2);
+  }
+  // Special case: "عمرو" silent trailing waw -> "amr"
+  if (token === 'عمرو') {
+    token = 'عمر';
+  }
+
+  let latin = '';
+  if (/[\u0600-\u06FF]/.test(token)) {
+    for (const ch of token) {
+      latin += ARABIC_TO_LATIN_MAP[ch] ?? '';
+    }
+  } else {
+    latin = token.replace(/[^a-z0-9]/g, '');
+    // Strip English "el"/"al" definite prefix on long words ("elwafa" -> "wafa")
+    if ((latin.startsWith('el') || latin.startsWith('al')) && latin.length >= 5) {
+      latin = latin.slice(2);
+    }
+  }
+
+  if (!latin) return '';
+
+  // Normalize digraphs & Egyptian pronunciation equivalents before stripping vowels
+  let norm = latin
+    .replace(/ph/g, 'f')
+    .replace(/sh|ch/g, 'S')
+    .replace(/kh/g, 'X')
+    .replace(/gh/g, 'G')
+    .replace(/th/g, 's')
+    .replace(/ck|q|c/g, 'k')
+    .replace(/j/g, 'g')
+    .replace(/v/g, 'f')
+    .replace(/p/g, 'b')
+    .replace(/h$/g, '') // trailing silent h ("Sarah"/"Sara", "ساره")
+    .replace(/([a-zA-Z])\1+/g, '$1'); // collapse adjacent double letters BEFORE vowel stripping
+
+  // Preserve leading vowel marker ("a") so "Ahmed" (ahmd) != "Hamad" (hmd)
+  const startsWithVowel = /^[aeiou]/.test(norm);
+  // Keep leading 'y'/'w' as consonants ("Youssef" -> ysf, "Wael" -> wl), strip internal vowels/glides
+  const firstChar = norm[0];
+  const rest = norm
+    .slice(1)
+    .replace(/[aeiouyw]/g, '');
+
+  const skeleton = (startsWithVowel ? 'a' : firstChar) + rest;
+  return skeleton;
+}
+
+/**
+ * Checks whether a patient's name appears inside a WhatsApp message using:
+ * 1. Exact Arabic/Latin normalized token matching (including "ال" prefix & compound names),
+ * 2. Shared Arabic <-> English Egyptian phonetic skeleton matching ("Ahmed Salem" <-> "احمد سالم"),
+ * 3. Room number (3+ digits) + at least 1 strong patient name token fallback.
  */
 export function doesMessageMentionPatient(
   messageText: string,
@@ -116,20 +225,28 @@ export function doesMessageMentionPatient(
   patientRoom?: string
 ): boolean {
   const pWords = tokenizeNormalizedName(patientName);
-  if (pWords.length < 2) return false;
   const uniquePWords = Array.from(new Set(pWords));
   if (uniquePWords.length < 2) return false;
   const mWords = tokenizeNormalizedName(messageText);
   if (mWords.length === 0) return false;
 
   const mSet = new Set(mWords);
+  const mPhoneticSet = new Set(
+    mWords.map((w) => toEgyptianPhoneticKey(w)).filter((k) => k.length >= 2)
+  );
+
   let totalTokenMatches = 0;
   for (const pw of uniquePWords) {
-    if (mSet.has(pw)) {
+    const exactHit =
+      mSet.has(pw) ||
+      (pw.startsWith('ال') && pw.length >= 4 && mSet.has(pw.slice(2))) ||
+      (!pw.startsWith('ال') && mSet.has(`ال${pw}`));
+    if (exactHit) {
       totalTokenMatches++;
-    } else if (pw.startsWith('ال') && pw.length >= 4 && mSet.has(pw.slice(2))) {
-      totalTokenMatches++;
-    } else if (!pw.startsWith('ال') && mSet.has(`ال${pw}`)) {
+      continue;
+    }
+    const pKey = toEgyptianPhoneticKey(pw);
+    if (pKey.length >= 2 && mPhoneticSet.has(pKey)) {
       totalTokenMatches++;
     }
   }
@@ -149,10 +266,20 @@ export function doesMessageMentionPatient(
   return false;
 }
 
+/**
+ * Strips copied WhatsApp chat header prefixes like `[3:32 PM, 10/4/2026] Said Ibrahim Reception Elite: `
+ * so sender names in pasted WhatsApp logs are never confused with patient names.
+ */
+function stripWhatsAppSenderPrefix(line: string): string {
+  return String(line || '')
+    .replace(/^\[[^\]]+\]\s*[^:\n]{1,70}:\s*/, '')
+    .trim();
+}
+
 export function isNameAlreadyInVipText(vipCasesText: string, patientName: string): boolean {
   const lines = String(vipCasesText || '')
     .split(/\r?\n/)
-    .map((l) => l.trim())
+    .map((l) => stripWhatsAppSenderPrefix(l))
     .filter(Boolean);
   for (const line of lines) {
     if (doesMessageMentionPatient(line, patientName) || doesMessageMentionPatient(patientName, line)) {
@@ -278,6 +405,10 @@ export function processGreenApiVipWebhook(params: {
       ? new Date(tsRaw > 1e12 ? tsRaw : tsRaw * 1000).toISOString()
       : new Date().toISOString());
 
+  const messageType = payload?.messageData?.typeMessage
+    ? String(payload.messageData.typeMessage)
+    : null;
+
   const nextState: AutoVipState = {
     ...rolledState,
     autoAddedToday: [...rolledState.autoAddedToday],
@@ -285,6 +416,9 @@ export function processGreenApiVipWebhook(params: {
     processedMessageIds: [...rolledState.processedMessageIds],
     lastMessageTimestamp: messageTimestampIso,
     lastMessageId: messageId || rolledState.lastMessageId,
+    lastWebhookType: typeWebhook || null,
+    lastMessageType: messageType,
+    lastActivePatientsCount: activePatients.length,
   };
 
   if (messageId && nextState.processedMessageIds.includes(messageId)) {
@@ -307,7 +441,9 @@ export function processGreenApiVipWebhook(params: {
   }
 
   const text = extractGreenApiMessageText(payload).trim();
+  nextState.lastExtractedTextLength = text.length;
   if (!text) {
+    nextState.lastOutcome = 'empty_message_text';
     return {
       ignored: false,
       reason: 'empty_message_text',
@@ -319,8 +455,23 @@ export function processGreenApiVipWebhook(params: {
     };
   }
 
+  if (activePatients.length === 0) {
+    nextState.lastOutcome = 'no_active_patients';
+    return {
+      ignored: false,
+      reason: 'no_active_patients',
+      added: [],
+      nextVipCasesText: currentVipCasesText,
+      nextState,
+      stateChanged: true,
+      vipTextChanged: false,
+    };
+  }
+
   const added: AutoAddedVipEntry[] = [];
   const dismissedSet = new Set(nextState.dismissedNames.map((n) => normalizeArabicText(n).toLowerCase()));
+  let skippedAlreadyInVip = 0;
+  let skippedDismissed = 0;
 
   for (const pt of activePatients) {
     const pName = String(pt?.name || '').trim();
@@ -328,8 +479,14 @@ export function processGreenApiVipWebhook(params: {
     if (!doesMessageMentionPatient(text, pName, pt.room)) continue;
 
     const normKey = normalizeArabicText(pName).toLowerCase();
-    if (dismissedSet.has(normKey)) continue;
-    if (isNameAlreadyInVipText(currentVipCasesText, pName)) continue;
+    if (dismissedSet.has(normKey)) {
+      skippedDismissed++;
+      continue;
+    }
+    if (isNameAlreadyInVipText(currentVipCasesText, pName)) {
+      skippedAlreadyInVip++;
+      continue;
+    }
     if (added.some((a) => doesMessageMentionPatient(a.name, pName))) continue;
 
     const entry: AutoAddedVipEntry = {
@@ -343,6 +500,15 @@ export function processGreenApiVipWebhook(params: {
     nextState.autoAddedToday.unshift(entry);
   }
 
+  nextState.lastOutcome =
+    added.length > 0
+      ? `matched_${added.length}`
+      : skippedAlreadyInVip > 0
+      ? 'already_in_vip_text'
+      : skippedDismissed > 0
+      ? 'dismissed_before'
+      : 'no_patient_match';
+
   const nextVipCasesText =
     added.length > 0
       ? prependVipNamesToText(
@@ -353,6 +519,7 @@ export function processGreenApiVipWebhook(params: {
 
   return {
     ignored: false,
+    reason: nextState.lastOutcome,
     added,
     nextVipCasesText,
     nextState,
