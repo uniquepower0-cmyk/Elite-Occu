@@ -124,9 +124,9 @@ const MANUAL_ITEMS: Array<{
   {
     key: 'opd_schedule',
     label: 'OPD Schedule',
-    description: 'Refined OPD doctors schedule image for the chosen day.',
+    description: 'Refined OPD doctors schedule image, or Arabic closed-day message if no clinics are scheduled.',
     supportsDayMode: true,
-    kindLabel: 'Image',
+    kindLabel: 'Image / Text',
   },
   {
     key: 'empty_rooms_ascending',

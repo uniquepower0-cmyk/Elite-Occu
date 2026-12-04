@@ -88,7 +88,6 @@ export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
 export function buildMorning9amItems(): SelectedReportItem[] {
   return [
     { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
-    { key: 'insured_non_cash', dayMode: 'today' },
     { key: 'simple_or_list', dayMode: 'today' },
     { key: 'vip_sbar_text', dayMode: 'today' },
   ];
@@ -97,6 +96,7 @@ export function buildMorning9amItems(): SelectedReportItem[] {
 export function buildNight1150pmItems(): SelectedReportItem[] {
   return [
     { key: 'combined_sheets', dayMode: 'today' },
+    { key: 'insured_non_cash', dayMode: 'today' },
     { key: 'simple_or_list', dayMode: 'tomorrow' },
     { key: 'endoscopy_list', dayMode: 'tomorrow' },
     { key: 'cathlab_list', dayMode: 'tomorrow' },
@@ -279,9 +279,17 @@ export function buildEmptyProcedureWhatsAppNotice(
 ): string {
   const arabicDate = formatArabicWeekdayAndDate(isoDate) || isoDate;
   if (unit === 'endoscopy') {
-    return `لا يوجد حالات مناظير ليوم ${arabicDate}`;
+    return `لا يوجد حالات مناظير مجدولة ليوم ${arabicDate}`;
   }
   return `لا يوجد حالات قسطرة مجدولة ليوم ${arabicDate}`;
+}
+
+/**
+ * Exact Arabic closed-day WhatsApp text notice when no OPD schedule is available for targetDate.
+ */
+export function buildEmptyOpdWhatsAppNotice(isoDate: string): string {
+  const arabicDate = formatArabicWeekdayAndDate(isoDate) || isoDate;
+  return `العيادات الخارجية متوقفة ليوم ${arabicDate}`;
 }
 
 /**

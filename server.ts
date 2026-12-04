@@ -13,6 +13,7 @@ import {
   buildNight1150pmItems,
   buildMidnight1230amVipSbarItems,
   buildEmptyProcedureWhatsAppNotice,
+  buildEmptyOpdWhatsAppNotice,
   extractSbarAuthorAndTimestamp,
   formatDateTimeDisplay12h,
   formatVipSbarMessageChunks,
@@ -20489,17 +20490,26 @@ async function executeScheduledWhatsAppReports(params: {
       } else if (itemKey === 'opd_schedule') {
         const loadedOpdRaw = opdListDate || cumulativeOPDList[0]?.opdDate || '';
         const loadedOpdIso = normalizeToISODate(String(loadedOpdRaw).trim()) || String(loadedOpdRaw).trim();
-        if (!Array.isArray(cumulativeOPDList) || cumulativeOPDList.length === 0 || (loadedOpdIso && loadedOpdIso !== targetDate)) {
+        const hasOpdForTarget =
+          Array.isArray(cumulativeOPDList) &&
+          cumulativeOPDList.length > 0 &&
+          (!loadedOpdIso || loadedOpdIso === targetDate);
+
+        if (!hasOpdForTarget) {
+          const emptyOpdMsg = buildEmptyOpdWhatsAppNotice(targetDate);
+          batchEntries.push({
+            kind: 'text',
+            itemKey,
+            message: emptyOpdMsg,
+          });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
-            status: 'skipped',
-            sentCount: 0,
-            note: loadedOpdIso && loadedOpdIso !== targetDate
-              ? `Loaded OPD is for ${loadedOpdIso}, not ${targetDate}`
-              : `No OPD schedule loaded for ${targetDate}`,
+            status: 'sent_empty_notice',
+            sentCount: 1,
+            note: emptyOpdMsg,
           });
           continue;
         }
@@ -20522,14 +20532,20 @@ async function executeScheduledWhatsAppReports(params: {
             note: `${opdRes.count} clinic(s)`,
           });
         } else {
+          const emptyOpdMsg = buildEmptyOpdWhatsAppNotice(targetDate);
+          batchEntries.push({
+            kind: 'text',
+            itemKey,
+            message: emptyOpdMsg,
+          });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
-            status: 'skipped',
-            sentCount: 0,
-            note: `No active OPD clinics for ${targetDate}`,
+            status: 'sent_empty_notice',
+            sentCount: 1,
+            note: emptyOpdMsg,
           });
         }
       } else if (itemKey === 'empty_rooms_ascending') {

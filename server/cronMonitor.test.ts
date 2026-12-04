@@ -3,6 +3,7 @@ import {
   CronMonitorHistoryStore,
   MAX_CRON_HISTORY_RUNS,
   buildEmptyProcedureWhatsAppNotice,
+  buildEmptyOpdWhatsAppNotice,
   buildMorning9amItems,
   buildNight1150pmItems,
   buildMidnight1230amVipSbarItems,
@@ -32,12 +33,12 @@ describe('cronMonitorService', () => {
     else process.env.CRON_SECRET = originalSecret;
   });
 
-  it('builds exact Arabic empty-case WhatsApp notices for Endoscopy and Cath Lab', () => {
+  it('builds exact Arabic empty-case WhatsApp notices for Endoscopy, Cath Lab, and OPD', () => {
     expect(buildEmptyProcedureWhatsAppNotice('endoscopy', '2026-12-03')).toBe(
-      'لا يوجد حالات مناظير ليوم الخميس ٣ ديسمبر ٢٠٢٦'
+      'لا يوجد حالات مناظير مجدولة ليوم الخميس ٣ ديسمبر ٢٠٢٦'
     );
     expect(buildEmptyProcedureWhatsAppNotice('endoscopy', '2026-12-04')).toBe(
-      'لا يوجد حالات مناظير ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
+      'لا يوجد حالات مناظير مجدولة ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
     );
     expect(buildEmptyProcedureWhatsAppNotice('cathlab', '2026-12-03')).toBe(
       'لا يوجد حالات قسطرة مجدولة ليوم الخميس ٣ ديسمبر ٢٠٢٦'
@@ -45,13 +46,15 @@ describe('cronMonitorService', () => {
     expect(buildEmptyProcedureWhatsAppNotice('cathlab', '2026-12-04')).toBe(
       'لا يوجد حالات قسطرة مجدولة ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
     );
+    expect(buildEmptyOpdWhatsAppNotice('2026-12-04')).toBe(
+      'العيادات الخارجية متوقفة ليوم الجمعة ٤ ديسمبر ٢٠٢٦'
+    );
   });
 
   it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule', () => {
     const morning = buildMorning9amItems();
     expect(morning).toEqual([
       { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
-      { key: 'insured_non_cash', dayMode: 'today' },
       { key: 'simple_or_list', dayMode: 'today' },
       { key: 'vip_sbar_text', dayMode: 'today' },
     ]);
@@ -60,6 +63,7 @@ describe('cronMonitorService', () => {
     const byKey = Object.fromEntries(night.map((i) => [i.key, i.dayMode]));
     expect(byKey).toEqual({
       combined_sheets: 'today',
+      insured_non_cash: 'today',
       simple_or_list: 'tomorrow',
       endoscopy_list: 'tomorrow',
       cathlab_list: 'tomorrow',
