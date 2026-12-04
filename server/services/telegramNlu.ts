@@ -15,6 +15,41 @@ export interface LastTurnContext {
   lastReportId?: string;
   lastRoom?: string;
   lastPatient?: string;
+  lastSpecialty?: string;
+  lastDoctor?: string;
+  lastContractor?: string;
+  lastPatientsList?: Array<{ name: string; room?: string; mrn?: string }>;
+  lastLanguage?: UserLanguage;
+}
+
+const ARABIC_INDIC_DIGITS: Record<string, string> = {
+  '٠': '0',
+  '١': '1',
+  '٢': '2',
+  '٣': '3',
+  '٤': '4',
+  '٥': '5',
+  '٦': '6',
+  '٧': '7',
+  '٨': '8',
+  '٩': '9',
+};
+
+/**
+ * Normalizes Arabic text for accurate matching across Egyptian spelling variants:
+ * - Converts Arabic-Indic numerals (٠-٩) to Western digits (0-9)
+ * - Strips diacritics (tashkeel) and tatweel
+ * - Normalizes Alef variants (أ/إ/آ -> ا), Taa Marbuta (ة -> ه), Alef Maksura (ى -> ي)
+ */
+export function normalizeArabicText(text: string): string {
+  return String(text || '')
+    .replace(/[٠-٩]/g, (d) => ARABIC_INDIC_DIGITS[d] || d)
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export interface ExtractedEntities {
@@ -228,7 +263,7 @@ export function resolveRelativeDate(
   text: string,
   now: Date = new Date()
 ): { isoDate?: string; month?: string; expression?: string } {
-  const raw = (text || '').trim();
+  const raw = normalizeArabicText(text || '');
   if (!raw) return {};
   const low = raw.toLowerCase();
   const cairo = getCairoTodayParts(now);
@@ -254,45 +289,49 @@ export function resolveRelativeDate(
     return { month: ymMatch[0], expression: ymMatch[0] };
   }
 
-  // 4. Day before yesterday
-  if (/\b(day\s+before\s+yesterday|2\s+days?\s+ago)\b|اول\s+امبارح|أول\s+أمس|أول\s+امس/i.test(raw)) {
+  // 4. Day after tomorrow / Day before yesterday (English + Egyptian Arabic)
+  if (/\b(day\s+after\s+tomorrow|in\s+2\s+days?)\b|بعد\s+بكره|بعد\s+غد/i.test(raw)) {
+    const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, 2);
+    return { isoDate, month: isoDate.slice(0, 7), expression: 'day_after_tomorrow' };
+  }
+  if (/\b(day\s+before\s+yesterday|2\s+days?\s+ago)\b|اول\s+امبارح|اول\s+امس/i.test(raw)) {
     const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, -2);
     return { isoDate, month: isoDate.slice(0, 7), expression: 'day_before_yesterday' };
   }
 
-  // 5. N days ago / in N days
-  const daysAgoMatch = low.match(/\b(\d{1,2})\s+days?\s+ago\b/);
+  // 5. N days ago / in N days (English + Egyptian Arabic "من 3 ايام" / "بعد 3 ايام")
+  const daysAgoMatch = low.match(/\b(\d{1,2})\s+days?\s+ago\b|من\s+(\d{1,2})\s+(?:ايام|يوم)/i);
   if (daysAgoMatch) {
-    const n = Number(daysAgoMatch[1]);
+    const n = Number(daysAgoMatch[1] || daysAgoMatch[2]);
     if (n > 0 && n <= 30) {
       const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, -n);
       return { isoDate, month: isoDate.slice(0, 7), expression: `${n}_days_ago` };
     }
   }
-  const inDaysMatch = low.match(/\bin\s+(\d{1,2})\s+days?\b/);
+  const inDaysMatch = low.match(/\bin\s+(\d{1,2})\s+days?\b|بعد\s+(\d{1,2})\s+(?:ايام|يوم)/i);
   if (inDaysMatch) {
-    const n = Number(inDaysMatch[1]);
+    const n = Number(inDaysMatch[1] || inDaysMatch[2]);
     if (n > 0 && n <= 30) {
       const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, n);
       return { isoDate, month: isoDate.slice(0, 7), expression: `in_${n}_days` };
     }
   }
 
-  // 6. Yesterday / Tomorrow / Today (English + Arabic + Franco-Arabic)
-  if (/\b(yesterday|yday|embare7|embareh)\b|امس|أمس|امبارح|البارحة/i.test(raw)) {
+  // 6. Yesterday / Tomorrow / Today (English + Egyptian Arabic + Franco-Arabic)
+  if (/\b(yesterday|yday|embare7|embareh)\b|امس|امبارح|البارحه/i.test(raw)) {
     const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, -1);
     return { isoDate, month: isoDate.slice(0, 7), expression: 'yesterday' };
   }
-  if (/\b(tomorrow|tmrw|tmr|bokra|bokrah)\b|بكرة|بكره|غدا|غداً/i.test(raw)) {
+  if (/\b(tomorrow|tmrw|tmr|bokra|bokrah)\b|بكره|غدا/i.test(raw)) {
     const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, 1);
     return { isoDate, month: isoDate.slice(0, 7), expression: 'tomorrow' };
   }
-  if (/\b(today|elnharda|enharda)\b|اليوم|النهاردة|النهارده/i.test(raw)) {
+  if (/\b(today|elnharda|enharda)\b|اليوم|النهارده/i.test(raw)) {
     const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, 0);
     return { isoDate, month: isoDate.slice(0, 7), expression: 'today' };
   }
 
-  // 7. Last / Next weekday (e.g. "last Sunday", "next Tuesday")
+  // 7. Last / Next weekday (English + Egyptian Arabic "الحد اللي فات", "الخميس الجاي")
   const weekdayMatch = low.match(
     /\b(last|next)\s+(sunday|sun|monday|mon|tuesday|tues|tue|wednesday|wed|thursday|thurs|thu|friday|fri|saturday|sat)\b/i
   );
@@ -300,14 +339,40 @@ export function resolveRelativeDate(
     const dir = weekdayMatch[1].toLowerCase();
     const targetDay = WEEKDAY_NAMES[weekdayMatch[2].toLowerCase()];
     if (targetDay !== undefined) {
-      let delta: number;
-      if (dir === 'last') {
-        delta = -((cairo.weekday - targetDay + 7) % 7 || 7);
-      } else {
-        delta = (targetDay - cairo.weekday + 7) % 7 || 7;
-      }
+      const delta =
+        dir === 'last'
+          ? -((cairo.weekday - targetDay + 7) % 7 || 7)
+          : (targetDay - cairo.weekday + 7) % 7 || 7;
       const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, delta);
       return { isoDate, month: isoDate.slice(0, 7), expression: `${dir}_${weekdayMatch[2].toLowerCase()}` };
+    }
+  }
+
+  const arWeekdayMap: Record<string, number> = {
+    الحد: 0,
+    الاحد: 0,
+    الاثنين: 1,
+    التنين: 1,
+    الثلاثاء: 2,
+    التلات: 2,
+    الاربعاء: 3,
+    الاربع: 3,
+    الخميس: 4,
+    الجمعه: 5,
+    السبت: 6,
+  };
+  const arWeekdayMatch = raw.match(
+    /(الحد|الاحد|الاثنين|التنين|الثلاثاء|التلات|الاربعاء|الاربع|الخميس|الجمعه|السبت)\s+(اللي\s+فات|الماضي|الجاي|القادم)/i
+  );
+  if (arWeekdayMatch) {
+    const targetDay = arWeekdayMap[arWeekdayMatch[1]];
+    const isLast = /فات|الماضي/.test(arWeekdayMatch[2]);
+    if (targetDay !== undefined) {
+      const delta = isLast
+        ? -((cairo.weekday - targetDay + 7) % 7 || 7)
+        : (targetDay - cairo.weekday + 7) % 7 || 7;
+      const isoDate = addDaysToIso(cairo.year, cairo.month, cairo.day, delta);
+      return { isoDate, month: isoDate.slice(0, 7), expression: isLast ? 'last_weekday_ar' : 'next_weekday_ar' };
     }
   }
 
@@ -508,46 +573,101 @@ const SECTION_PHRASE_HINTS: Array<{ section: HospitalDataSection; pattern: RegEx
   { section: 'history_dates', pattern: /\b(history\s*dates?|available\s*dates?)\b|التواريخ\s*المتاحة/i },
 ];
 
+export const SECTION_TO_DEFAULT_REPORT: Partial<Record<HospitalDataSection, string>> = {
+  summary: 'refined_combined',
+  occupancy: 'occupancy_refined',
+  vacant_rooms: 'vacant_by_category',
+  admissions: 'entries',
+  discharges: 'exits',
+  dialysis: 'dialysis',
+  cash_debts: 'debts',
+  debts: 'debts',
+  insured_debts: 'insured_debts',
+  transfers: 'transfers',
+  companion_status: 'companion_refined',
+  early_discharge: 'early_discharge',
+  exceeding_alos: 'exceeding_alos',
+  los_ranking: 'los_sheet',
+  or_schedule: 'or_combined',
+  or_over_list: 'or_over_list_refined',
+  opd: 'opd_refined',
+  procedures: 'cathlab_refined',
+};
+
 const FOLLOW_UP_RE =
-  /^(and\s+|what\s+about\s+|how\s+about\s+|now\s+|also\s+|same\s+for\s+|send\s+it|download\s+it|excel\s+for\s+it|that\s+room|their\s+|his\s+|her\s+|طب\s+|و\s*بكرة|وبكرة|وامبارح|وابعته|ابعته)/i;
+  /^(and\s+|what\s+about\s+|how\s+about\s+|now\s+|also\s+|same\s+for\s+|send\s+it|download\s+it|excel\s+for\s+it|that\s+room|their\s+|his\s+|her\s+|first\s+one|second\s+one|طب\s+|و\s*بكر|وبكر|وامبارح|وابعته|ابعته|ابعتلي\s+(الكلام\s+ده|ده)\s+اكسيل|اول\s+واحد|التاني|عليه\s+كام|خطه\s+علاجه)/i;
 
 export function extractRooms(text: string): string[] {
+  const norm = normalizeArabicText(text);
   const found = new Set<string>();
   const unitRe = /\b((?:ICU\s*VIP|ICU|SICU|CCU|NICU|PICU|HomeCare)\s*\d{1,2})\b/gi;
   let m: RegExpExecArray | null;
-  while ((m = unitRe.exec(text)) !== null) {
+  while ((m = unitRe.exec(norm)) !== null) {
     found.add(m[1].replace(/\s+/g, ' ').trim().toUpperCase());
   }
   const bedRe = /\b(40[1-5]\s*[AB])\b/gi;
-  while ((m = bedRe.exec(text)) !== null) {
+  while ((m = bedRe.exec(norm)) !== null) {
     found.add(m[1].replace(/\s+/g, ' ').trim().toUpperCase());
   }
-  const explicitRoomRe = /(?:room|bed|غرفة|غرفه|اوضة|أوضة|oda)\s*#?\s*(\d{3}(?:\s*[AB])?)/gi;
-  while ((m = explicitRoomRe.exec(text)) !== null) {
+  const explicitRoomRe = /(?:room|bed|غرفه|اوضه|oda)\s*#?\s*(\d{3}(?:\s*[AB])?)/gi;
+  while ((m = explicitRoomRe.exec(norm)) !== null) {
     found.add(m[1].replace(/\s+/g, ' ').trim().toUpperCase());
   }
   return Array.from(found);
 }
 
 export function extractMrns(text: string): string[] {
-  const matches = text.match(/\b\d{5,8}\b/g) || [];
+  const norm = normalizeArabicText(text);
+  const matches = norm.match(/\b\d{5,8}\b/g) || [];
   return Array.from(new Set(matches));
 }
 
 export function extractSpecialties(text: string): string[] {
+  const norm = normalizeArabicText(text);
   const found: string[] = [];
   for (const { canonical, patterns } of SPECIALTY_SYNONYMS) {
-    if (patterns.test(text)) {
+    if (patterns.test(norm)) {
       found.push(canonical);
     }
   }
+  // Egyptian unit nicknames
+  if (/حضانات|حضانه/i.test(norm) && !found.includes('NICU')) found.push('NICU');
+  if (/(?:ال)?رعايه\s*(?:ال)?قلب|(?:ال)?عنايه\s*(?:ال)?قلب/i.test(norm) && !found.includes('CCU'))
+    found.push('CCU');
+  if (/(?:ال)?رعايه\s*(?:ال)?جراحيه|(?:ال)?عنايه\s*(?:ال)?جراحيه/i.test(norm) && !found.includes('SICU'))
+    found.push('SICU');
   return found;
 }
 
+const ARABIC_REPORT_HINTS: Array<{ pattern: RegExp; reportId: string }> = [
+  { pattern: /المدير\s*الطبي/i, reportId: 'medical_director_combined' },
+  { pattern: /الفاضي|الشاغر|الغرف\s*الفاضيه/i, reportId: 'vacant_by_category' },
+  { pattern: /القسطره|قسطره/i, reportId: 'cathlab_refined' },
+  { pattern: /المناظير|منظار/i, reportId: 'endoscopy_refined' },
+  { pattern: /المرافقين|المرافق/i, reportId: 'companion_refined' },
+  { pattern: /العمليات|عمليات/i, reportId: 'or_combined' },
+  { pattern: /العيادات|عيادات/i, reportId: 'opd_refined' },
+  { pattern: /التحويلات|تحويلات/i, reportId: 'transfers' },
+  { pattern: /الغسيل|غسيل/i, reportId: 'dialysis' },
+  { pattern: /التامين|ديون\s*تامينيه/i, reportId: 'insured_debts' },
+  { pattern: /المديونيات|الديون/i, reportId: 'debts' },
+  { pattern: /الدخول/i, reportId: 'entries' },
+  { pattern: /الخروج\s*المبكر/i, reportId: 'early_discharge' },
+  { pattern: /الخروج/i, reportId: 'exits' },
+  { pattern: /التخصصات|حسب\s*التخصص/i, reportId: 'specialty_occupancy' },
+  { pattern: /الداشبورد|الرسوم/i, reportId: 'occupancy_charts_dashboard' },
+  { pattern: /الديوتي|مدير\s*النوبتجيه/i, reportId: 'duty_combined' },
+  { pattern: /الريفايند|المجمع\s*المعدل/i, reportId: 'refined_combined' },
+];
+
 export function suggestReportIdFromText(text: string): string | undefined {
-  const low = (text || '').toLowerCase();
-  if (!/\b(sheet|excel|xlsx|report|download|file|send\s+me)\b|شيت|اكسيل|تقرير|ملف/i.test(text)) {
+  const norm = normalizeArabicText(text);
+  const low = norm.toLowerCase();
+  if (!/\b(sheet|excel|xlsx|report|download|file|send\s+me)\b|شيت|اكسيل|تقرير|ملف|ابعتلي|هاتلي/i.test(norm)) {
     return undefined;
+  }
+  for (const { pattern, reportId } of ARABIC_REPORT_HINTS) {
+    if (pattern.test(norm)) return reportId;
   }
   for (const [alias, id] of Object.entries(REPORT_SYNONYMS)) {
     const regex = new RegExp(`\\b${alias.replace(/_/g, '[\\s_]+')}\\b`, 'i');
@@ -674,7 +794,10 @@ export function validateAndRepairToolArgs(
   }
 
   if (toolName === 'download_report') {
-    const resolvedId = resolveReportId(args.report_id) || lastContext?.lastReportId;
+    const resolvedId =
+      resolveReportId(args.report_id) ||
+      lastContext?.lastReportId ||
+      (lastContext?.lastSection ? SECTION_TO_DEFAULT_REPORT[lastContext.lastSection] : undefined);
     if (!resolvedId) {
       return {
         valid: false,
@@ -696,8 +819,18 @@ export function validateAndRepairToolArgs(
   }
 
   if (toolName === 'lookup_patient') {
-    let q = String(args.query || '').trim();
-    if (!q || /^(him|her|them|that\s+room|that\s+patient|this\s+patient|this\s+room|المريض|الغرفة)$/i.test(q)) {
+    let q = normalizeArabicText(String(args.query || ''));
+    const list = lastContext?.lastPatientsList || [];
+    if (/^(first(\s+one)?|1st|اول\s+واحد|الاول)$/i.test(q) && list[0]) {
+      q = list[0].name || list[0].room || '';
+    } else if (/^(second(\s+one)?|2nd|تاني\s+واحد|التاني)$/i.test(q) && list[1]) {
+      q = list[1].name || list[1].room || '';
+    } else if (/^(third(\s+one)?|3rd|تالت\s+واحد|التالت)$/i.test(q) && list[2]) {
+      q = list[2].name || list[2].room || '';
+    } else if (
+      !q ||
+      /^(him|her|them|that\s+room|that\s+patient|this\s+patient|this\s+room|المريض|الغرفه|المريض\s+ده|الاوضه\s+دي)$/i.test(q)
+    ) {
       q = lastContext?.lastRoom || lastContext?.lastPatient || lastContext?.lastQuery || '';
     }
     if (!q) {
@@ -722,29 +855,29 @@ export function validateAndRepairToolArgs(
 
 export function formatFriendlyError(err: unknown, language: UserLanguage = 'en'): string {
   const msg = err instanceof Error ? err.message : String(err || '');
-  const isArabic = language === 'ar';
+  const isArabic = language === 'ar' || language === 'mixed';
 
   if (/abort|timeout|timed out/i.test(msg)) {
     return isArabic
-      ? 'الطلب استغرق وقتاً أطول من المعتاد. برجاء المحاولة مرة أخرى بعد ثوانٍ.'
+      ? 'الطلب طول شوية عن المعتاد، جرب تبعته تاني بعد ثواني.'
       : 'That request timed out. Please try again in a few seconds.';
   }
-  if (/NVIDIA_API_KEY|not configured/i.test(msg)) {
+  if (/GEMINI_API_KEY|NVIDIA_API_KEY|not configured/i.test(msg)) {
     return isArabic
-      ? 'خدمة المحادثة الذكية غير مفعّلة حالياً. يمكنك استخدام الأوامر السريعة: Refined أو Duty أو whatsapp أو image.'
+      ? 'المحادثة الذكية مش متفعلة حالياً. تقدر تستخدم الأوامر السريعة: Refined أو Duty أو whatsapp أو image.'
       : 'AI chat is not configured yet. You can still use quick commands: Refined, Duty, whatsapp, or image.';
   }
   if (/WhatsApp instance is not connected|Green API/i.test(msg)) {
     return isArabic
-      ? 'واتساب غير متصل حالياً على Green API. برجاء إعادة مسح رمز QR من لوحة Green API.'
+      ? 'الواتساب مش متوصل حالياً على Green API. محتاج تعيد مسح الـ QR من لوحة Green API.'
       : 'WhatsApp is currently disconnected on Green API. Please re-authorize via the Green API dashboard.';
   }
   if (/No occupancy data available/i.test(msg)) {
     return isArabic
-      ? 'لا توجد بيانات إشغال متاحة للتاريخ المطلوب.'
+      ? 'مفيش بيانات إشغال مسجلة للتاريخ ده.'
       : 'No hospital occupancy data is available for the requested date.';
   }
   return isArabic
-    ? 'حدث خطأ مؤقت أثناء تنفيذ طلبك. برجاء المحاولة مرة أخرى.'
+    ? 'حصل خطأ مؤقت وأنا بجهز الرد، جرب تاني لو سمحت.'
     : 'A temporary error occurred while processing your request. Please try again.';
 }

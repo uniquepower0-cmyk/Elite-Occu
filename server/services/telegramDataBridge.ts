@@ -1,5 +1,32 @@
 import { EventEmitter } from 'events';
 import type { Express } from 'express';
+import { normalizeArabicText } from './telegramNlu.js';
+
+const NON_INPATIENT_EXCLUSION_KEYWORDS = [
+  'homecare',
+  'home care',
+  'dialysis',
+  'غسيل',
+  'well baby',
+  'wellbaby',
+  'cath lab',
+  'cathlab',
+  'cath',
+  'endoscopy',
+  'endo',
+  'day case',
+  'daycase',
+  'outpatient',
+  'companion',
+  'مرافق',
+];
+
+export function isNonInpatientRow(patient: Record<string, any>): boolean {
+  const room = String(patient?.room || '').trim().toLowerCase();
+  const combined = `${room} ${String(patient?.contractor || '')} ${String(patient?.name || '')}`.toLowerCase();
+  if (/^or[\s-]*\d*/i.test(room) || /\bor\s*-\s*\d+/i.test(room)) return true;
+  return NON_INPATIENT_EXCLUSION_KEYWORDS.some((kw) => combined.includes(kw));
+}
 
 export interface ReportCatalogEntry {
   id: string;
@@ -615,11 +642,11 @@ function filterByQuery<T>(
   query?: string,
   maxItems = 35
 ): { unfilteredTotal: number; total: number; shown: number; items: T[]; emptyHint?: string } {
-  const q = normalizeSearchQuery(query);
+  const q = normalizeArabicText(normalizeSearchQuery(query)).toLowerCase();
   const qCompact = q.replace(/\s+/g, '');
   const filtered = q
     ? items.filter((item) => {
-        const hay = JSON.stringify(item).toLowerCase();
+        const hay = normalizeArabicText(JSON.stringify(item)).toLowerCase();
         if (hay.includes(q)) return true;
         // Also match space-collapsed room codes like "icu4" vs "icu 4"
         if (qCompact.length >= 3 && hay.replace(/\s+/g, '').includes(qCompact)) return true;
@@ -684,16 +711,27 @@ export async function queryHospitalData(
   if (section === 'vacant_rooms') {
     const vacant = await fetchInternalJson(app, '/api/occupancy/vacant-rooms');
     const byCategory: Record<string, string[]> = vacant?.byCategory || vacant || {};
-    const q = normalizeSearchQuery(searchQuery || undefined);
-    if (q) {
+    const rawQ = normalizeArabicText(searchQuery || '').toLowerCase();
+    // Support floor queries ("floor 3", "3rd floor", "التالت", "الدور التالت", "floor 4", "الرابع")
+    const floorPrefix =
+      /\b(floor\s*3|3rd\s*floor)\b|التالت|الثالث/.test(rawQ)
+        ? '3'
+        : /\b(floor\s*4|4th\s*floor)\b|الرابع/.test(rawQ)
+        ? '4'
+        : null;
+    const q = floorPrefix ? '' : normalizeArabicText(normalizeSearchQuery(searchQuery || undefined)).toLowerCase();
+
+    if (floorPrefix || q) {
       const filteredByCategory: Record<string, string[]> = {};
       let matchCount = 0;
       for (const [cat, rooms] of Object.entries(byCategory)) {
         if (!Array.isArray(rooms)) continue;
-        const catMatches = cat.toLowerCase().includes(q);
-        const matchingRooms = catMatches
+        const catMatches = q ? normalizeArabicText(cat).toLowerCase().includes(q) : false;
+        const matchingRooms = floorPrefix
+          ? rooms.filter((r) => String(r).trim().startsWith(floorPrefix))
+          : catMatches
           ? rooms
-          : rooms.filter((r) => String(r).toLowerCase().includes(q));
+          : rooms.filter((r) => normalizeArabicText(String(r)).toLowerCase().includes(q));
         if (matchingRooms.length > 0) {
           filteredByCategory[cat] = matchingRooms;
           matchCount += matchingRooms.length;
@@ -701,6 +739,7 @@ export async function queryHospitalData(
       }
       return {
         section,
+        ...(floorPrefix ? { floorFilter: `Floor ${floorPrefix}` } : {}),
         unfilteredTotal: vacant?.totalVacant ?? Object.values(byCategory).reduce((s, a) => s + (Array.isArray(a) ? a.length : 0), 0),
         total: matchCount,
         byCategory: filteredByCategory,
@@ -1006,8 +1045,11 @@ export async function queryHospitalData(
     if (roomKey) losByRoom.set(roomKey, item);
   }
 
+  const activeInpatientsOnly = activePatients.filter((p: any) => !isNonInpatientRow(p));
+  const excludedNonInpatientsCount = Math.max(0, activePatients.length - activeInpatientsOnly.length);
+
   const enrichedOccupancy =
-    losData.length > 0 && activePatients.length === 0
+    losData.length > 0 && activeInpatientsOnly.length === 0
       ? losData.map((item: any) => ({
           room: item.room || item.colB,
           name: item.name || item.colD,
@@ -1020,7 +1062,7 @@ export async function queryHospitalData(
           los: item.los,
           alos: item.alos,
         }))
-      : activePatients.map((p: any) => {
+      : activeInpatientsOnly.map((p: any) => {
           const mrnKey = String(p.mrn || '').trim();
           const roomKey = String(p.room || '').trim().toLowerCase();
           const losMatch = (mrnKey && losByMrn.get(mrnKey)) || (roomKey && losByRoom.get(roomKey));
@@ -1038,6 +1080,9 @@ export async function queryHospitalData(
           };
         });
 
+  const authoritativeAdmittedCount =
+    losData.length > 0 && !cleanDate ? losData.length : enrichedOccupancy.length;
+
   if (section === 'summary') {
     const totalPositiveDebt = debts.reduce((sum: number, d: any) => {
       const rem = parseFloat(String(d?.remaining ?? d?.balance ?? d?.amount ?? 0).replace(/[^0-9.-]+/g, ''));
@@ -1047,8 +1092,8 @@ export async function queryHospitalData(
       section: 'summary',
       dateLabel: preview?.dateLabel || cleanDate || 'current',
       counts: {
-        activePatients: activePatients.length,
-        inpatientsWithSpecialty: losData.length,
+        admittedInpatientsCount: authoritativeAdmittedCount,
+        excludedNonInpatientsCount,
         vipCount: typeof liveOccData?.vipCount === 'number' ? liveOccData.vipCount : undefined,
         orListCount: typeof liveOccData?.orListCount === 'number' ? liveOccData.orListCount : undefined,
         todayAdmissions: entries.length,
@@ -1076,7 +1121,13 @@ export async function queryHospitalData(
   return {
     section,
     dateLabel: preview?.dateLabel || cleanDate || 'current',
-    ...(section === 'occupancy' && Object.keys(bySpecialty).length > 0 ? { bySpecialty } : {}),
+    ...(section === 'occupancy'
+      ? {
+          admittedInpatientsCount: authoritativeAdmittedCount,
+          excludedNonInpatientsCount,
+          ...(Object.keys(bySpecialty).length > 0 ? { bySpecialty } : {}),
+        }
+      : {}),
     ...filterByQuery(targetList, searchQuery || undefined, 40),
   };
 }
@@ -1089,10 +1140,11 @@ export async function lookupPatientAcrossApp(
   app: Express,
   query: string
 ): Promise<Record<string, any>> {
-  const q = (query || '').trim().toLowerCase();
+  const q = normalizeArabicText(query || '').toLowerCase();
   if (!q) {
     return { error: 'Please provide a patient name, room number, or MRN to look up.' };
   }
+  const qCompact = q.replace(/\s+/g, '');
 
   const [occData, vipFormatted, approvalsData, proceduresData] = await Promise.all([
     fetchInternalJson(app, '/api/occupancy/data').catch(() => ({})),
@@ -1101,7 +1153,11 @@ export async function lookupPatientAcrossApp(
     fetchInternalJson(app, '/api/procedures/data').catch(() => ({})),
   ]);
 
-  const matches = (obj: any) => JSON.stringify(obj || '').toLowerCase().includes(q);
+  const matches = (obj: any) => {
+    const hay = normalizeArabicText(JSON.stringify(obj || '')).toLowerCase();
+    if (hay.includes(q)) return true;
+    return qCompact.length >= 3 && hay.replace(/\s+/g, '').includes(qCompact);
+  };
 
   const losMatches = (Array.isArray(occData?.losData) ? occData.losData : [])
     .filter(matches)

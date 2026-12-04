@@ -585,6 +585,11 @@ export default function App() {
       return '';
     }
   });
+  const [autoAddedVipCases, setAutoAddedVipCases] = useState<
+    Array<{ name: string; room?: string; addedAt?: string; sourceSnippet?: string }>
+  >([]);
+  const [vipGroupLastMessageTimestamp, setVipGroupLastMessageTimestamp] = useState<string | null>(null);
+  const [uncategorizingVip, setUncategorizingVip] = useState<string | null>(null);
   const [vipSaveStatus, setVipSaveStatus] = useState<'saved' | 'saving' | 'unsaved' | 'idle'>('idle');
   const [vipDischargeAutomationPaused, setVipDischargeAutomationPaused] = useState<boolean>(false);
   const [isTogglingVipAutomation, setIsTogglingVipAutomation] = useState<boolean>(false);
@@ -1559,6 +1564,12 @@ export default function App() {
       setOrListCount(data.orListCount || 0);
       setOrList(data.orList || []);
       setOverList(data.overList || []);
+      if (Array.isArray(data.autoAddedVipCases)) {
+        setAutoAddedVipCases(data.autoAddedVipCases);
+      }
+      if (data.vipGroupLastMessageTimestamp !== undefined) {
+        setVipGroupLastMessageTimestamp(data.vipGroupLastMessageTimestamp || null);
+      }
       if (typeof data.vipDischargeAutomationPaused === 'boolean') {
         setVipDischargeAutomationPaused(data.vipDischargeAutomationPaused);
       }
@@ -2194,6 +2205,34 @@ export default function App() {
       toast.error(`Download failed: ${err.message}`);
     } finally {
       setProcessing(null);
+    }
+  };
+
+  const handleUncategorizeAutoVip = async (name: string) => {
+    setUncategorizingVip(name);
+    try {
+      const res = await fetch('/api/vip-cases/uncategorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to uncategorize VIP case');
+      }
+      const nextText = String(data.vipCasesText || '');
+      setVipCases(nextText);
+      try {
+        localStorage.setItem('elite_vip_cases_permanent', nextText);
+      } catch {}
+      if (Array.isArray(data.autoAddedToday)) {
+        setAutoAddedVipCases(data.autoAddedToday);
+      }
+      toast.success(`Removed "${name}" from VIP cases.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to uncategorize VIP case');
+    } finally {
+      setUncategorizingVip(null);
     }
   };
 
@@ -5932,6 +5971,70 @@ export default function App() {
                                 {processing === 'Saving VIP Cases...' ? 'Saving changes...' : 'Save & refresh state'}
                               </button>
                             </div>
+                          </div>
+
+                          {/* Last Automatically Added VIP Cases (resets daily at 11:59 PM Cairo time; names remain in textbox) */}
+                          <div className="mt-4 pt-4 border-t border-slate-200 dark:border-[#1E3B33]">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 mb-2.5">
+                              <span className="text-xs font-semibold text-slate-800 dark:text-[#E7F0ED]">
+                                Last Automatically Added VIP Cases (Today)
+                              </span>
+                              <span className="text-[11px] font-mono text-slate-500 dark:text-[#9FB3AC]">
+                                Last VIP group message:{' '}
+                                {vipGroupLastMessageTimestamp
+                                  ? new Date(vipGroupLastMessageTimestamp).toLocaleString('en-GB', {
+                                      timeZone: 'Africa/Cairo',
+                                      day: '2-digit',
+                                      month: '2-digit',
+                                      year: 'numeric',
+                                      hour: '2-digit',
+                                      minute: '2-digit',
+                                    })
+                                  : 'None yet'}
+                              </span>
+                            </div>
+                            {autoAddedVipCases.length === 0 ? (
+                              <p className="text-xs text-slate-500 dark:text-[#9FB3AC]">
+                                No VIP cases auto-detected from WhatsApp today.
+                              </p>
+                            ) : (
+                              <ul className="space-y-1.5">
+                                {autoAddedVipCases.map((item, idx) => (
+                                  <li
+                                    key={`${item.name}-${idx}`}
+                                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] text-xs"
+                                  >
+                                    <div className="min-w-0">
+                                      <span className="font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                                        {item.name}
+                                      </span>
+                                      {item.room && (
+                                        <span className="ml-2 text-slate-600 dark:text-[#9FB3AC] font-mono">
+                                          ({item.room})
+                                        </span>
+                                      )}
+                                      {item.addedAt && (
+                                        <span className="ml-2 text-[11px] text-slate-500 dark:text-[#9FB3AC] font-mono">
+                                          {new Date(item.addedAt).toLocaleTimeString('en-GB', {
+                                            timeZone: 'Africa/Cairo',
+                                            hour: '2-digit',
+                                            minute: '2-digit',
+                                          })}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={uncategorizingVip === item.name}
+                                      onClick={() => handleUncategorizeAutoVip(item.name)}
+                                      className="px-2.5 py-1 text-[11px] font-medium rounded border border-red-300 dark:border-red-500/40 text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      {uncategorizingVip === item.name ? 'Removing...' : 'Uncategorize as VIP'}
+                                    </button>
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
                           </div>
                         </div>
 

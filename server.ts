@@ -26,6 +26,15 @@ import {
 } from './server/services/cronMonitorService.js';
 import { telegramBotService, type TelegramBotHandlers } from './server/services/telegramBotService.js';
 import { nemotronAgentService } from './server/services/nemotronAgentService.js';
+import { telegramAiRouter } from './server/services/telegramAiRouter.js';
+import {
+  createEmptyAutoVipState,
+  getConfiguredVipGroupId,
+  processGreenApiVipWebhook,
+  rolloverAutoVipStateIfNeeded,
+  uncategorizeAutoVip,
+  type AutoVipState,
+} from './server/services/greenApiVipMonitor.js';
 import {
   fetchReportBufferById,
   queryHospitalData,
@@ -455,6 +464,70 @@ let patientRoomRegistry: Record<string, { mrn?: string; name: string; lastRoom: 
 let vipCasesText = "";
 let vipExplicitlyCleared = false;
 let vipCasesCheckedFromDb = false;
+let autoVipState: AutoVipState | null = null;
+let autoVipStateCheckedFromDb = false;
+
+async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
+  const cairoDateStr = getCairoDateTime().dateStr;
+  if (!force && autoVipStateCheckedFromDb && autoVipState) {
+    const { state, rolledOver } = rolloverAutoVipStateIfNeeded(autoVipState, cairoDateStr);
+    if (rolledOver) {
+      autoVipState = state;
+      await saveAutoVipState(state).catch(() => {});
+    }
+    return autoVipState;
+  }
+
+  let loaded: AutoVipState | null = null;
+  try {
+    const { data: node, error } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', 'settings/auto_vip_state')
+      .maybeSingle();
+    autoVipStateCheckedFromDb = true;
+    if (!error && node?.data && typeof node.data === 'object') {
+      loaded = {
+        dayKey: String(node.data.dayKey || cairoDateStr),
+        autoAddedToday: Array.isArray(node.data.autoAddedToday) ? node.data.autoAddedToday : [],
+        dismissedNames: Array.isArray(node.data.dismissedNames) ? node.data.dismissedNames : [],
+        processedMessageIds: Array.isArray(node.data.processedMessageIds) ? node.data.processedMessageIds : [],
+        lastMessageTimestamp: node.data.lastMessageTimestamp ? String(node.data.lastMessageTimestamp) : null,
+        lastMessageId: node.data.lastMessageId ? String(node.data.lastMessageId) : null,
+      };
+    }
+  } catch (err) {
+    console.warn('[Auto-VIP] Could not load settings/auto_vip_state from Supabase:', err);
+    autoVipStateCheckedFromDb = true;
+  }
+
+  const baseState = loaded || createEmptyAutoVipState(cairoDateStr);
+  const { state, rolledOver } = rolloverAutoVipStateIfNeeded(baseState, cairoDateStr);
+  autoVipState = state;
+  if (rolledOver && loaded) {
+    await saveAutoVipState(state).catch(() => {});
+  }
+  return autoVipState;
+}
+
+async function saveAutoVipState(state: AutoVipState): Promise<void> {
+  autoVipState = state;
+  autoVipStateCheckedFromDb = true;
+  try {
+    await supabaseAdmin
+      .from('rtdb_nodes')
+      .upsert(
+        {
+          path: 'settings/auto_vip_state',
+          data: state,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'path' }
+      );
+  } catch (err) {
+    console.error('[Auto-VIP] Failed to persist settings/auto_vip_state:', err);
+  }
+}
 let isServerHydrated = false;
 let earlyDischargeRoomsText = "";
 let pendingDischargePatientsText = "";
@@ -4134,6 +4207,7 @@ async function saveData() {
   try {
     // Permanent VIP Cases Safeguard: never overwrite settings/vip_cases with an uninitialized empty string
     await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
 
     const cairo = getCairoDateTime();
     if (
@@ -8786,6 +8860,7 @@ app.get('/api/occupancy/data', async (req, res) => {
     }
   }
   await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
 
   // Proactive 9:59 PM Cairo OPD auto-purge (idempotent, 0 DB calls once purged)
   try {
@@ -8956,6 +9031,8 @@ app.get('/api/occupancy/data', async (req, res) => {
         companionStatus: cumulativeCompanionStatus,
         losData: cumulativeLOS,
         vipCasesText: vipCasesText,
+        autoAddedVipCases: currentAutoVip.autoAddedToday,
+        vipGroupLastMessageTimestamp: currentAutoVip.lastMessageTimestamp,
         vipDischargeAutomationPaused: vipDischargeAutomationPaused,
         earlyDischargeRoomsText: earlyDischargeRoomsText,
         pendingDischargePatientsText: pendingDischargePatientsText,
@@ -8991,6 +9068,8 @@ app.get('/api/occupancy/data', async (req, res) => {
         companionStatus: cumulativeCompanionStatus,
         losData: cumulativeLOS,
         vipCasesText: vipCasesText,
+        autoAddedVipCases: currentAutoVip.autoAddedToday,
+        vipGroupLastMessageTimestamp: currentAutoVip.lastMessageTimestamp,
         vipDischargeAutomationPaused: vipDischargeAutomationPaused,
         earlyDischargeRoomsText: earlyDischargeRoomsText,
         pendingDischargePatientsText: pendingDischargePatientsText,
@@ -9018,6 +9097,7 @@ app.get('/api/occupancy/data', async (req, res) => {
 
 app.get('/api/vip-cases', async (req, res) => {
   await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
   res.json({ text: vipCasesText });
 });
 
@@ -9026,6 +9106,7 @@ async function buildFormattedVipCasesText(
   reqDate?: string | null
 ): Promise<{ text: string; count: number; error?: string }> {
   await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
   const currentText = typeof overrideText === 'string' ? overrideText : vipCasesText;
   if (!currentText) {
     return {
@@ -10129,6 +10210,7 @@ async function reconcileAndNotifyVipEvents(params: {
     return { sentDischarges: 0, sentAdmissions: 0 };
   }
   await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
   if (!vipCasesText || !vipCasesText.trim()) {
     return { sentDischarges: 0, sentAdmissions: 0 };
   }
@@ -10647,6 +10729,11 @@ async function checkEgyptianDailyReset() {
     const cairo = getCairoDateTime();
     // 0. Proactive 9:59 PM Cairo OPD auto-purge check (independent of Python bridge)
     await checkOpdAutoPurge();
+
+    // 0b. Roll over the daily "Last Automatically Added VIP Cases" display list when Cairo day changes
+    try {
+      await ensureAutoVipStateLoaded();
+    } catch (_) {}
 
     // 1. Scheduled check at 11:59 PM (23:59) Cairo time
     if (cairo.hours === 23 && cairo.minutes === 59) {
@@ -12552,6 +12639,7 @@ app.post('/api/reports/vip_cases_medical_updates', async (req, res) => {
     try { await loadData(); } catch (_) {}
   }
   await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
   const rawPlans = (Array.isArray(plans) && plans.length > 0) ? plans : cumulativeMedicalPlans;
   const plansToUse = rawPlans.map((p: any) => (p && p.sbar === undefined ? { ...p, sbar: p.colAH || '' } : p));
   
@@ -19437,10 +19525,10 @@ const telegramBotHandlers: TelegramBotHandlers = {
     return executeSendRefinedCombinedImagesToWhatsApp(null);
   },
   onNaturalLanguage: async (chatId, text) => {
-    if (!nemotronAgentService.isConfigured()) {
+    if (!telegramAiRouter.isAnyConfigured()) {
       return null;
     }
-    const result = await nemotronAgentService.chat(chatId, text, {
+    const result = await telegramAiRouter.chat(chatId, text, {
       getHospitalData: (section, date, searchQuery) =>
         queryHospitalData(app, section, date, searchQuery),
       lookupPatient: (query) => lookupPatientAcrossApp(app, query),
@@ -19475,6 +19563,126 @@ app.get('/api/occupancy/vacant-rooms', async (_req, res) => {
   }
 });
 
+app.get('/api/vip-cases/auto-added', async (_req, res) => {
+  try {
+    const state = await ensureAutoVipStateLoaded(true);
+    return res.json({
+      success: true,
+      vipGroupId: getConfiguredVipGroupId(),
+      dayKey: state.dayKey,
+      autoAddedToday: state.autoAddedToday,
+      lastMessageTimestamp: state.lastMessageTimestamp,
+      lastMessageId: state.lastMessageId,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load auto-added VIP cases' });
+  }
+});
+
+app.post('/api/vip-cases/uncategorize', async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    if (!name) {
+      return res.status(400).json({ success: false, error: 'Patient name is required.' });
+    }
+    await ensureVipCasesLoaded();
+    const state = await ensureAutoVipStateLoaded(true);
+    const { nextVipCasesText, nextState } = uncategorizeAutoVip({
+      name,
+      currentVipCasesText: vipCasesText,
+      currentState: state,
+    });
+    vipCasesText = nextVipCasesText;
+    vipExplicitlyCleared = !vipCasesText.trim();
+    setSaveChangeType('setting');
+    await Promise.all([saveData(), saveAutoVipState(nextState)]);
+    invalidateOccupancyResponseCache();
+    return res.json({
+      success: true,
+      vipCasesText,
+      autoAddedToday: nextState.autoAddedToday,
+      lastMessageTimestamp: nextState.lastMessageTimestamp,
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to uncategorize VIP case' });
+  }
+});
+
+app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
+  try {
+    const expectedSecret = (process.env.GREEN_API_WEBHOOK_SECRET || '').trim();
+    if (expectedSecret) {
+      const provided = String(
+        req.headers['x-green-api-webhook-secret'] ||
+          req.headers['authorization']?.replace(/^Bearer\s+/i, '') ||
+          ''
+      ).trim();
+      if (provided !== expectedSecret) {
+        return res.status(403).json({ ok: false, error: 'Forbidden' });
+      }
+    }
+
+    if (!hospitalData || hospitalData.length === 0) {
+      try {
+        await loadData();
+      } catch (_) {}
+    }
+    await ensureVipCasesLoaded();
+    const currentState = await ensureAutoVipStateLoaded(true);
+
+    const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
+    const activePatients = [
+      ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+      ...(cumulativeEntries || []).map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+    ].filter((p) => p.name.trim().length > 0);
+
+    const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;
+    const result = processGreenApiVipWebhook({
+      payload: req.body,
+      vipGroupId: getConfiguredVipGroupId(),
+      currentVipCasesText: vipCasesText,
+      currentState,
+      activePatients,
+      currentCairoDateStr: getCairoDateTime().dateStr,
+      headerTimestampIso: headerTs,
+    });
+
+    if (result.vipTextChanged) {
+      vipCasesText = result.nextVipCasesText;
+      vipExplicitlyCleared = false;
+      setSaveChangeType('setting');
+      await Promise.all([saveData(), saveAutoVipState(result.nextState)]);
+      invalidateOccupancyResponseCache();
+    } else if (result.stateChanged) {
+      await saveAutoVipState(result.nextState);
+    }
+
+    return res.status(200).json({
+      ok: true,
+      ignored: result.ignored,
+      reason: result.reason,
+      addedCount: result.added.length,
+      added: result.added,
+      lastMessageTimestamp: result.nextState.lastMessageTimestamp,
+    });
+  } catch (err: any) {
+    console.error('[Green API VIP Webhook Error]:', err);
+    return res.status(200).json({ ok: false, error: err?.message || 'Internal error' });
+  }
+});
+
+app.get('/api/telegram/gemini-check', async (_req, res) => {
+  try {
+    const check = await telegramAiRouter.checkGeminiModelAvailability();
+    return res.status(check.configured ? 200 : 400).json(check);
+  } catch (err: any) {
+    return res.status(500).json({
+      configured: telegramAiRouter.isGeminiConfigured(),
+      error: err?.message || 'Failed to check Gemini model availability',
+    });
+  }
+});
+
 app.get('/api/telegram/nemotron-check', async (_req, res) => {
   try {
     const check = await nemotronAgentService.checkModelAvailability();
@@ -19489,13 +19697,22 @@ app.get('/api/telegram/nemotron-check', async (_req, res) => {
 
 app.get('/api/telegram/status', async (_req, res) => {
   try {
+    const aiStatus = {
+      gemini: {
+        configured: telegramAiRouter.isGeminiConfigured(),
+        model: telegramAiRouter.getConfiguredGeminiModel(),
+        priority: 1,
+      },
+      nemotron: {
+        configured: nemotronAgentService.isConfigured(),
+        model: nemotronAgentService.getConfiguredModel(),
+        priority: 2,
+      },
+    };
     if (!telegramBotService.isConfigured()) {
       return res.json({
         configured: false,
-        nemotron: {
-          configured: nemotronAgentService.isConfigured(),
-          model: nemotronAgentService.getConfiguredModel(),
-        },
+        ...aiStatus,
         error: 'TELEGRAM_BOT_TOKEN is not set in server environment variables.',
       });
     }
@@ -19505,10 +19722,7 @@ app.get('/api/telegram/status', async (_req, res) => {
     ]);
     return res.json({
       configured: true,
-      nemotron: {
-        configured: nemotronAgentService.isConfigured(),
-        model: nemotronAgentService.getConfiguredModel(),
-      },
+      ...aiStatus,
       bot: me,
       webhook: webhookInfo,
     });
@@ -20614,6 +20828,7 @@ async function executeScheduledWhatsAppReports(params: {
         });
       } else if (itemKey === 'vip_sbar_text') {
         await ensureVipCasesLoaded();
+  const currentAutoVip = await ensureAutoVipStateLoaded();
         const rawPlans = Array.isArray(cumulativeMedicalPlans) ? cumulativeMedicalPlans : [];
         const vipPlans = rawPlans
           .filter((p: any) => p && isPatientVip(p.colD))

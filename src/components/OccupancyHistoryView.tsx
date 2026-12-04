@@ -246,14 +246,16 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
 
   return (
     <div className="space-y-6 animate-fade-in" id="occupancy-history-container">
-      {/* Top Banner & Cairo Schedule Indicator */}
-      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-5">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-200 dark:border-[#1E3B33] pb-4">
+      {/* Header & Actions */}
+      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg px-5 py-4">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
-            <h2 className="text-lg font-semibold text-slate-900 dark:text-[#E7F0ED]">Reference archives</h2>
-            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
-              Saved snapshots preserved by date at reset and daily auto-reset at 11:59 PM (Egyptian time).
-            </p>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-[#E7F0ED]">Occupancy History</h2>
+            <div className="text-xs text-slate-500 dark:text-[#9FB3AC] mt-0.5 flex items-center gap-2 flex-wrap font-mono tabular-nums">
+              <span>{dates.length}/30 days archived</span>
+              <span>·</span>
+              <span>Cairo: {cairoStatus?.cairoTime || '—'}</span>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
@@ -262,10 +264,10 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
               onClick={handleTakeManualSnapshot}
               disabled={takingSnapshot}
               type="button"
-              className="px-4 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+              className="px-3.5 py-2 bg-brand-primary hover:bg-brand-hover text-white dark:text-[#062019] text-[13px] font-semibold rounded-md transition-colors flex items-center gap-2 disabled:opacity-50 cursor-pointer"
             >
               <Camera size={15} />
-              {takingSnapshot ? 'Archiving snapshot...' : 'Take reference snapshot now'}
+              {takingSnapshot ? 'Saving...' : 'Save Snapshot'}
             </button>
             <button
               id="refresh-occupancy-history-btn"
@@ -277,39 +279,6 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
             >
               <RefreshCw size={16} />
             </button>
-          </div>
-        </div>
-
-        {/* Schedule & Persistence Notice */}
-        <div className="mt-4 grid grid-cols-1 md:grid-cols-3 gap-3 text-[13px]">
-          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
-            <Clock size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">30-day rolling archive and auto-reset</div>
-              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
-                Retains up to <strong>30 days</strong> of daily snapshots ({dates.length}/30 stored). Saving day 31 automatically evicts the oldest day from RTDB &amp; database.
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
-            <ShieldCheck size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
-            <div>
-              <div className="font-semibold text-slate-900 dark:text-[#E7F0ED]">Permanent MTD analytics and VIP cases</div>
-              <div className="text-slate-600 dark:text-[#9FB3AC] text-[13px] mt-0.5">
-                <strong>MTD &amp; Monthly Cumulative Analytics</strong> and <strong>VIP Cases</strong> entered in the textbox are preserved forever.
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg p-3.5 flex items-start gap-2.5">
-            <Database size={16} className="text-slate-600 dark:text-[#9FB3AC] shrink-0 mt-0.5" />
-            <div>
-              <div className="font-medium text-slate-600 dark:text-[#9FB3AC] text-[13px]">Current Cairo time</div>
-              <div className="text-slate-900 dark:text-[#E7F0ED] text-[13px] mt-1 font-mono tabular-nums font-semibold">
-                {cairoStatus?.cairoTime || 'Loading time...'}
-              </div>
-            </div>
           </div>
         </div>
       </div>

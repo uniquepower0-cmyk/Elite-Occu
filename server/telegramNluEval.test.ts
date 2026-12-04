@@ -3,12 +3,14 @@ import {
   matchFastPathIntent,
   detectUserLanguage,
   extractEntities,
+  normalizeArabicText,
   resolveRelativeDate,
   validateAndRepairToolArgs,
   formatFriendlyError,
   type FastPathIntent,
   type UserLanguage,
 } from './services/telegramNlu';
+import { queryHospitalData } from './services/telegramDataBridge';
 import {
   NemotronAgentService,
   sanitizeReplyText,
@@ -190,7 +192,7 @@ describe('Telegram NLU Eval Suite (65+ realistic messages)', () => {
     expect(detectUserLanguage('kam 7ala fady?')).toBe('mixed');
 
     expect(formatFriendlyError(new Error('The operation was aborted (timeout)'), 'en')).toContain('timed out');
-    expect(formatFriendlyError(new Error('The operation was aborted (timeout)'), 'ar')).toContain('وقتاً');
+    expect(formatFriendlyError(new Error('The operation was aborted (timeout)'), 'ar')).toContain('الطلب طول');
     expect(formatFriendlyError(new Error('WhatsApp instance is not connected'), 'en')).toContain('Green API');
     expect(formatFriendlyError(new Error('NVIDIA_API_KEY missing'), 'en')).toContain('Refined');
 
@@ -299,5 +301,147 @@ describe('NemotronAgentService multi-turn follow-up context & arg repair integra
     const turn2ReqBody = JSON.parse(fakeFetch.mock.calls[2][1].body);
     expect(turn2ReqBody.messages[0].content).toContain('[Previous Turn Context]');
     expect(turn2ReqBody.messages[0].content).toContain('room=ICU VIP 6');
+  });
+
+  // 7. Egyptian Arabic NLU, Orthographic Normalization, Ordinals & 49-Admitted Parity (20+ extra cases)
+  it('normalizes Arabic orthography and Arabic-Indic numerals', () => {
+    expect(normalizeArabicText('أحمد موسى ٣٠٦ غرفة إستقبال')).toBe('احمد موسي 306 غرفه استقبال');
+  });
+
+  const egyptianDateCases: Array<[string, string]> = [
+    ['عمليات بعد بكرة', '2026-12-03'],
+    ['تقرير أول امبارح', '2026-11-29'],
+    ['إشغال من ٣ أيام', '2026-11-28'],
+    ['عمليات الأحد اللي فات', '2026-11-29'],
+    ['عمليات الخميس الجاي', '2026-12-03'],
+  ];
+
+  it.each(egyptianDateCases)('Egyptian Arabic date "%s" -> %s', (input, expectedIso) => {
+    expect(resolveRelativeDate(input, REF_NOW).isoDate).toBe(expectedIso);
+  });
+
+  const egyptianEntityCases: Array<{
+    msg: string;
+    room?: string;
+    specialty?: string;
+    section?: string;
+    reportId?: string;
+  }> = [
+    { msg: 'مين في غرفة ٣٠٦؟', room: '306' },
+    { msg: 'فيه كام حالة في الحضانات دلوقتي؟', specialty: 'NICU' },
+    { msg: 'كام حالة في رعاية القلب؟', specialty: 'CCU' },
+    { msg: 'إيه أخبار الرعاية الجراحية؟', specialty: 'SICU' },
+    { msg: 'ابعت شيت العمليات', reportId: 'or_combined' },
+    { msg: 'ابعت شيت الغرف الفاضية', reportId: 'vacant_by_category' },
+    { msg: 'ابعت شيت الغسيل', reportId: 'dialysis' },
+    { msg: 'فيه غرف فاضية في الدور التالت؟', section: 'vacant_rooms' },
+  ];
+
+  it.each(egyptianEntityCases)('Egyptian entity "$msg"', (tc) => {
+    const hints = extractEntities(tc.msg, REF_NOW);
+    if (tc.room) expect(hints.rooms).toContain(tc.room);
+    if (tc.specialty) expect(hints.specialties).toContain(tc.specialty);
+    if (tc.section) expect(hints.suggestedSection).toBe(tc.section);
+    if (tc.reportId) expect(hints.suggestedReportId).toBe(tc.reportId);
+  });
+
+  it('resolves ordinal follow-ups ("أول واحد" / "second one") from lastPatientsList', () => {
+    const ctx = {
+      lastPatientsList: [
+        { name: 'أحمد محمد علي', room: '401 A', mrn: '1001' },
+        { name: 'سارة خالد', room: 'ICU VIP 6', mrn: '1002' },
+      ],
+    };
+    const r1 = validateAndRepairToolArgs('lookup_patient', { query: 'أول واحد' }, ctx);
+    expect(r1.valid).toBe(true);
+    expect(r1.args.query).toBe('أحمد محمد علي');
+
+    const r2 = validateAndRepairToolArgs('lookup_patient', { query: 'second one' }, ctx);
+    expect(r2.valid).toBe(true);
+    expect(r2.args.query).toBe('سارة خالد');
+  });
+
+  it('maps "send it as excel" follow-up to the default report for the previous section', () => {
+    const r1 = validateAndRepairToolArgs(
+      'download_report',
+      { report_id: 'it' },
+      { lastSection: 'or_schedule' }
+    );
+    expect(r1.valid).toBe(true);
+    expect(r1.args.report_id).toBe('or_combined');
+
+    const r2 = validateAndRepairToolArgs(
+      'download_report',
+      { report_id: '' },
+      { lastSection: 'vacant_rooms' }
+    );
+    expect(r2.valid).toBe(true);
+    expect(r2.args.report_id).toBe('vacant_by_category');
+  });
+
+  it('reports exact admitted inpatient count (excluding HomeCare, Dialysis, Well Baby, Cath Lab, Endoscopy, Day Case, OR)', async () => {
+    const fakeApp: any = (req: any, res: any) => {
+      const path = String(req.url || '');
+      const sendJson = (payload: any) => {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(payload));
+      };
+      if (path.startsWith('/api/reports/refined-combined-preview')) {
+        return sendJson({
+          activePatients: [
+            // 2 genuine admitted inpatients
+            { room: '401 A', mrn: '1001', name: 'أحمد محمد', department: 'Cardiology', doctor: 'Dr. A', los: 1, contractor: 'Bupa' },
+            { room: 'ICU VIP 6', mrn: '1002', name: 'سارة خالد', department: 'Internal Medicine', doctor: 'Dr. B', los: 3, contractor: 'Cash' },
+            // 5 non-inpatient rows that MUST be excluded from admittedInpatientsCount
+            { room: 'HomeCare 1', mrn: '2001', name: 'Home Patient', department: 'HomeCare', doctor: 'Dr. C', los: 1, contractor: 'Cash' },
+            { room: 'Dialysis 2', mrn: '2002', name: 'Dialysis Patient', department: 'Nephrology', doctor: 'Dr. D', los: 0, contractor: 'Bupa' },
+            { room: 'Well Baby 1', mrn: '2003', name: 'Newborn Baby', department: 'Pediatrics', doctor: 'Dr. E', los: 1, contractor: 'Cash' },
+            { room: 'Cath Lab 1', mrn: '2004', name: 'Cath Patient', department: 'Cardiology', doctor: 'Dr. F', los: 0, contractor: 'Cash' },
+            { room: 'OR 1', mrn: '2005', name: 'OR Patient', department: 'Surgery', doctor: 'Dr. G', los: 0, contractor: 'Cash' },
+          ],
+          entries: [],
+          dialysis: [],
+          discharged: [],
+          debts: [],
+          transfers: [],
+        });
+      }
+      if (path.startsWith('/api/occupancy/data')) {
+        return sendJson({
+          lastUpdated: '2026-12-01T12:00:00Z',
+          losData: [
+            { room: '401 A', mrn: '1001', name: 'أحمد محمد', specialty: 'Cardiology', doctor: 'Dr. A', los: 1, contractor: 'Bupa' },
+            { room: 'ICU VIP 6', mrn: '1002', name: 'سارة خالد', specialty: 'Internal Medicine', doctor: 'Dr. B', los: 3, contractor: 'Cash' },
+          ],
+        });
+      }
+      if (path.startsWith('/api/occupancy/vacant-rooms')) {
+        return sendJson({
+          totalVacant: 2,
+          byCategory: {
+            Single: ['305'],
+            VIP: ['410'],
+          },
+        });
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    };
+
+    const summary: any = await queryHospitalData(fakeApp, 'summary');
+    // Must report 2 true admitted inpatients (matching losData), NOT 7 raw rows!
+    expect(summary.counts.admittedInpatientsCount).toBe(2);
+    expect(summary.counts.excludedNonInpatientsCount).toBe(5);
+
+    const occ: any = await queryHospitalData(fakeApp, 'occupancy');
+    expect(occ.admittedInpatientsCount).toBe(2);
+    expect(occ.items).toHaveLength(2);
+
+    // Floor filter in Egyptian Arabic ("التالت" -> 3rd floor)
+    const floor3: any = await queryHospitalData(fakeApp, 'vacant_rooms', null, 'الدور التالت');
+    expect(floor3.floorFilter).toBe('Floor 3');
+    expect(floor3.total).toBe(1);
+    expect(floor3.byCategory.Single).toEqual(['305']);
   });
 });

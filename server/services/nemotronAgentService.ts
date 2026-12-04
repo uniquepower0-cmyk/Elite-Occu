@@ -119,7 +119,7 @@ export function splitTelegramMessage(text: string, maxLen = 4000): string[] {
   return chunks;
 }
 
-const AGENT_TOOLS = [
+export const AGENT_TOOLS = [
   {
     type: 'function',
     function: {
@@ -273,16 +273,22 @@ export function buildSystemPrompt(
     'Role: Elite Hospital Occupancy Assistant on Telegram with live read/report access to all app tabs.',
     `Now: ${getCairoDateStringNow(now)}. All dates use Africa/Cairo timezone.`,
     'Glossary: LOS=Length of Stay (days), ALOS=Average/Target LOS, OR=Operating Room, OPD=Outpatient Clinics, SBAR=Medical Plan (Situation/Background/Assessment/Recommendation), VIP=VIP Patients, DC=Day Case, ICU/SICU/CCU/NICU/PICU=Closed Critical Units, MRN=Medical Record Number, Mazingers=Hospital WhatsApp Group, Cath Lab=Cardiac Catheterization, Endo=Endoscopy.',
-    'Tool rules:',
+    'Tool & accuracy rules:',
     '- Always call a tool for live data, files, or health checks. NEVER invent numbers, patient names, rooms, plans, or latencies.',
+    '- Admitted cases count: ALWAYS report `admittedInpatientsCount` (true hospital inpatients, excluding HomeCare, Dialysis, OR, Well Baby, Cath Lab, Endoscopy, Day Case). Never report raw unfiltered rows as admitted inpatients.',
     '- Specific patient/room/MRN -> lookup_patient. System/gateway/WhatsApp/sync/DB/logins -> get_system_health. Lists/counts/specialties/MTD/history -> get_hospital_data. Excel file -> download_report.',
-    '- Leave search_query EMPTY unless filtering by a specific specialty, doctor, contractor, room, or name. NEVER put dates or generic words ("today", "yesterday", "cases", "admitted") in search_query.',
-    '- Ambiguity: if a request has multiple plausible meanings, pick the most likely one, answer it, and briefly state your assumption; ask 1 short clarifying question ONLY if completely unresolvable.',
-    'Output rules:',
-    '- Reply concisely with clean bullet points. No raw JSON, no <think> tags, no markdown tables.',
-    '- Use exact numbers and dates (YYYY-MM-DD) straight from tool output. If 0 results, state clearly whether the section is empty or only the filter matched 0 (cite unfilteredTotal if > 0).',
-    '- Language: match the user language (Arabic -> Arabic, English -> English, mixed/Franco-Arabic -> clear Arabic or English matching user tone).',
+    '- Leave search_query EMPTY unless filtering by a specific specialty, doctor, contractor, room, floor, or name. NEVER put dates or generic words ("today", "yesterday", "cases", "admitted") in search_query.',
+    '- Ambiguity: pick the most likely interpretation, answer it, and briefly state your assumption; ask 1 short clarifying question ONLY if completely unresolvable.',
+    'Voice & formatting rules:',
+    '- Reply concisely with clean bullet points. No raw JSON, no <think> tags, no markdown tables, no robotic filler ("Certainly!", "I would be delighted...").',
+    '- Arabic or Franco-Arabic input -> warm, crisp Egyptian medical Arabic (e.g. "حالياً في 49 حالة محجوزة..." / "مفيش حالات..."), keeping standard medical acronyms (ICU, VIP, ALOS, SBAR, OR, MRN) and Western digits (49, 306, 2026-12-04).',
+    '- English input -> crisp, direct clinical-executive English with exact units (days, EGP, ms, cases, %).',
+    '- If a filter returns 0 rows, state clearly whether the section is empty or only the filter matched 0 (cite unfilteredTotal if > 0).',
     '- For download_report, confirm the attached filename briefly. For send_whatsapp_report: reply "Sent to Mazingers" (combined_excel) or "Combined Images sent to Mazingers" (refined_images).',
+    'Few-shot style examples:',
+    'Q: "كام حالة محجوزة دلوقتي؟" -> "• إجمالي الحالات المحجوزة حالياً: 49 حالة\\n• أبرز التخصصات: ICU (12)، جراحة عامة (11)، أطفال (8)\\n• حالات VIP: 5 حالات"',
+    'Q: "How many cardiology cases?" -> "• Admitted Cardiology cases: 2 (out of 49 total inpatients)\\n• CCU 1 — Patient Name (Dr. X, LOS: 3 days)"',
+    'Q: "فيه غرف فاضية في التالت؟" -> "• الغرف الفاضية في الدور التالت (4 غرف):\\n  - VIP: 309\\n  - Standard: 301, 302, 305"',
   ];
 
   if (hints) {
@@ -298,14 +304,31 @@ export function buildSystemPrompt(
     lines.push(`[Pre-parsed NLU Hints]: ${hintParts.join(' | ')}`);
   }
 
-  if (lastContext && (lastContext.lastTool || lastContext.lastSection || lastContext.lastRoom || lastContext.lastReportId)) {
+  if (
+    lastContext &&
+    (lastContext.lastTool ||
+      lastContext.lastSection ||
+      lastContext.lastRoom ||
+      lastContext.lastSpecialty ||
+      lastContext.lastReportId ||
+      (lastContext.lastPatientsList && lastContext.lastPatientsList.length > 0))
+  ) {
     const ctxParts: string[] = [];
     if (lastContext.lastTool) ctxParts.push(`tool=${lastContext.lastTool}`);
     if (lastContext.lastSection) ctxParts.push(`section=${lastContext.lastSection}`);
     if (lastContext.lastDate) ctxParts.push(`date=${lastContext.lastDate}`);
+    if (lastContext.lastSpecialty) ctxParts.push(`specialty=${lastContext.lastSpecialty}`);
     if (lastContext.lastQuery) ctxParts.push(`query=${lastContext.lastQuery}`);
     if (lastContext.lastRoom) ctxParts.push(`room=${lastContext.lastRoom}`);
     if (lastContext.lastReportId) ctxParts.push(`report=${lastContext.lastReportId}`);
+    if (lastContext.lastLanguage) ctxParts.push(`prev_lang=${lastContext.lastLanguage}`);
+    if (lastContext.lastPatientsList && lastContext.lastPatientsList.length > 0) {
+      const top = lastContext.lastPatientsList
+        .slice(0, 5)
+        .map((p, idx) => `${idx + 1}:${p.name}${p.room ? `(${p.room})` : ''}`)
+        .join(', ');
+      ctxParts.push(`patients=[${top}]`);
+    }
     lines.push(`[Previous Turn Context]: ${ctxParts.join(' | ')}`);
   }
 
@@ -552,7 +575,9 @@ export class NemotronAgentService {
 
     const updatedContext: LastTurnContext = {
       ...lastContext,
+      lastLanguage: hints.language,
       ...(hints.rooms[0] ? { lastRoom: hints.rooms[0] } : {}),
+      ...(hints.specialties[0] ? { lastSpecialty: hints.specialties[0] } : {}),
       ...(hints.isoDate ? { lastDate: hints.isoDate } : {}),
     };
 
@@ -618,6 +643,17 @@ export class NemotronAgentService {
               args.date,
               args.search_query
             );
+            if (Array.isArray(toolOutput?.items) && toolOutput.items.length > 0) {
+              const pts = toolOutput.items
+                .slice(0, 8)
+                .map((it: any) => ({
+                  name: String(it?.name || it?.patientName || '').trim(),
+                  room: String(it?.room || it?.orRoom || '').trim() || undefined,
+                  mrn: String(it?.mrn || '').trim() || undefined,
+                }))
+                .filter((p: any) => p.name);
+              if (pts.length > 0) updatedContext.lastPatientsList = pts;
+            }
           } else if (fnName === 'lookup_patient') {
             updatedContext.lastQuery = String(args.query);
             updatedContext.lastPatient = String(args.query);

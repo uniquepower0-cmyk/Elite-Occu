@@ -1,0 +1,192 @@
+import { describe, it, expect } from 'vitest';
+import {
+  DEFAULT_VIP_GROUP_ID,
+  createEmptyAutoVipState,
+  doesMessageMentionPatient,
+  prependVipNamesToText,
+  rolloverAutoVipStateIfNeeded,
+  processGreenApiVipWebhook,
+  uncategorizeAutoVip,
+} from './services/greenApiVipMonitor';
+
+const SAMPLE_PATIENTS = [
+  { name: 'أحمد محمد علي حسن', room: '401 A' },
+  { name: 'موسى إبراهيم السيد', room: 'ICU VIP 6' },
+  { name: 'Sara Khaled Mansour', room: '305' },
+];
+
+describe('Green API Auto-VIP Monitor', () => {
+  it('strictly ignores messages from any chat/group other than the VIP group', () => {
+    const state = createEmptyAutoVipState('2026-12-01');
+    const res = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'MSG-OTHER-1',
+        timestamp: 1764590400,
+        senderData: { chatId: '120363999999999999@g.us' },
+        messageData: { textMessageData: { textMessage: 'حالة VIP احمد محمد علي' } },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Manual Case 1',
+      currentState: state,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+
+    expect(res.ignored).toBe(true);
+    expect(res.added).toHaveLength(0);
+    expect(res.nextVipCasesText).toBe('Manual Case 1');
+    expect(res.vipTextChanged).toBe(false);
+  });
+
+  it('matches Arabic orthographic variants (أ/ا, ى/ي) and prepends at TOP of vipCasesText', () => {
+    const state = createEmptyAutoVipState('2026-12-01');
+    const res = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'MSG-VIP-1',
+        timestamp: 1764590400,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: {
+          textMessageData: {
+            textMessage: 'يا جماعة حالة د. احمد محمد علي في 401 مهمة جداً VIP',
+          },
+        },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Existing Manual VIP 1\nExisting Manual VIP 2',
+      currentState: state,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+
+    expect(res.ignored).toBe(false);
+    expect(res.vipTextChanged).toBe(true);
+    expect(res.added).toHaveLength(1);
+    expect(res.added[0].name).toBe('أحمد محمد علي حسن');
+    expect(res.added[0].room).toBe('401 A');
+
+    // Auto-detected VIP MUST appear at the TOP before existing manual VIP cases
+    const lines = res.nextVipCasesText.split('\n');
+    expect(lines[0]).toBe('أحمد محمد علي حسن');
+    expect(lines[1]).toBe('Existing Manual VIP 1');
+    expect(lines[2]).toBe('Existing Manual VIP 2');
+    expect(res.nextState.lastMessageTimestamp).toBeTruthy();
+    expect(res.nextState.autoAddedToday).toHaveLength(1);
+  });
+
+  it('matches ى/ي Arabic variant and deduplicates duplicate idMessage webhooks', () => {
+    const state = createEmptyAutoVipState('2026-12-01');
+    const payload = {
+      typeWebhook: 'incomingMessageReceived',
+      idMessage: 'MSG-VIP-2',
+      timestamp: 1764590500,
+      senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+      messageData: {
+        extendedTextMessageData: { text: 'المريض موسي ابراهيم السيد حالة VIP' },
+      },
+    };
+
+    const first = processGreenApiVipWebhook({
+      payload,
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: '',
+      currentState: state,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+    expect(first.added).toHaveLength(1);
+    expect(first.added[0].name).toBe('موسى إبراهيم السيد');
+
+    const second = processGreenApiVipWebhook({
+      payload,
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: first.nextVipCasesText,
+      currentState: first.nextState,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+    expect(second.ignored).toBe(true);
+    expect(second.reason).toBe('duplicate_message_id');
+    expect(second.added).toHaveLength(0);
+  });
+
+  it('uncategorizeAutoVip removes from vipCasesText + autoAddedToday and prevents re-adding', () => {
+    const state = createEmptyAutoVipState('2026-12-01');
+    const added = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'MSG-VIP-3',
+        timestamp: 1764590600,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: { textMessageData: { textMessage: 'VIP Sara Khaled Mansour' } },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Manual Case A',
+      currentState: state,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+
+    expect(added.nextVipCasesText).toContain('Sara Khaled Mansour');
+
+    const uncat = uncategorizeAutoVip({
+      name: 'Sara Khaled Mansour',
+      currentVipCasesText: added.nextVipCasesText,
+      currentState: added.nextState,
+    });
+
+    expect(uncat.nextVipCasesText).toBe('Manual Case A');
+    expect(uncat.nextState.autoAddedToday).toHaveLength(0);
+    expect(uncat.nextState.dismissedNames).toContain('sara khaled mansour');
+
+    // A new message mentioning the same patient must NOT re-add them
+    const retry = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'MSG-VIP-4',
+        timestamp: 1764590700,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: { textMessageData: { textMessage: 'Again VIP Sara Khaled Mansour' } },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: uncat.nextVipCasesText,
+      currentState: uncat.nextState,
+      activePatients: SAMPLE_PATIENTS,
+      currentCairoDateStr: '2026-12-01',
+    });
+
+    expect(retry.added).toHaveLength(0);
+    expect(retry.nextVipCasesText).toBe('Manual Case A');
+  });
+
+  it('11:59 PM daily rollover clears autoAddedToday display list while preserving dismissedNames & lastMessageTimestamp', () => {
+    const initial = {
+      dayKey: '2026-12-01',
+      autoAddedToday: [{ name: 'أحمد محمد علي حسن', room: '401 A', addedAt: '2026-12-01T10:00:00.000Z' }],
+      dismissedNames: ['sara khaled mansour'],
+      processedMessageIds: ['MSG-1'],
+      lastMessageTimestamp: '2026-12-01T21:55:00.000Z',
+      lastMessageId: 'MSG-1',
+    };
+
+    const { state: next, rolledOver } = rolloverAutoVipStateIfNeeded(initial, '2026-12-02');
+    expect(rolledOver).toBe(true);
+    expect(next.dayKey).toBe('2026-12-02');
+    expect(next.autoAddedToday).toHaveLength(0);
+    // Persistent fields MUST remain intact
+    expect(next.dismissedNames).toEqual(['sara khaled mansour']);
+    expect(next.processedMessageIds).toEqual(['MSG-1']);
+    expect(next.lastMessageTimestamp).toBe('2026-12-01T21:55:00.000Z');
+  });
+
+  it('doesMessageMentionPatient avoids false positives on single common first names', () => {
+    expect(doesMessageMentionPatient('أحمد جه النهاردة', 'أحمد محمد علي حسن')).toBe(false);
+    expect(doesMessageMentionPatient('أحمد محمد في 401', 'أحمد محمد علي حسن')).toBe(true);
+  });
+
+  it('prependVipNamesToText avoids duplicating names already present', () => {
+    const existing = 'أحمد محمد علي حسن\nManual VIP';
+    expect(prependVipNamesToText(existing, ['احمد محمد علي'])).toBe(existing);
+  });
+});
