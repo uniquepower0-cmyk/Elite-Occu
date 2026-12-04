@@ -544,6 +544,31 @@ async function saveAutoVipState(state: AutoVipState): Promise<void> {
     console.error('[Auto-VIP] Failed to persist settings/auto_vip_state:', err);
   }
 }
+
+/**
+ * Targeted single-row upsert for `settings/vip_cases` ONLY.
+ * Safe on cold-start serverless lambdas: never touches `state/occupancy`, `state/los_data`,
+ * `state/or_list`, or any other hospital dataset node.
+ */
+async function saveVipCasesTextOnly(text: string): Promise<void> {
+  vipCasesText = text;
+  vipExplicitlyCleared = !text.trim();
+  vipCasesCheckedFromDb = true;
+  try {
+    await supabaseAdmin
+      .from('rtdb_nodes')
+      .upsert(
+        {
+          path: 'settings/vip_cases',
+          data: { text },
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'path' }
+      );
+  } catch (err) {
+    console.error('[VIP] Failed to persist settings/vip_cases:', err);
+  }
+}
 let isServerHydrated = false;
 let earlyDischargeRoomsText = "";
 let pendingDischargePatientsText = "";
@@ -4221,9 +4246,22 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
 async function saveData() {
   try {
+    // Cold-start safety guard: never overwrite hospital state/* rows with empty arrays on an unhydrated settings save
+    if (
+      !isServerHydrated &&
+      (!hospitalData || hospitalData.length === 0) &&
+      (!cumulativeLOS || cumulativeLOS.length === 0) &&
+      _pendingChangeType === 'setting'
+    ) {
+      console.warn('[saveData Guard] Blocked full state overwrite on cold-start setting save; persisting settings/vip_cases only.');
+      await ensureVipCasesLoaded();
+      await saveVipCasesTextOnly(vipCasesText);
+      return;
+    }
+
     // Permanent VIP Cases Safeguard: never overwrite settings/vip_cases with an uninitialized empty string
     await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+    const currentAutoVip = await ensureAutoVipStateLoaded();
 
     const cairo = getCairoDateTime();
     if (
@@ -19617,8 +19655,7 @@ app.post('/api/vip-cases/uncategorize', async (req, res) => {
     });
     vipCasesText = nextVipCasesText;
     vipExplicitlyCleared = !vipCasesText.trim();
-    setSaveChangeType('setting');
-    await Promise.all([saveData(), saveAutoVipState(nextState)]);
+    await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(nextState)]);
     invalidateOccupancyResponseCache();
     return res.json({
       success: true,
@@ -19674,8 +19711,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
     if (result.vipTextChanged) {
       vipCasesText = result.nextVipCasesText;
       vipExplicitlyCleared = false;
-      setSaveChangeType('setting');
-      await Promise.all([saveData(), saveAutoVipState(result.nextState)]);
+      await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(result.nextState)]);
       invalidateOccupancyResponseCache();
     } else if (result.stateChanged) {
       await saveAutoVipState(result.nextState);
