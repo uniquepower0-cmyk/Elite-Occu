@@ -6,6 +6,7 @@ import {
   prependVipNamesToText,
   rolloverAutoVipStateIfNeeded,
   processGreenApiVipWebhook,
+  reconcilePendingVipMessages,
   uncategorizeAutoVip,
 } from './services/greenApiVipMonitor';
 
@@ -269,5 +270,73 @@ Admitted: 03-12-2026 19:00`;
     expect(res.added).toHaveLength(1);
     expect(res.added[0].name).toBe('عبدالله محمد السعيد عبدالله');
     expect(res.nextVipCasesText.split('\n')[0]).toBe('عبدالله محمد السعيد عبدالله');
+  });
+
+  it('buffers pre-sync VIP messages (e.g. فريد كريم محمد سميح) and auto-matches once HIS syncs them', () => {
+    // 1. Message arrives BEFORE Python HIS sync has فريد كريم محمد سميح
+    const msg = 'وصول حاله فريد كريم محمد سميح\nغرفه 402-A \nد / شريف حجازي';
+    const step1 = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'FARID-PRE-1',
+        timestamp: 1764825000,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: { typeMessage: 'textMessage', textMessageData: { textMessage: msg } },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Manual VIP 1',
+      currentState: createEmptyAutoVipState('2026-12-04'),
+      activePatients: [{ name: 'أحمد محمد علي حسن', room: '401 A' }],
+      currentCairoDateStr: '2026-12-04',
+    });
+
+    expect(step1.added).toHaveLength(0);
+    expect(step1.nextState.lastOutcome).toBe('buffered_pending_sync');
+    expect(step1.nextState.pendingMessages).toHaveLength(1);
+
+    // 2. Next HIS sync brings فريد كريم محمد سميح into entries / OR / occupancy
+    const step2 = reconcilePendingVipMessages({
+      currentVipCasesText: step1.nextVipCasesText,
+      currentState: step1.nextState,
+      activePatients: [
+        { name: 'أحمد محمد علي حسن', room: '401 A' },
+        { name: 'فريد كريم محمد سميح', room: '402-A' },
+      ],
+      currentCairoDateStr: '2026-12-04',
+      nowMs: 1764825000 * 1000 + 15 * 60 * 1000,
+    });
+
+    expect(step2.added).toHaveLength(1);
+    expect(step2.added[0].name).toBe('فريد كريم محمد سميح');
+    expect(step2.nextVipCasesText.split('\n')[0]).toBe('فريد كريم محمد سميح');
+    expect(step2.nextState.pendingMessages).toHaveLength(0);
+    expect(step2.nextState.lastOutcome).toBe('reconciled_1');
+  });
+
+  it('extracts BOTH reply text and quotedMessage text so replies like "تم التوصية" still detect the quoted patient', () => {
+    const res = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'QUOTED-FARID-1',
+        timestamp: 1764826118,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: {
+          typeMessage: 'quotedMessage',
+          extendedTextMessageData: { text: 'تم التوصية يادكتور' },
+          quotedMessage: {
+            textMessage: 'وصول حاله فريد كريم محمد سميح\nغرفه 402-A \nد / شريف حجازي',
+          },
+        },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: 'Manual VIP 1',
+      currentState: createEmptyAutoVipState('2026-12-04'),
+      activePatients: [{ name: 'فريد كريم محمد سميح', room: '402-A' }],
+      currentCairoDateStr: '2026-12-04',
+    });
+
+    expect(res.added).toHaveLength(1);
+    expect(res.added[0].name).toBe('فريد كريم محمد سميح');
+    expect(res.nextVipCasesText.split('\n')[0]).toBe('فريد كريم محمد سميح');
   });
 });

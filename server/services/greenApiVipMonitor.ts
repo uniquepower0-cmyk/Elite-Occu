@@ -10,11 +10,18 @@ export interface AutoAddedVipEntry {
   sourceSnippet?: string;
 }
 
+export interface PendingVipMessage {
+  id: string;
+  text: string;
+  timestamp: string;
+}
+
 export interface AutoVipState {
   dayKey: string; // Africa/Cairo YYYY-MM-DD for 11:59 PM rollover of autoAddedToday
   autoAddedToday: AutoAddedVipEntry[];
   dismissedNames: string[]; // Normalized names manually uncategorized — never auto-added again
   processedMessageIds: string[]; // Rolling dedupe ring (last 300 message IDs)
+  pendingMessages?: PendingVipMessage[]; // Rolling 48h buffer (max 30) for pre-admission / pre-sync VIP messages
   lastMessageTimestamp: string | null;
   lastMessageId: string | null;
   // Non-PII diagnostics for live verification
@@ -25,12 +32,16 @@ export interface AutoVipState {
   lastOutcome?: string | null;
 }
 
+export const PENDING_VIP_WINDOW_MS = 48 * 60 * 60 * 1000; // 48 hours
+export const MAX_PENDING_VIP_MESSAGES = 30;
+
 export function createEmptyAutoVipState(dayKey: string): AutoVipState {
   return {
     dayKey,
     autoAddedToday: [],
     dismissedNames: [],
     processedMessageIds: [],
+    pendingMessages: [],
     lastMessageTimestamp: null,
     lastMessageId: null,
     lastWebhookType: null,
@@ -50,13 +61,12 @@ export function getConfiguredVipGroupId(
 export function extractGreenApiMessageText(payload: any): string {
   const md = payload?.messageData;
   if (!md) return '';
-  const candidates = [
+
+  const primaryCandidates = [
     md?.textMessageData?.textMessage,
     md?.extendedTextMessageData?.text,
     md?.editedMessageData?.textMessage,
     md?.editedMessageData?.text,
-    md?.quotedMessage?.textMessage,
-    md?.quotedMessage?.extendedTextMessageData?.text,
     md?.imageMessageData?.caption,
     md?.videoMessageData?.caption,
     md?.documentMessageData?.caption,
@@ -64,12 +74,31 @@ export function extractGreenApiMessageText(payload: any): string {
     md?.buttonsResponseMessage?.selectedDisplayText,
     md?.templateButtonReplyMessage?.selectedDisplayText,
   ];
-  for (const c of candidates) {
+  const quotedCandidates = [
+    md?.quotedMessage?.textMessage,
+    md?.quotedMessage?.extendedTextMessageData?.text,
+    md?.quotedMessage?.caption,
+    md?.quotedMessage?.imageMessageData?.caption,
+    md?.quotedMessage?.documentMessageData?.caption,
+  ];
+
+  const parts: string[] = [];
+  for (const c of primaryCandidates) {
     if (typeof c === 'string' && c.trim().length > 0) {
-      return c;
+      parts.push(c.trim());
+      break;
     }
   }
-  return '';
+  for (const q of quotedCandidates) {
+    if (typeof q === 'string' && q.trim().length > 0) {
+      const trimmed = q.trim();
+      if (!parts.includes(trimmed)) {
+        parts.push(trimmed);
+      }
+      break;
+    }
+  }
+  return parts.join('\n');
 }
 
 const TITLE_WORDS = new Set([
@@ -721,11 +750,25 @@ export function processGreenApiVipWebhook(params: {
     };
   }
 
+  const bufferPending = () => {
+    const existing = prunePendingMessages(nextState.pendingMessages);
+    const trimmed = text.slice(0, 250);
+    if (!existing.some((m) => m.text === trimmed)) {
+      existing.push({
+        id: messageId || `msg-${Date.now()}`,
+        text: trimmed,
+        timestamp: messageTimestampIso,
+      });
+    }
+    nextState.pendingMessages = existing.slice(-MAX_PENDING_VIP_MESSAGES);
+  };
+
   if (activePatients.length === 0) {
-    nextState.lastOutcome = 'no_active_patients';
+    bufferPending();
+    nextState.lastOutcome = 'no_active_patients_buffered';
     return {
       ignored: false,
-      reason: 'no_active_patients',
+      reason: 'no_active_patients_buffered',
       added: [],
       nextVipCasesText: currentVipCasesText,
       nextState,
@@ -734,12 +777,88 @@ export function processGreenApiVipWebhook(params: {
     };
   }
 
+  const dismissedSet = new Set(
+    nextState.dismissedNames.map((n) => normalizeArabicText(n).toLowerCase())
+  );
+  const { added, skippedAlreadyInVip, skippedDismissed } = matchMessageAgainstPatients({
+    text,
+    messageId,
+    messageTimestampIso,
+    activePatients,
+    currentVipCasesText,
+    dismissedSet,
+  });
+
+  for (const entry of added) {
+    nextState.autoAddedToday.unshift(entry);
+  }
+
+  if (added.length === 0 && skippedAlreadyInVip === 0 && skippedDismissed === 0) {
+    // Buffer for 48h so pre-admission / pre-HIS-sync VIP messages auto-match on the next HIS sync
+    bufferPending();
+    nextState.lastOutcome = 'buffered_pending_sync';
+  } else {
+    nextState.pendingMessages = prunePendingMessages(nextState.pendingMessages);
+    nextState.lastOutcome =
+      added.length > 0
+        ? `matched_${added.length}`
+        : skippedAlreadyInVip > 0
+        ? 'already_in_vip_text'
+        : 'dismissed_before';
+  }
+
+  const nextVipCasesText =
+    added.length > 0
+      ? prependVipNamesToText(
+          currentVipCasesText,
+          added.map((a) => a.name)
+        )
+      : currentVipCasesText;
+
+  return {
+    ignored: false,
+    reason: nextState.lastOutcome,
+    added,
+    nextVipCasesText,
+    nextState,
+    stateChanged: true,
+    vipTextChanged: nextVipCasesText !== currentVipCasesText,
+  };
+}
+
+function prunePendingMessages(
+  messages: PendingVipMessage[] | undefined,
+  nowMs: number = Date.now()
+): PendingVipMessage[] {
+  const list = Array.isArray(messages) ? messages : [];
+  return list
+    .filter((m) => {
+      if (!m || !m.text) return false;
+      const ts = Date.parse(m.timestamp);
+      return Number.isFinite(ts) ? nowMs - ts <= PENDING_VIP_WINDOW_MS : true;
+    })
+    .slice(-MAX_PENDING_VIP_MESSAGES);
+}
+
+function matchMessageAgainstPatients(params: {
+  text: string;
+  messageId: string;
+  messageTimestampIso: string;
+  activePatients: Array<{ name: string; room?: string }>;
+  currentVipCasesText: string;
+  dismissedSet: Set<string>;
+}): {
+  added: AutoAddedVipEntry[];
+  skippedAlreadyInVip: number;
+  skippedDismissed: number;
+} {
+  const { text, messageId, messageTimestampIso, activePatients, currentVipCasesText, dismissedSet } =
+    params;
+
   const added: AutoAddedVipEntry[] = [];
-  const dismissedSet = new Set(nextState.dismissedNames.map((n) => normalizeArabicText(n).toLowerCase()));
   let skippedAlreadyInVip = 0;
   let skippedDismissed = 0;
 
-  // Score all matching patients first so exact 3-4 word matches always outrank 2-word partial overlaps
   const scoredMatches: Array<{ pt: { name: string; room?: string }; name: string; score: number }> = [];
   for (const pt of activePatients) {
     const pName = String(pt?.name || '').trim();
@@ -761,7 +880,6 @@ export function processGreenApiVipWebhook(params: {
       skippedAlreadyInVip++;
       continue;
     }
-    // Skip weaker overlap if a higher-scoring patient with the same first name was already matched
     if (
       added.some((a) => {
         const aFirst = tokenizeNormalizedName(a.name)[0];
@@ -772,42 +890,113 @@ export function processGreenApiVipWebhook(params: {
       continue;
     }
 
-    const entry: AutoAddedVipEntry = {
+    added.push({
       name: pName,
       room: pt.room ? String(pt.room).trim() : undefined,
       addedAt: messageTimestampIso,
       sourceMessageId: messageId || undefined,
       sourceSnippet: text.slice(0, 120),
-    };
-    added.push(entry);
-    nextState.autoAddedToday.unshift(entry);
+    });
   }
 
-  nextState.lastOutcome =
-    added.length > 0
-      ? `matched_${added.length}`
-      : skippedAlreadyInVip > 0
-      ? 'already_in_vip_text'
-      : skippedDismissed > 0
-      ? 'dismissed_before'
-      : 'no_patient_match';
+  return { added, skippedAlreadyInVip, skippedDismissed };
+}
 
-  const nextVipCasesText =
-    added.length > 0
-      ? prependVipNamesToText(
-          currentVipCasesText,
-          added.map((a) => a.name)
-        )
-      : currentVipCasesText;
+export interface ReconcilePendingVipResult {
+  added: AutoAddedVipEntry[];
+  nextVipCasesText: string;
+  nextState: AutoVipState;
+  stateChanged: boolean;
+  vipTextChanged: boolean;
+}
+
+/**
+ * Re-checks buffered pre-admission / pre-sync VIP group messages (last 48 hours)
+ * against newly synced hospital patients (occupancy + LOS + entries + OR list + today's discharges).
+ */
+export function reconcilePendingVipMessages(params: {
+  currentVipCasesText: string;
+  currentState: AutoVipState;
+  activePatients: Array<{ name: string; room?: string }>;
+  currentCairoDateStr: string;
+  nowMs?: number;
+}): ReconcilePendingVipResult {
+  const nowMs = params.nowMs ?? Date.now();
+  const { state: rolledState, rolledOver } = rolloverAutoVipStateIfNeeded(
+    params.currentState,
+    params.currentCairoDateStr
+  );
+
+  const originalPending = Array.isArray(rolledState.pendingMessages)
+    ? rolledState.pendingMessages
+    : [];
+  const prunedPending = prunePendingMessages(originalPending, nowMs);
+  const prunedChanged = prunedPending.length !== originalPending.length;
+
+  if (prunedPending.length === 0 || params.activePatients.length === 0) {
+    return {
+      added: [],
+      nextVipCasesText: params.currentVipCasesText,
+      nextState: {
+        ...rolledState,
+        pendingMessages: prunedPending,
+      },
+      stateChanged: rolledOver || prunedChanged,
+      vipTextChanged: false,
+    };
+  }
+
+  const dismissedSet = new Set(
+    rolledState.dismissedNames.map((n) => normalizeArabicText(n).toLowerCase())
+  );
+  let nextVipCasesText = params.currentVipCasesText;
+  const allAdded: AutoAddedVipEntry[] = [];
+  const nextAutoAddedToday = [...rolledState.autoAddedToday];
+  const remainingPending: PendingVipMessage[] = [];
+
+  for (const msg of prunedPending) {
+    const { added, skippedAlreadyInVip, skippedDismissed } = matchMessageAgainstPatients({
+      text: msg.text,
+      messageId: msg.id,
+      messageTimestampIso: msg.timestamp,
+      activePatients: params.activePatients,
+      currentVipCasesText: nextVipCasesText,
+      dismissedSet,
+    });
+
+    if (added.length > 0) {
+      allAdded.push(...added);
+      for (const entry of added) {
+        nextAutoAddedToday.unshift(entry);
+      }
+      nextVipCasesText = prependVipNamesToText(
+        nextVipCasesText,
+        added.map((a) => a.name)
+      );
+      // Resolved — drop from pending buffer
+    } else if (skippedAlreadyInVip > 0 || skippedDismissed > 0) {
+      // Already handled — drop from pending buffer
+    } else {
+      // Still waiting for patient to appear in HIS sync
+      remainingPending.push(msg);
+    }
+  }
+
+  const pendingChanged =
+    prunedChanged || remainingPending.length !== prunedPending.length;
+  const vipTextChanged = nextVipCasesText !== params.currentVipCasesText;
 
   return {
-    ignored: false,
-    reason: nextState.lastOutcome,
-    added,
+    added: allAdded,
     nextVipCasesText,
-    nextState,
-    stateChanged: true,
-    vipTextChanged: nextVipCasesText !== currentVipCasesText,
+    nextState: {
+      ...rolledState,
+      autoAddedToday: nextAutoAddedToday,
+      pendingMessages: remainingPending,
+      ...(allAdded.length > 0 ? { lastOutcome: `reconciled_${allAdded.length}` } : {}),
+    },
+    stateChanged: rolledOver || pendingChanged || allAdded.length > 0,
+    vipTextChanged,
   };
 }
 

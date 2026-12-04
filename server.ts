@@ -31,6 +31,7 @@ import {
   createEmptyAutoVipState,
   getConfiguredVipGroupId,
   processGreenApiVipWebhook,
+  reconcilePendingVipMessages,
   rolloverAutoVipStateIfNeeded,
   uncategorizeAutoVip,
   type AutoVipState,
@@ -497,6 +498,7 @@ async function ensureAutoVipStateLoaded(force = false): Promise<AutoVipState> {
         autoAddedToday: Array.isArray(node.data.autoAddedToday) ? node.data.autoAddedToday : [],
         dismissedNames: Array.isArray(node.data.dismissedNames) ? node.data.dismissedNames : [],
         processedMessageIds: Array.isArray(node.data.processedMessageIds) ? node.data.processedMessageIds : [],
+        pendingMessages: Array.isArray(node.data.pendingMessages) ? node.data.pendingMessages : [],
         lastMessageTimestamp: node.data.lastMessageTimestamp ? String(node.data.lastMessageTimestamp) : null,
         lastMessageId: node.data.lastMessageId ? String(node.data.lastMessageId) : null,
         lastWebhookType: node.data.lastWebhookType ? String(node.data.lastWebhookType) : null,
@@ -8914,7 +8916,34 @@ app.get('/api/occupancy/data', async (req, res) => {
     }
   }
   await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
 
   // Proactive 9:59 PM Cairo OPD auto-purge (idempotent, 0 DB calls once purged)
   try {
@@ -9153,7 +9182,34 @@ app.get('/api/occupancy/data', async (req, res) => {
 
 app.get('/api/vip-cases', async (req, res) => {
   await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
   res.json({ text: vipCasesText });
 });
 
@@ -9162,7 +9218,34 @@ async function buildFormattedVipCasesText(
   reqDate?: string | null
 ): Promise<{ text: string; count: number; error?: string }> {
   await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
   const currentText = typeof overrideText === 'string' ? overrideText : vipCasesText;
   if (!currentText) {
     return {
@@ -10266,7 +10349,34 @@ async function reconcileAndNotifyVipEvents(params: {
     return { sentDischarges: 0, sentAdmissions: 0 };
   }
   await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
   if (!vipCasesText || !vipCasesText.trim()) {
     return { sentDischarges: 0, sentAdmissions: 0 };
   }
@@ -12695,7 +12805,34 @@ app.post('/api/reports/vip_cases_medical_updates', async (req, res) => {
     try { await loadData(); } catch (_) {}
   }
   await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
   const rawPlans = (Array.isArray(plans) && plans.length > 0) ? plans : cumulativeMedicalPlans;
   const plansToUse = rawPlans.map((p: any) => (p && p.sbar === undefined ? { ...p, sbar: p.colAH || '' } : p));
   
@@ -19619,6 +19756,34 @@ app.get('/api/occupancy/vacant-rooms', async (_req, res) => {
   }
 });
 
+function collectVipMatchPatients(): Array<{ name: string; room: string }> {
+  const cairoTodayStr = getCairoDateTime().dateStr;
+  const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
+  const todayDischarged = (cumulativeDischarged || []).filter((p: any) => {
+    const dVal = p?.dischargeDate || p?.date;
+    return !dVal || isToday(dVal, cairoTodayStr) || isToday(dVal);
+  });
+  return [
+    ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+    ...(cumulativeLOS || []).map((p: any) => ({
+      name: String(p?.name || p?.patientName || ''),
+      room: String(p?.room || ''),
+    })),
+    ...(cumulativeEntries || []).map((p: any) => ({
+      name: String(p?.name || ''),
+      room: String(p?.room || ''),
+    })),
+    ...(cumulativeORList || []).map((p: any) => ({
+      name: String(p?.patientName || p?.name || ''),
+      room: String(p?.admittedRoom || p?.currentRoom || p?.orRoom || ''),
+    })),
+    ...todayDischarged.map((p: any) => ({
+      name: String(p?.name || ''),
+      room: String(p?.room || p?.colB || ''),
+    })),
+  ].filter((p) => p.name.trim().length > 0);
+}
+
 app.get('/api/vip-cases/auto-added', async (_req, res) => {
   try {
     const state = await ensureAutoVipStateLoaded(true);
@@ -19627,6 +19792,7 @@ app.get('/api/vip-cases/auto-added', async (_req, res) => {
       vipGroupId: getConfiguredVipGroupId(),
       dayKey: state.dayKey,
       autoAddedToday: state.autoAddedToday,
+      pendingMessagesCount: (state.pendingMessages || []).length,
       lastMessageTimestamp: state.lastMessageTimestamp,
       lastMessageId: state.lastMessageId,
       lastWebhookType: state.lastWebhookType ?? null,
@@ -19690,12 +19856,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
     await ensureVipCasesLoaded();
     const currentState = await ensureAutoVipStateLoaded(true);
 
-    const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
-    const activePatients = [
-      ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
-      ...(cumulativeLOS || []).map((p: any) => ({ name: String(p?.name || p?.patientName || ''), room: String(p?.room || '') })),
-      ...(cumulativeEntries || []).map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
-    ].filter((p) => p.name.trim().length > 0);
+    const activePatients = collectVipMatchPatients();
 
     const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;
     const result = processGreenApiVipWebhook({
@@ -20889,7 +21050,34 @@ async function executeScheduledWhatsAppReports(params: {
         });
       } else if (itemKey === 'vip_sbar_text') {
         await ensureVipCasesLoaded();
-  const currentAutoVip = await ensureAutoVipStateLoaded();
+  let currentAutoVip = await ensureAutoVipStateLoaded();
+
+  // Re-check any buffered pre-admission / pre-sync VIP group messages (0 DB calls when buffer is empty)
+  if ((currentAutoVip.pendingMessages || []).length > 0) {
+    try {
+      const candidates = collectVipMatchPatients();
+      if (candidates.length > 0) {
+        const rec = reconcilePendingVipMessages({
+          currentVipCasesText: vipCasesText,
+          currentState: currentAutoVip,
+          activePatients: candidates,
+          currentCairoDateStr: getCairoDateTime().dateStr,
+        });
+        if (rec.vipTextChanged) {
+          vipCasesText = rec.nextVipCasesText;
+          vipExplicitlyCleared = false;
+          currentAutoVip = rec.nextState;
+          await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+          invalidateOccupancyResponseCache();
+        } else if (rec.stateChanged) {
+          currentAutoVip = rec.nextState;
+          await saveAutoVipState(rec.nextState);
+        }
+      }
+    } catch (pendingErr) {
+      console.warn('[Auto-VIP] Non-fatal pending buffer reconciliation warning:', pendingErr);
+    }
+  }
         const rawPlans = Array.isArray(cumulativeMedicalPlans) ? cumulativeMedicalPlans : [];
         const vipPlans = rawPlans
           .filter((p: any) => p && isPatientVip(p.colD))
