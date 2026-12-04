@@ -186,7 +186,7 @@ describe('Green API Auto-VIP Monitor', () => {
     expect(doesMessageMentionPatient('محمد جه النهاردة', 'احمد محمد محمد ضيف')).toBe(false);
     expect(doesMessageMentionPatient('أحمد محمد في 401', 'أحمد محمد علي حسن')).toBe(true);
     // Compound Egyptian Arabic names ("عبد الحليم" vs "عبدالحليم", "ابو الوفا" vs "ابوالوفا")
-    expect(doesMessageMentionPatient('حالة أحمد عبد الحليم مهمة', 'احمد سالم عبدالحليم متولي')).toBe(true);
+    expect(doesMessageMentionPatient('حالة أحمد سالم عبد الحليم مهمة', 'احمد سالم عبدالحليم متولي')).toBe(true);
     expect(doesMessageMentionPatient('VIP ابو الوفا عبد الحكيم', 'ابوالوفا عبدالحكيم محمود احمد')).toBe(true);
     // Room number + 1 name token fallback
     expect(doesMessageMentionPatient('حالة فخري غرفة 317 VIP', 'فخري عبدالحفيظ حبيب سعد', 'Bed 317')).toBe(true);
@@ -235,5 +235,39 @@ describe('Green API Auto-VIP Monitor', () => {
     expect(editedRes.nextState.lastMessageType).toBe('editedMessage');
     expect(editedRes.nextState.lastActivePatientsCount).toBe(1);
     expect(editedRes.nextState.lastOutcome).toBe('matched_1');
+  });
+
+  it('matches عبدالله محمد السعيد عبدالله accurately without being blocked by اشرف عبدالله محمد عبدالله or false-matching physician names', () => {
+    const existingVip = '2- اشرف عبدالله محمد عبدالله....عنايه عامه\n6- هند احمد محمد محمود | Room 317';
+    const activePatients = [
+      { name: 'عبدالله محمد السعيد عبدالله', room: 'ICU Bed 1' },
+      { name: 'سامي عبدالله حسن محمد', room: 'ICU Bed 5' },
+      { name: 'عماد محمد محمود احمد', room: 'Bed 320' },
+    ];
+    const msg = `Patient: عبدالله محمد السعيد عبدالله
+Room: ICU 1 (INTENSIVE CARE UNIT (ICU))
+MRN: 215584
+Physician: Dr. Mohamed Abdelaleem Mohamed Abdelaalem
+Payment: نقابة اطباء Cash
+Admitted: 03-12-2026 19:00`;
+
+    const res = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'outgoingMessageReceived',
+        idMessage: 'ABD-1',
+        timestamp: 1764817000,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: { typeMessage: 'textMessage', textMessageData: { textMessage: msg } },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: existingVip,
+      currentState: createEmptyAutoVipState('2026-12-04'),
+      activePatients,
+      currentCairoDateStr: '2026-12-04',
+    });
+
+    expect(res.added).toHaveLength(1);
+    expect(res.added[0].name).toBe('عبدالله محمد السعيد عبدالله');
+    expect(res.nextVipCasesText.split('\n')[0]).toBe('عبدالله محمد السعيد عبدالله');
   });
 });

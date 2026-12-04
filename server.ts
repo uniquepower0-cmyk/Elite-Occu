@@ -19654,15 +19654,10 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
     const currentState = await ensureAutoVipStateLoaded(true);
 
     const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
-    const registryPatients = Object.values(patientRoomRegistry || {}).map((p: any) => ({
-      name: String(p?.name || ''),
-      room: String(p?.lastRoom || ''),
-    }));
     const activePatients = [
       ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
       ...(cumulativeLOS || []).map((p: any) => ({ name: String(p?.name || p?.patientName || ''), room: String(p?.room || '') })),
       ...(cumulativeEntries || []).map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
-      ...registryPatients,
     ].filter((p) => p.name.trim().length > 0);
 
     const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;
