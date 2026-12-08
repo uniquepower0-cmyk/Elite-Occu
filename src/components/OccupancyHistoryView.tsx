@@ -637,8 +637,19 @@ export const OccupancyHistoryView: React.FC<OccupancyHistoryViewProps> = ({ onNo
                               <td className="py-2.5 px-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px]">{idx + 1}</td>
                               <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-[#10B981] font-mono text-[13px]">{pt.room || '-'}</td>
                               <td className="py-2.5 px-3 font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED]">
-                                <div className="flex items-center gap-2">
+                                <div className="flex items-center gap-2 flex-wrap">
                                   <span>{pt.name}</span>
+                                  {(pt.damaType === 'Financial' || pt.damaType === 'Personal') && (
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[12px] font-medium border shrink-0 ${
+                                        pt.damaType === 'Financial'
+                                          ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/60'
+                                          : 'bg-slate-100 dark:bg-[#0F201C] text-slate-700 dark:text-[#C5D6D0] border-slate-200 dark:border-[#1E3B33]'
+                                      }`}
+                                    >
+                                      DAMA - {pt.damaType}
+                                    </span>
+                                  )}
                                   {(pt.isVip || isVipFn?.(pt.name)) && <VipBadge />}
                                 </div>
                               </td>

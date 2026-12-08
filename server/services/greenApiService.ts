@@ -30,6 +30,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export interface GreenApiChatHistoryMessage {
+  type?: string;
+  idMessage?: string;
+  timestamp?: number;
+  typeMessage?: string;
+  chatId?: string;
+  textMessage?: string;
+  extendedTextMessage?: { text?: string };
+  senderId?: string;
+  senderName?: string;
+  senderContactName?: string;
+  isDeleted?: boolean;
+  isEdited?: boolean;
+  [key: string]: any;
+}
+
 export class GreenApiService {
   private instanceId: string;
   private apiToken: string;
@@ -67,6 +83,33 @@ export class GreenApiService {
     }
     const data = (await response.json()) as { stateInstance?: string };
     return String(data?.stateInstance || 'unknown');
+  }
+
+  /**
+   * Fetches recent message history for a specific WhatsApp chat/group via Green API getChatHistory.
+   */
+  public async getChatHistory(chatId: string, count = 100): Promise<GreenApiChatHistoryMessage[]> {
+    if (!this.instanceId || !this.apiToken) {
+      throw new Error('Green API is not configured: Missing GREEN_API_INSTANCE_ID or GREEN_API_TOKEN in server environment.');
+    }
+    const cleanChatId = String(chatId || '').trim();
+    if (!cleanChatId) return [];
+
+    const url = `https://api.green-api.com/waInstance${this.instanceId}/getChatHistory/${this.apiToken}`;
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chatId: cleanChatId, count: Math.max(1, Math.min(500, count)) }),
+      signal: AbortSignal.timeout(15000),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text().catch(() => '');
+      throw new Error(`Green API getChatHistory HTTP ${response.status}: ${errorText}`);
+    }
+
+    const data = await response.json();
+    return Array.isArray(data) ? (data as GreenApiChatHistoryMessage[]) : [];
   }
 
   /**

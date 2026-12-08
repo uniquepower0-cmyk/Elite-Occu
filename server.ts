@@ -110,6 +110,19 @@ import {
   type ManualDischargeIndex,
   type VipMatcherIndex,
 } from './server/cpuOptimizationHelpers.js';
+import {
+  evaluateDamaDailyPurge,
+  extractGreenApiMessageEnvelope,
+  formatDamaCellLabel,
+  formatDamaWhatsAppAlert,
+  getConfiguredDamaSourceGroupId,
+  getDamaTargetGroups,
+  matchDamaForPatient,
+  parseDamaWhatsAppMessage,
+  type DamaCaseRecord,
+  type DamaStateNode,
+  type DamaType,
+} from './server/damaTracker.js';
 import type { OPDClinicSession } from './server/opdLogic.js';
 
 process.env.DOTENV_CONFIG_QUIET = 'true';
@@ -263,6 +276,14 @@ function getProcedureExcelGen() {
     _procedureExcelGenPromise = import('./server/procedureExcelGenerator.js');
   }
   return _procedureExcelGenPromise;
+}
+
+let _damaExcelGenPromise: Promise<typeof import('./server/damaExcelGenerator.js')> | null = null;
+function getDamaExcelGen() {
+  if (!_damaExcelGenPromise) {
+    _damaExcelGenPromise = import('./server/damaExcelGenerator.js');
+  }
+  return _damaExcelGenPromise;
 }
 
 const __filename = process.argv[1] || path.join(process.cwd(), 'server.ts');
@@ -545,6 +566,241 @@ async function saveAutoVipState(state: AutoVipState): Promise<void> {
   } catch (err) {
     console.error('[Auto-VIP] Failed to persist settings/auto_vip_state:', err);
   }
+}
+
+// ============================================================
+// DAMA Tracking State & WhatsApp Ingestion Helpers
+// ============================================================
+let damaStateCache: DamaStateNode | null = null;
+let damaStateCheckedFromDb = false;
+let damaStateLoadedAt = 0;
+let damaLastHistorySyncMs = 0;
+const DAMA_STATE_TTL_MS = 15_000;
+const DAMA_HISTORY_SYNC_COOLDOWN_MS = 60_000;
+
+async function saveDamaState(state: DamaStateNode): Promise<void> {
+  damaStateCache = state;
+  damaStateCheckedFromDb = true;
+  damaStateLoadedAt = Date.now();
+  try {
+    await supabaseAdmin
+      .from('rtdb_nodes')
+      .upsert(
+        {
+          path: 'state/dama_cases',
+          data: state,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'path' }
+      );
+  } catch (err) {
+    console.warn('[DAMA] Could not save state/dama_cases to Supabase:', err);
+  }
+}
+
+function createEmptyDamaState(damaDate: string): DamaStateNode {
+  return {
+    damaDate,
+    items: [],
+    notifiedMessageIds: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function ensureDamaStateLoaded(force = false): Promise<DamaStateNode> {
+  const cairo = getCairoDateTime();
+  const isFresh = Date.now() - damaStateLoadedAt < DAMA_STATE_TTL_MS;
+  if (!force && damaStateCheckedFromDb && damaStateCache && isFresh) {
+    const purgeCheck = evaluateDamaDailyPurge(damaStateCache.damaDate, cairo);
+    if (purgeCheck.shouldPurge) {
+      const resetState = createEmptyDamaState(purgeCheck.targetDate);
+      await saveDamaState(resetState);
+      return resetState;
+    }
+    return damaStateCache;
+  }
+
+  let loaded: DamaStateNode | null = null;
+  try {
+    const { data: node, error } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', 'state/dama_cases')
+      .maybeSingle();
+    damaStateCheckedFromDb = true;
+    damaStateLoadedAt = Date.now();
+    if (!error && node?.data && typeof node.data === 'object') {
+      loaded = {
+        damaDate: String(node.data.damaDate || cairo.dateStr),
+        items: Array.isArray(node.data.items) ? node.data.items : [],
+        notifiedMessageIds: Array.isArray(node.data.notifiedMessageIds) ? node.data.notifiedMessageIds : [],
+        updatedAt: node.data.updatedAt ? String(node.data.updatedAt) : new Date().toISOString(),
+      };
+    }
+  } catch (err) {
+    console.warn('[DAMA] Could not load state/dama_cases from Supabase:', err);
+    damaStateCheckedFromDb = true;
+  }
+
+  const baseState = loaded || createEmptyDamaState(cairo.dateStr);
+  const purgeCheck = evaluateDamaDailyPurge(baseState.damaDate, cairo);
+  if (purgeCheck.shouldPurge) {
+    const resetState = createEmptyDamaState(purgeCheck.targetDate);
+    if (loaded) {
+      await saveDamaState(resetState);
+    } else {
+      damaStateCache = resetState;
+    }
+    return resetState;
+  }
+
+  damaStateCache = baseState;
+  return baseState;
+}
+
+async function purgeDamaStateForNewDay(newDayDateStr: string): Promise<void> {
+  const fresh = createEmptyDamaState(newDayDateStr);
+  damaLastHistorySyncMs = 0;
+  await saveDamaState(fresh);
+  invalidateOccupancyResponseCache();
+}
+
+function resolveDamaTypeForDischargedPatient(patient: any): DamaType | null {
+  if (!patient) return null;
+  if (patient.damaType === 'Financial' || patient.damaType === 'Personal') {
+    return patient.damaType;
+  }
+  const items = damaStateCache?.items || [];
+  if (items.length === 0) return null;
+  const matched = matchDamaForPatient(patient, items);
+  return matched ? matched.damaType : null;
+}
+
+function isDamaRecordForActiveDay(record: DamaCaseRecord, activeDateStr: string): boolean {
+  if (record.cairoDate && record.cairoDate === activeDateStr) return true;
+  if (record.timestampSec > 0) {
+    const tsDate = getCairoDateFromTimestamp(record.timestampSec * 1000);
+    if (tsDate === activeDateStr) return true;
+  }
+  return false;
+}
+
+async function ingestDamaRecordsAndNotify(
+  incomingRecords: DamaCaseRecord[],
+  source: 'webhook' | 'history_sync'
+): Promise<{ state: DamaStateNode; added: DamaCaseRecord[]; notified: number }> {
+  const state = await ensureDamaStateLoaded(true);
+  const existingIds = new Set(state.items.map((item) => item.idMessage));
+  const added: DamaCaseRecord[] = [];
+
+  for (const record of incomingRecords) {
+    if (!record || !record.idMessage) continue;
+    if (!isDamaRecordForActiveDay(record, state.damaDate)) continue;
+    if (existingIds.has(record.idMessage)) continue;
+    existingIds.add(record.idMessage);
+    added.push(record);
+  }
+
+  if (added.length === 0) {
+    return { state, added: [], notified: 0 };
+  }
+
+  const nextItems = [...added, ...state.items].sort((a, b) => (b.timestampSec || 0) - (a.timestampSec || 0));
+  const nextState: DamaStateNode = {
+    ...state,
+    items: nextItems,
+    updatedAt: new Date().toISOString(),
+  };
+  await saveDamaState(nextState);
+  invalidateOccupancyResponseCache();
+
+  let notified = 0;
+  const targetGroups = getDamaTargetGroups();
+  if (greenApiService.isConfigured() && targetGroups.length > 0) {
+    let canSend = shouldNodeRunBackgroundVipAutomation();
+    if (!canSend) {
+      const primaryHealthy = await isPrimaryNodeHealthy();
+      if (!primaryHealthy) {
+        canSend = true;
+      }
+    }
+
+    if (canSend) {
+      const notifiedSet = new Set(nextState.notifiedMessageIds);
+      for (const record of added) {
+        if (notifiedSet.has(record.idMessage)) continue;
+
+        notifiedSet.add(record.idMessage);
+        nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
+        await saveDamaState(nextState);
+
+        try {
+          const alertText = formatDamaWhatsAppAlert(record);
+          const broadcastRes = await greenApiService.broadcastTextMessage(alertText, targetGroups);
+          const anySuccess = broadcastRes.some((r) => r.success);
+          if (anySuccess) {
+            notified++;
+            console.log(
+              `[DAMA] Broadcasted ${record.damaType} alert for ${record.patientName} (MRN ${record.mrn}) via ${source} to ${targetGroups.length} group(s).`
+            );
+          } else {
+            notifiedSet.delete(record.idMessage);
+            nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
+            await saveDamaState(nextState);
+            console.warn(`[DAMA] All target WhatsApp sends failed for ${record.idMessage}; rolled back claim.`);
+          }
+        } catch (sendErr) {
+          notifiedSet.delete(record.idMessage);
+          nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
+          await saveDamaState(nextState);
+          console.warn(`[DAMA] Error broadcasting WhatsApp alert for ${record.idMessage}:`, sendErr);
+        }
+      }
+    }
+  }
+
+  return { state: nextState, added, notified };
+}
+
+async function syncDamaFromGreenApiHistory(force = false): Promise<{
+  state: DamaStateNode;
+  synced: boolean;
+  addedCount: number;
+  notifiedCount: number;
+}> {
+  const currentState = await ensureDamaStateLoaded(force);
+  const now = Date.now();
+  if (!force && now - damaLastHistorySyncMs < DAMA_HISTORY_SYNC_COOLDOWN_MS) {
+    return { state: currentState, synced: false, addedCount: 0, notifiedCount: 0 };
+  }
+  if (!greenApiService.isConfigured()) {
+    return { state: currentState, synced: false, addedCount: 0, notifiedCount: 0 };
+  }
+
+  damaLastHistorySyncMs = now;
+  const sourceGroupId = getConfiguredDamaSourceGroupId();
+  const historyMessages = await greenApiService.getChatHistory(sourceGroupId, 100);
+  if (!Array.isArray(historyMessages) || historyMessages.length === 0) {
+    return { state: currentState, synced: true, addedCount: 0, notifiedCount: 0 };
+  }
+
+  const parsedRecords: DamaCaseRecord[] = [];
+  for (const msg of historyMessages) {
+    const parsed = parseDamaWhatsAppMessage(msg, sourceGroupId);
+    if (parsed) parsedRecords.push(parsed);
+  }
+
+  if (parsedRecords.length === 0) {
+    return { state: currentState, synced: true, addedCount: 0, notifiedCount: 0 };
+  }
+
+  const ingestRes = await ingestDamaRecordsAndNotify(parsedRecords, 'history_sync');
+  return {
+    state: ingestRes.state,
+    synced: true,
+    addedCount: ingestRes.added.length,
+    notifiedCount: ingestRes.notified,
+  };
 }
 
 /**
@@ -6606,15 +6862,15 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
     return !KEYWORDS_TO_EXCLUDE.some(kw => rowAsString.includes(kw));
   });
 
-  sheet.mergeCells('A1:H1');
+  sheet.mergeCells('A1:I1');
   const titleCell = sheet.getCell('A1');
   titleCell.value = '';
   titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
   sheet.getRow(1).height = 90;
 
-  await applyRefinedHeader(workbook, sheet, 'خروج', 8);
+  await applyRefinedHeader(workbook, sheet, 'خروج', 9);
 
-  const headerLabels = ['# / الرقم', 'Room / الغرفة', 'Patient / اسم المريض', 'Physician / الطبيب المعالج', 'Contract / التعاقد', 'مسئول التعاقد', 'Admission Date / تاريخ الدخول', 'VIP STATUS'];
+  const headerLabels = ['# / الرقم', 'Room / الغرفة', 'Patient / اسم المريض', 'Physician / الطبيب المعالج', 'Contract / التعاقد', 'مسئول التعاقد', 'Admission Date / تاريخ الدخول', 'DAMA', 'VIP STATUS'];
   const headerRow = sheet.addRow(headerLabels);
   headerRow.height = 25;
   headerRow.eachCell((cell) => {
@@ -6713,8 +6969,8 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
     
     // Add colored department separator row
     const startRow = sheet.rowCount + 1;
-    sheet.addRow(['', '', '', '', '', '', '', '']); // allocate row slots (8 columns)
-    sheet.mergeCells(startRow, 1, startRow, 8);
+    sheet.addRow(['', '', '', '', '', '', '', '', '']); // allocate row slots (9 columns)
+    sheet.mergeCells(startRow, 1, startRow, 9);
     const separatorCell = sheet.getCell(startRow, 1);
     const displayGroupName = group.groupName === "VIP" ? "VIP ICU" : group.groupName;
     separatorCell.value = `■  ${displayGroupName}  ■`;
@@ -6728,6 +6984,8 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
       const formattedDate = formatDateForSheet(p.date || p.admissionDate);
       const responsibleOfficer = getResponsibleOfficer(p.contractor);
       const cleanedContractor = cleanContractorForDisplay(p.contractor);
+      const damaType = resolveDamaTypeForDischargedPatient(p);
+      const damaLabel = formatDamaCellLabel(damaType);
       const rowValues = [
         serial++, 
         formatRoomForSheet(p.room), 
@@ -6735,7 +6993,8 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
         p.physician, 
         cleanedContractor, 
         responsibleOfficer,
-        formattedDate, 
+        formattedDate,
+        damaLabel,
         isPatientVip(p.name) ? "VIP" : ""
       ];
       const pRow = sheet.addRow(rowValues);
@@ -6751,6 +7010,17 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
         };
         const isBold = (colNumber >= 2 && colNumber <= 6);
         cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF000000' }, bold: isBold };
+        if (colNumber === 8) {
+          if (damaType === 'Financial') {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+            cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF92400E' }, bold: true };
+          } else if (damaType === 'Personal') {
+            cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+            cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF334155' }, bold: true };
+          } else {
+            cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF64748B' }, bold: false };
+          }
+        }
       });
     });
   });
@@ -6762,7 +7032,8 @@ async function addRefinedExitSheet(workbook: ExcelJS.Workbook, dischargedPatient
   sheet.getColumn(5).width = 25;
   sheet.getColumn(6).width = 20; // مسئول التعاقد
   sheet.getColumn(7).width = 25; // date
-  sheet.getColumn(8).width = 15; // VIP Status
+  sheet.getColumn(8).width = 18; // DAMA
+  sheet.getColumn(9).width = 15; // VIP Status
 }
 
 async function addRefinedDialysisSheet(workbook: ExcelJS.Workbook, dialysisPatients: any[]) {
@@ -8139,17 +8410,17 @@ function addExitSheet(workbook: ExcelJS.Workbook, dischargedPatients: any[]) {
     return a.room.localeCompare(b.room);
   });
 
-  sheet.mergeCells('A1:G1');
+  sheet.mergeCells('A1:I1');
   const titleCell = sheet.getCell('A1');
   titleCell.value = 'خروج';
   titleCell.font = { name: 'Calibri', size: 36, bold: true };
   titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
   sheet.getRow(1).height = 90;
 
-  addLogosToSheet(workbook, sheet, 7.0);
+  addLogosToSheet(workbook, sheet, 9.0);
 
   const headerRow = sheet.getRow(2);
-  headerRow.values = ['', 'رقم الغرفة', 'اسم المريض', 'الطبيب المعالج', 'التعاقد', 'مسئول التعاقد', 'تاريخ الدخول'];
+  headerRow.values = ['', 'رقم الغرفة', 'اسم المريض', 'الطبيب المعالج', 'التعاقد', 'مسئول التعاقد', 'تاريخ الدخول', 'DAMA', 'VIP STATUS'];
   headerRow.eachCell((cell) => {
     cell.font = { name: 'Calibri', size: 10, bold: true };
     cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF4B084' } }; 
@@ -8163,7 +8434,7 @@ function addExitSheet(workbook: ExcelJS.Workbook, dischargedPatients: any[]) {
   });
 
   sheet.columns = [
-    { width: 4 }, { width: 14 }, { width: 35 }, { width: 35 }, { width: 22 }, { width: 20 }, { width: 25 }
+    { width: 4 }, { width: 14 }, { width: 35 }, { width: 35 }, { width: 22 }, { width: 20 }, { width: 25 }, { width: 18 }, { width: 14 }
   ];
 
   let currentRowIdx = 3;
@@ -8196,6 +8467,8 @@ function addExitSheet(workbook: ExcelJS.Workbook, dischargedPatients: any[]) {
     const formattedDate = formatDateForSheet(patient.date || patient.admissionDate || "");
     const responsibleOfficer = getResponsibleOfficer(patient.contractor);
     const cleanedContractor = cleanContractorForDisplay(patient.contractor);
+    const damaType = resolveDamaTypeForDischargedPatient(patient);
+    const damaLabel = formatDamaCellLabel(damaType);
     const row = sheet.getRow(currentRowIdx);
     row.values = [
       serialNum++, 
@@ -8204,9 +8477,12 @@ function addExitSheet(workbook: ExcelJS.Workbook, dischargedPatients: any[]) {
       patient.physician, 
       cleanedContractor, 
       responsibleOfficer,
-      formattedDate
+      formattedDate,
+      damaLabel,
+      isPatientVip(patient.name) ? 'VIP' : ''
     ];
-    row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
+    row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+      if (colNumber > 9) return;
       const isBold = (colNumber >= 2 && colNumber <= 6);
       cell.font = { name: 'Calibri', size: 10, bold: isBold };
       cell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -8216,6 +8492,17 @@ function addExitSheet(workbook: ExcelJS.Workbook, dischargedPatients: any[]) {
         bottom: { style: 'thin', color: { argb: 'FFBFBFBF' } },
         right: { style: 'thin', color: { argb: 'FFBFBFBF' } }
       };
+      if (colNumber === 8) {
+        if (damaType === 'Financial') {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+          cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF92400E' }, bold: true };
+        } else if (damaType === 'Personal') {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+          cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF334155' }, bold: true };
+        } else {
+          cell.font = { name: 'Calibri', size: 10, color: { argb: 'FF64748B' }, bold: false };
+        }
+      }
     });
     currentRowIdx++;
   });
@@ -9081,9 +9368,11 @@ app.get('/api/occupancy/data', async (req, res) => {
     return true;
   });
 
+  const currentDamaState = await ensureDamaStateLoaded();
   const allFilteredDischarged = filterHelper(uniqueCleanDischarged).map(p => ({
     ...p,
     isVip: Boolean(p.isVip || p.isVIP || isPatientVip(p.name)),
+    damaType: resolveDamaTypeForDischargedPatient(p),
   }));
   const autoDischargedRows = allFilteredDischarged.filter(p => p.dischargeType !== 'manual' && !isManuallyDischarged(p.name));
   const manualDischargedRows = allFilteredDischarged.filter(p => p.dischargeType === 'manual' || isManuallyDischarged(p.name));
@@ -9132,6 +9421,7 @@ app.get('/api/occupancy/data', async (req, res) => {
         overList: [],
         transfers: cleanTransfers,
         transfersCount: cleanTransfers.length,
+        damaCount: currentDamaState.items.length,
         lastDatabaseUpdatedAt: lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : null)
       }
     : {
@@ -9169,6 +9459,7 @@ app.get('/api/occupancy/data', async (req, res) => {
         overList: getOverListPatients(hospitalData, cumulativeORList, occRowsUnfiltered, occRows),
         transfers: cleanTransfers,
         transfersCount: cleanTransfers.length,
+        damaCount: currentDamaState.items.length,
         lastDatabaseUpdatedAt: lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : null)
       };
 
@@ -10860,6 +11151,14 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
       await rolloverAllProcedureFeeds(newDayDateStr);
     } catch (procRollErr) {
       console.warn('[Daily Rollover] Notice rolling over Endoscopy/Cath Lab procedure feeds:', procRollErr);
+    }
+
+    // 7.6. Purge DAMA Tracking daily cases at 11:59 PM rollover
+    try {
+      await purgeDamaStateForNewDay(newDayDateStr);
+      console.log(`[Daily Rollover] DAMA Tracking purged for new day ${newDayDateStr}.`);
+    } catch (damaPurgeErr) {
+      console.warn('[Daily Rollover] Notice purging DAMA cases:', damaPurgeErr);
     }
 
     // 8. New Day Initialization: Do NOT write an empty snapshot file for newDayDateStr here.
@@ -18989,6 +19288,7 @@ app.get('/api/reports/exit_formatted', async (req, res) => {
       }
     });
 
+    await ensureDamaStateLoaded();
     const workbook = await createExcelWorkbook();
     addExitSheet(workbook, uniqueCleanDischarged);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
@@ -19051,6 +19351,7 @@ async function generateCombinedReportBuffer(
     }
   });
 
+  await ensureDamaStateLoaded();
   const workbook = await createExcelWorkbook();
 
   // Add all sheets if data exists (except companion status sheets per user request)
@@ -19535,8 +19836,13 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
 
   // 4. Exit / Discharges Sheet - strictly excludes dialysis cases
   if (uniqueCleanDischarged && uniqueCleanDischarged.length > 0) {
+    await ensureDamaStateLoaded();
+    const dischargedWithDama = uniqueCleanDischarged.map((p: any) => ({
+      ...p,
+      damaType: resolveDamaTypeForDischargedPatient(p),
+    }));
     const exitRes = await sheetGen.generateExitJpeg(
-      uniqueCleanDischarged,
+      dischargedWithDama,
       dateLabel,
       mrnLookups,
       ds.cumulativeDialysis || [],
@@ -19834,7 +20140,76 @@ app.post('/api/vip-cases/uncategorize', async (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
+// ============================================================
+// DAMA Tracking API Endpoints & Refined Excel Report
+// ============================================================
+app.get('/api/dama/data', async (_req, res) => {
+  try {
+    const syncRes = await syncDamaFromGreenApiHistory(false);
+    const items = syncRes.state.items || [];
+    const financialCount = items.filter((i) => i.damaType === 'Financial').length;
+    const personalCount = items.filter((i) => i.damaType === 'Personal').length;
+    return res.json({
+      damaDate: syncRes.state.damaDate,
+      items,
+      totalCount: items.length,
+      financialCount,
+      personalCount,
+      updatedAt: syncRes.state.updatedAt,
+      sourceGroupId: getConfiguredDamaSourceGroupId(),
+      syncedFromHistory: syncRes.synced,
+    });
+  } catch (err: any) {
+    console.error('[DAMA] GET /api/dama/data error:', err);
+    return res.status(500).json({ error: err?.message || 'Failed to load DAMA cases' });
+  }
+});
+
+app.post('/api/dama/sync', async (_req, res) => {
+  try {
+    const syncRes = await syncDamaFromGreenApiHistory(true);
+    const items = syncRes.state.items || [];
+    const financialCount = items.filter((i) => i.damaType === 'Financial').length;
+    const personalCount = items.filter((i) => i.damaType === 'Personal').length;
+    return res.json({
+      success: true,
+      damaDate: syncRes.state.damaDate,
+      items,
+      totalCount: items.length,
+      financialCount,
+      personalCount,
+      addedCount: syncRes.addedCount,
+      notifiedCount: syncRes.notifiedCount,
+      updatedAt: syncRes.state.updatedAt,
+      sourceGroupId: getConfiguredDamaSourceGroupId(),
+    });
+  } catch (err: any) {
+    console.error('[DAMA] POST /api/dama/sync error:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to sync DAMA cases' });
+  }
+});
+
+app.get('/api/reports/dama_refined', async (_req, res) => {
+  try {
+    const state = await ensureDamaStateLoaded(false);
+    const { addRefinedDamaSheet } = await getDamaExcelGen();
+    const workbook = await createExcelWorkbook();
+    await addRefinedDamaSheet(workbook, state.items || [], state.damaDate, {
+      applyRefinedHeaderFn: applyRefinedHeader,
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="DAMA_Cases_${state.damaDate}.xlsx"`);
+    await workbook.xlsx.write(res);
+    if (!res.writableEnded) res.end();
+  } catch (err: any) {
+    console.error('[DAMA] GET /api/reports/dama_refined error:', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: err?.message || 'Failed to generate DAMA Excel sheet' });
+    }
+  }
+});
+
+async function handleGreenApiGroupWebhook(req: express.Request, res: express.Response) {
   try {
     const expectedSecret = (process.env.GREEN_API_WEBHOOK_SECRET || '').trim();
     if (expectedSecret) {
@@ -19848,6 +20223,35 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
       }
     }
 
+    // Fast chatId multiplexing BEFORE touching Supabase or loading occupancy data
+    const envelope = extractGreenApiMessageEnvelope(req.body);
+    const incomingChatId = envelope?.chatId || '';
+    const damaSourceGroupId = getConfiguredDamaSourceGroupId();
+    const vipGroupId = getConfiguredVipGroupId();
+
+    // Branch 1: DAMA Source Group
+    if (incomingChatId && damaSourceGroupId && incomingChatId === damaSourceGroupId) {
+      const parsed = parseDamaWhatsAppMessage(req.body, damaSourceGroupId);
+      if (!parsed) {
+        return res.status(200).json({ ok: true, channel: 'dama', ignored: true, reason: 'not_dama_template' });
+      }
+      const ingestRes = await ingestDamaRecordsAndNotify([parsed], 'webhook');
+      return res.status(200).json({
+        ok: true,
+        channel: 'dama',
+        ignored: ingestRes.added.length === 0,
+        addedCount: ingestRes.added.length,
+        notifiedCount: ingestRes.notified,
+        damaDate: ingestRes.state.damaDate,
+      });
+    }
+
+    // Fast exit for any untracked WhatsApp chat (zero Supabase reads, <1ms Fluid CPU)
+    if (incomingChatId && vipGroupId && incomingChatId !== vipGroupId) {
+      return res.status(200).json({ ok: true, ignored: true, reason: 'untracked_chat' });
+    }
+
+    // Branch 2: VIP Group (existing flow unchanged)
     if ((!hospitalData || hospitalData.length === 0) && (!cumulativeLOS || cumulativeLOS.length === 0)) {
       try {
         await loadData(true);
@@ -19861,7 +20265,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
     const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;
     const result = processGreenApiVipWebhook({
       payload: req.body,
-      vipGroupId: getConfiguredVipGroupId(),
+      vipGroupId,
       currentVipCasesText: vipCasesText,
       currentState,
       activePatients,
@@ -19881,6 +20285,7 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
 
     return res.status(200).json({
       ok: true,
+      channel: 'vip',
       ignored: result.ignored,
       reason: result.reason,
       addedCount: result.added.length,
@@ -19888,10 +20293,13 @@ app.post('/api/whatsapp/vip-group-webhook', async (req, res) => {
       lastMessageTimestamp: result.nextState.lastMessageTimestamp,
     });
   } catch (err: any) {
-    console.error('[Green API VIP Webhook Error]:', err);
+    console.error('[Green API Group Webhook Error]:', err);
     return res.status(200).json({ ok: false, error: err?.message || 'Internal error' });
   }
-});
+}
+
+app.post('/api/whatsapp/vip-group-webhook', handleGreenApiGroupWebhook);
+app.post('/api/whatsapp/vip-webhook', handleGreenApiGroupWebhook);
 
 app.get('/api/telegram/gemini-check', async (_req, res) => {
   try {
@@ -20735,7 +21143,12 @@ async function executeScheduledWhatsAppReports(params: {
           }
         }
         if (includePart('discharges') && uniqueCleanDischarged.length > 0) {
-          const exitRes = await sheetGen.generateExitJpeg(uniqueCleanDischarged, dateLabel, mrnLookups, ds.cumulativeDialysis || [], isPatientVip);
+          await ensureDamaStateLoaded();
+          const dischargedWithDama = uniqueCleanDischarged.map((p: any) => ({
+            ...p,
+            damaType: resolveDamaTypeForDischargedPatient(p),
+          }));
+          const exitRes = await sheetGen.generateExitJpeg(dischargedWithDama, dateLabel, mrnLookups, ds.cumulativeDialysis || [], isPatientVip);
           if (exitRes.count > 0) {
             batchEntries.push({
               kind: 'image',

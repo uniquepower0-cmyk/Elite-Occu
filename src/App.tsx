@@ -47,7 +47,8 @@ import {
   ShieldAlert,
   Pause,
   Play,
-  Settings
+  Settings,
+  FileWarning
 } from 'lucide-react';
 import { createVipMatcher } from './logic/vip';
 import { VipBadge } from './components/ui/VipBadge';
@@ -102,6 +103,7 @@ const MedicalDirectorView = React.lazy(() => import('./components/MedicalDirecto
 const DutyManagerView = React.lazy(() => import('./components/DutyManagerView').then(m => ({ default: m.DutyManagerView })));
 const InsuranceApprovalsView = React.lazy(() => import('./components/InsuranceApprovalsView').then(m => ({ default: m.InsuranceApprovalsView })));
 const ProceduresScheduleView = React.lazy(() => import('./components/ProceduresScheduleView').then(m => ({ default: m.ProceduresScheduleView })));
+const DamaTrackingView = React.lazy(() => import('./components/DamaTrackingView'));
 
 import { NavItem } from './components/ui/NavItem';
 import { ActionButton } from './components/ui/ActionButton';
@@ -165,7 +167,7 @@ const ViewLoadingFallback = () => (
   </div>
 );
 
-type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance' | 'cron-monitor';
+type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'dama' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance' | 'cron-monitor';
 type MohanadSubTab = 'downloads' | 'inputs' | 'transfers';
 type PaymentFilter = 'all' | 'cash' | 'insured' | 'vip';
 
@@ -189,6 +191,10 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   approvals: {
     title: 'Approvals',
     subtitle: 'Inpatient insurance approval requests, rejections, and post-admission updates.',
+  },
+  dama: {
+    title: 'DAMA Tracking',
+    subtitle: 'Daily discharge against medical advice cases logged from WhatsApp. Clears at 11:59 PM Cairo.',
   },
   'mohanad-sheets': {
     title: "Mohanad's Sheets",
@@ -548,6 +554,7 @@ export default function App() {
   const [emptyRoomsList, setEmptyRoomsList] = useState<string[]>([]);
   const [todaysEntries, setTodaysEntries] = useState(0);
   const [vipCount, setVipCount] = useState(0);
+  const [damaCount, setDamaCount] = useState(0);
   const [currentView, setCurrentView] = useState<View>('dashboard');
   const [approvalsData, setApprovalsData] = useState<InsuranceApprovalsPayload | null>(null);
   const approvalsFetchedRef = useRef<boolean>(false);
@@ -1557,6 +1564,9 @@ export default function App() {
       setDialysisCount(data.dialysisCount !== undefined ? data.dialysisCount : (Array.isArray(data.dialysisRows) ? data.dialysisRows.length : 0));
       setDialysisRows(data.dialysisRows || []);
       setVipCount(data.vipCount || 0);
+      if (typeof data.damaCount === 'number') {
+        setDamaCount(data.damaCount);
+      }
       setLosData(data.losData || []);
       setDebtRows(data.debtRows || []);
       setUploadedAt(data.uploadedAt || null);
@@ -3147,6 +3157,7 @@ export default function App() {
       { id: 'nav-md', label: 'Go to Medical Director & Inpatient Manager', category: 'Navigation', onSelect: () => setCurrentView('medical-director') },
       { id: 'nav-dm', label: 'Go to Duty Manager', category: 'Navigation', onSelect: () => setCurrentView('duty-manager') },
       { id: 'nav-mohanad', label: "Go to Mohanad's Sheets", category: 'Navigation', keywords: 'vip transfers downloads', onSelect: () => { setCurrentView('mohanad-sheets'); setMohanadSubTab('downloads'); } },
+      { id: 'nav-dama', label: 'Go to DAMA Tracking', category: 'Navigation', keywords: 'dama discharge against medical advice financial personal', onSelect: () => setCurrentView('dama') },
       { id: 'nav-occ-hist', label: 'Go to Occupancy History (11:59 PM)', category: 'Navigation', onSelect: () => setCurrentView('occupancy-history') },
       { id: 'nav-opd', label: 'Go to OPD Dashboard', category: 'Navigation', keywords: 'outpatient clinics queue opd', onSelect: () => { setCurrentView('dashboard'); setDashboardTab('opd'); } },
       { id: 'nav-procedures', label: 'Go to Cath Lab & Endoscopy', category: 'Navigation', keywords: 'cath lab endoscopy procedures heart', onSelect: () => { setCurrentView('dashboard'); setDashboardTab('procedures'); } },
@@ -3400,6 +3411,13 @@ export default function App() {
                 onClick={() => handleNav('mohanad-sheets', () => setMohanadSubTab('downloads'))}
                 icon={<FileSpreadsheet />}
                 label="Mohanad's Sheets"
+              />
+              <NavItem
+                active={currentView === 'dama'}
+                onClick={() => handleNav('dama')}
+                icon={<FileWarning />}
+                label="DAMA Tracking"
+                badge={damaCount > 0 ? String(damaCount) : undefined}
               />
             </nav>
           </div>
@@ -5720,7 +5738,7 @@ export default function App() {
               </div>
             )}
 
-            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance' || currentView === 'cron-monitor') && (
+            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'dama' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance' || currentView === 'cron-monitor') && (
               <motion.div 
                 key="role-workflows"
                 initial={{ opacity: 0, y: 10 }}
@@ -6132,6 +6150,7 @@ export default function App() {
                             <div className="max-h-64 overflow-y-auto border border-slate-200 dark:border-[#1E3B33] rounded-lg divide-y divide-slate-200 dark:divide-[#1E3B33] bg-slate-50/50 dark:bg-[#0F201C]">
                               {dischargedPatients.map((p, idx) => {
                                   const isVip = Boolean((p as any).isVip || (p as any).isVIP || isVipMatcher(p.name));
+                                  const damaType = (p as any).damaType === 'Financial' || (p as any).damaType === 'Personal' ? (p as any).damaType : null;
                                   return (
                                     <div key={idx} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors gap-3">
                                       <div className="flex flex-col gap-1 min-w-0">
@@ -6140,6 +6159,17 @@ export default function App() {
                                           <span className="px-2 py-0.5 rounded-md bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-[#047857] dark:text-[#10B981] font-mono text-[13px] font-medium shrink-0">
                                             {p.room}
                                           </span>
+                                          {damaType && (
+                                            <span
+                                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[12px] font-medium border shrink-0 ${
+                                                damaType === 'Financial'
+                                                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/60'
+                                                  : 'bg-slate-100 dark:bg-[#0F201C] text-slate-700 dark:text-[#C5D6D0] border-slate-200 dark:border-[#1E3B33]'
+                                              }`}
+                                            >
+                                              DAMA - {damaType}
+                                            </span>
+                                          )}
                                           {isVip && <VipBadge />}
                                         </div>
                                         <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] flex gap-x-3 gap-y-1 flex-wrap">
@@ -6425,6 +6455,18 @@ export default function App() {
                         loadingLogs={loadingLogs}
                         onRefreshLogs={() => fetchLoginLogs(true)}
                       />
+                    </React.Suspense>
+                  </ErrorBoundary>
+                )}
+
+                {/* Section: DAMA Tracking */}
+                {currentView === 'dama' && (
+                  <ErrorBoundary
+                    fallbackTitle="DAMA Tracking Unavailable"
+                    fallbackSubtitle="Could not load today's DAMA cases. Please retry."
+                  >
+                    <React.Suspense fallback={<ViewLoadingFallback />}>
+                      <DamaTrackingView onCountChange={setDamaCount} />
                     </React.Suspense>
                   </ErrorBoundary>
                 )}

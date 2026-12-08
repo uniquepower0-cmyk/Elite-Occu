@@ -1084,7 +1084,7 @@ export async function generateDialysisJpeg(
 
 /**
  * 4. Discharges Sheet (Formatted Exit - 100% identical to addRefinedExitSheet)
- * Columns (8): ['# / الرقم', 'Room / الغرفة', 'Patient / اسم المريض', 'Physician / الطبيب المعالج', 'Contract / التعاقد', 'مسئول التعاقد', 'Admission Date / تاريخ الدخول', 'VIP STATUS']
+ * Columns (9): ['# / الرقم', 'Room / الغرفة', 'Patient / اسم المريض', 'Physician / الطبيب المعالج', 'Contract / التعاقد', 'مسئول التعاقد', 'Admission Date / تاريخ الدخول', 'DAMA', 'VIP STATUS']
  * STRICTLY EXCLUDES: OR, Home Care, Dialysis, Well Baby.
  */
 export async function generateExitJpeg(
@@ -1101,14 +1101,15 @@ export async function generateExitJpeg(
   const separatorHeight = 28;
 
   const cols = [
-    { label: '# / الرقم', width: 65 },
-    { label: 'Room / الغرفة', width: 115 },
-    { label: 'Patient / اسم المريض', width: 275 },
-    { label: 'Physician / الطبيب المعالج', width: 235 },
-    { label: 'Contract / التعاقد', width: 205 },
-    { label: 'مسئول التعاقد', width: 130 },
-    { label: 'Admission Date / تاريخ الدخول', width: 155 },
-    { label: 'VIP STATUS', width: 70 },
+    { label: '# / الرقم', width: 55 },
+    { label: 'Room / الغرفة', width: 105 },
+    { label: 'Patient / اسم المريض', width: 255 },
+    { label: 'Physician / الطبيب المعالج', width: 215 },
+    { label: 'Contract / التعاقد', width: 185 },
+    { label: 'مسئول التعاقد', width: 120 },
+    { label: 'Admission Date / تاريخ الدخول', width: 135 },
+    { label: 'DAMA', width: 115 },
+    { label: 'VIP STATUS', width: 65 },
   ];
 
   // Filter identically to addRefinedExitSheet + exclude dialysis cases
@@ -1186,6 +1187,8 @@ export async function generateExitJpeg(
       const cleanedContractor = cleanContractorForDisplay(contractorVal);
       const patientName = String(p.name || '').trim();
       const isVip = isVipFn ? isVipFn(patientName) : false;
+      const damaType = p.damaType === 'Financial' || p.damaType === 'Personal' ? p.damaType : null;
+      const damaLabel = damaType === 'Financial' ? 'DAMA - Financial' : damaType === 'Personal' ? 'DAMA - Personal' : '—';
 
       const rowValues = [
         String(serial++),
@@ -1195,23 +1198,40 @@ export async function generateExitJpeg(
         cleanedContractor,
         getResponsibleOfficer(contractorVal),
         formatDateForSheet(p.date || p.admissionDate || p.dischargeDate),
+        damaLabel,
         isVip ? 'VIP' : '',
       ];
 
       let cellX = 0;
       rowValues.forEach((val, idx) => {
         const colDef = cols[idx];
-        const isVipCell = idx === 7 && Boolean(val);
-        const textColor = isVipCell ? '#D32F2F' : '#000000';
-        const isBold = idx >= 1 && idx <= 5;
+        const isDamaCell = idx === 7;
+        const isVipCell = idx === 8 && Boolean(val);
+        let cellFill = rColors.row;
+        let textColor = isVipCell ? '#D32F2F' : '#000000';
+        let isBold = (idx >= 1 && idx <= 5) || isVipCell;
+        if (isDamaCell) {
+          if (damaType === 'Financial') {
+            cellFill = '#FEF3C7';
+            textColor = '#92400E';
+            isBold = true;
+          } else if (damaType === 'Personal') {
+            cellFill = '#F1F5F9';
+            textColor = '#334155';
+            isBold = true;
+          } else {
+            textColor = '#64748B';
+            isBold = false;
+          }
+        }
         const cellId = `cp_exit_${serial}_${idx}`;
         const maxChars = Math.max(Math.floor(colDef.width / 6.8), 5);
         const displayVal = truncateText(val, maxChars);
 
         tableSvgContent += `
           <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
-          <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${rColors.row}" stroke="#D2D7D9" stroke-width="0.8"/>
-          <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11" font-weight="${isBold || isVipCell ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
+          <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${cellFill}" stroke="#D2D7D9" stroke-width="0.8"/>
+          <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11" font-weight="${isBold ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
         `;
         cellX += colDef.width;
       });
