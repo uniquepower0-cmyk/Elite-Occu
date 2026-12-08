@@ -22,6 +22,7 @@ export interface DamaStateNode {
   damaDate: string;
   items: DamaCaseRecord[];
   notifiedMessageIds: string[];
+  paused?: boolean;
   updatedAt: string;
 }
 

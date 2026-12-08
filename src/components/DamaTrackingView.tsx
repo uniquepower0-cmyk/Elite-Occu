@@ -3,6 +3,8 @@ import {
   Clock,
   Download,
   FileWarning,
+  Pause,
+  Play,
   RefreshCw,
   Search,
   X,
@@ -30,6 +32,7 @@ interface DamaDataResponse {
   totalCount: number;
   financialCount: number;
   personalCount: number;
+  paused?: boolean;
   updatedAt: string | null;
   sourceGroupId?: string;
 }
@@ -57,6 +60,7 @@ export const DamaTrackingView: React.FC<DamaTrackingViewProps> = ({ onCountChang
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [downloading, setDownloading] = useState<boolean>(false);
+  const [togglingPause, setTogglingPause] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<DamaFilter>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -111,7 +115,29 @@ export const DamaTrackingView: React.FC<DamaTrackingViewProps> = ({ onCountChang
     }
   };
 
+  const handleTogglePause = async () => {
+    const nextPaused = !Boolean(data?.paused);
+    setTogglingPause(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/dama/pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused: nextPaused }),
+      });
+      if (!res.ok) throw new Error('pause_failed');
+      const json: DamaDataResponse = await res.json();
+      setData(json);
+      onCountChange?.(Array.isArray(json.items) ? json.items.length : 0);
+    } catch {
+      setErrorMsg("Couldn't update DAMA tracking status. Try again.");
+    } finally {
+      setTogglingPause(false);
+    }
+  };
+
   const items = data?.items || [];
+  const isPaused = Boolean(data?.paused);
   const financialCount = data?.financialCount ?? items.filter((i) => i.damaType === 'Financial').length;
   const personalCount = data?.personalCount ?? items.filter((i) => i.damaType === 'Personal').length;
 
@@ -163,6 +189,19 @@ export const DamaTrackingView: React.FC<DamaTrackingViewProps> = ({ onCountChang
           </button>
           <button
             type="button"
+            onClick={handleTogglePause}
+            disabled={togglingPause || loading}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium border disabled:opacity-50 transition-colors cursor-pointer ${
+              isPaused
+                ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-200 dark:border-amber-800/60 hover:bg-amber-100 dark:hover:bg-amber-950/60'
+                : 'bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+            }`}
+          >
+            {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+            {togglingPause ? 'Updating...' : isPaused ? 'Resume' : 'Pause'}
+          </button>
+          <button
+            type="button"
             onClick={() => fetchDamaData(true)}
             disabled={refreshing || loading}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-white dark:bg-[#142924] text-slate-800 dark:text-[#E7F0ED] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] disabled:opacity-50 transition-colors cursor-pointer"
@@ -172,6 +211,15 @@ export const DamaTrackingView: React.FC<DamaTrackingViewProps> = ({ onCountChang
           </button>
         </div>
       </div>
+
+      {isPaused && (
+        <div
+          role="status"
+          className="px-4 py-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 text-amber-900 dark:text-amber-200 text-[13px]"
+        >
+          DAMA tracking is paused. New WhatsApp messages and alerts are held until you resume.
+        </div>
+      )}
 
       {errorMsg && (
         <div

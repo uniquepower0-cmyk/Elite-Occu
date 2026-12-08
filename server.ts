@@ -598,11 +598,12 @@ async function saveDamaState(state: DamaStateNode): Promise<void> {
   }
 }
 
-function createEmptyDamaState(damaDate: string): DamaStateNode {
+function createEmptyDamaState(damaDate: string, paused = false): DamaStateNode {
   return {
     damaDate,
     items: [],
     notifiedMessageIds: [],
+    paused: Boolean(paused),
     updatedAt: new Date().toISOString(),
   };
 }
@@ -613,7 +614,7 @@ async function ensureDamaStateLoaded(force = false): Promise<DamaStateNode> {
   if (!force && damaStateCheckedFromDb && damaStateCache && isFresh) {
     const purgeCheck = evaluateDamaDailyPurge(damaStateCache.damaDate, cairo);
     if (purgeCheck.shouldPurge) {
-      const resetState = createEmptyDamaState(purgeCheck.targetDate);
+      const resetState = createEmptyDamaState(purgeCheck.targetDate, Boolean(damaStateCache.paused));
       await saveDamaState(resetState);
       return resetState;
     }
@@ -634,6 +635,7 @@ async function ensureDamaStateLoaded(force = false): Promise<DamaStateNode> {
         damaDate: String(node.data.damaDate || cairo.dateStr),
         items: Array.isArray(node.data.items) ? node.data.items : [],
         notifiedMessageIds: Array.isArray(node.data.notifiedMessageIds) ? node.data.notifiedMessageIds : [],
+        paused: Boolean(node.data.paused),
         updatedAt: node.data.updatedAt ? String(node.data.updatedAt) : new Date().toISOString(),
       };
     }
@@ -642,10 +644,10 @@ async function ensureDamaStateLoaded(force = false): Promise<DamaStateNode> {
     damaStateCheckedFromDb = true;
   }
 
-  const baseState = loaded || createEmptyDamaState(cairo.dateStr);
+  const baseState = loaded || createEmptyDamaState(cairo.dateStr, false);
   const purgeCheck = evaluateDamaDailyPurge(baseState.damaDate, cairo);
   if (purgeCheck.shouldPurge) {
-    const resetState = createEmptyDamaState(purgeCheck.targetDate);
+    const resetState = createEmptyDamaState(purgeCheck.targetDate, Boolean(baseState.paused));
     if (loaded) {
       await saveDamaState(resetState);
     } else {
@@ -659,7 +661,8 @@ async function ensureDamaStateLoaded(force = false): Promise<DamaStateNode> {
 }
 
 async function purgeDamaStateForNewDay(newDayDateStr: string): Promise<void> {
-  const fresh = createEmptyDamaState(newDayDateStr);
+  const existing = await ensureDamaStateLoaded(false).catch(() => damaStateCache);
+  const fresh = createEmptyDamaState(newDayDateStr, Boolean(existing?.paused));
   damaLastHistorySyncMs = 0;
   await saveDamaState(fresh);
   invalidateOccupancyResponseCache();
@@ -690,6 +693,9 @@ async function ingestDamaRecordsAndNotify(
   source: 'webhook' | 'history_sync'
 ): Promise<{ state: DamaStateNode; added: DamaCaseRecord[]; notified: number }> {
   const state = await ensureDamaStateLoaded(true);
+  if (state.paused) {
+    return { state, added: [], notified: 0 };
+  }
   const existingIds = new Set(state.items.map((item) => item.idMessage));
   const added: DamaCaseRecord[] = [];
 
@@ -769,6 +775,9 @@ async function syncDamaFromGreenApiHistory(force = false): Promise<{
   notifiedCount: number;
 }> {
   const currentState = await ensureDamaStateLoaded(force);
+  if (currentState.paused) {
+    return { state: currentState, synced: false, addedCount: 0, notifiedCount: 0 };
+  }
   const now = Date.now();
   if (!force && now - damaLastHistorySyncMs < DAMA_HISTORY_SYNC_COOLDOWN_MS) {
     return { state: currentState, synced: false, addedCount: 0, notifiedCount: 0 };
@@ -20155,6 +20164,7 @@ app.get('/api/dama/data', async (_req, res) => {
       totalCount: items.length,
       financialCount,
       personalCount,
+      paused: Boolean(syncRes.state.paused),
       updatedAt: syncRes.state.updatedAt,
       sourceGroupId: getConfiguredDamaSourceGroupId(),
       syncedFromHistory: syncRes.synced,
@@ -20178,6 +20188,7 @@ app.post('/api/dama/sync', async (_req, res) => {
       totalCount: items.length,
       financialCount,
       personalCount,
+      paused: Boolean(syncRes.state.paused),
       addedCount: syncRes.addedCount,
       notifiedCount: syncRes.notifiedCount,
       updatedAt: syncRes.state.updatedAt,
@@ -20186,6 +20197,38 @@ app.post('/api/dama/sync', async (_req, res) => {
   } catch (err: any) {
     console.error('[DAMA] POST /api/dama/sync error:', err);
     return res.status(500).json({ success: false, error: err?.message || 'Failed to sync DAMA cases' });
+  }
+});
+
+app.post('/api/dama/pause', async (req, res) => {
+  try {
+    const nextPaused = Boolean(req.body?.paused);
+    const currentState = await ensureDamaStateLoaded(true);
+    const nextState: DamaStateNode = {
+      ...currentState,
+      paused: nextPaused,
+      updatedAt: new Date().toISOString(),
+    };
+    await saveDamaState(nextState);
+    invalidateOccupancyResponseCache();
+
+    const items = nextState.items || [];
+    const financialCount = items.filter((i) => i.damaType === 'Financial').length;
+    const personalCount = items.filter((i) => i.damaType === 'Personal').length;
+    return res.json({
+      success: true,
+      paused: nextPaused,
+      damaDate: nextState.damaDate,
+      items,
+      totalCount: items.length,
+      financialCount,
+      personalCount,
+      updatedAt: nextState.updatedAt,
+      sourceGroupId: getConfiguredDamaSourceGroupId(),
+    });
+  } catch (err: any) {
+    console.error('[DAMA] POST /api/dama/pause error:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update DAMA pause state' });
   }
 });
 
@@ -20231,6 +20274,16 @@ async function handleGreenApiGroupWebhook(req: express.Request, res: express.Res
 
     // Branch 1: DAMA Source Group
     if (incomingChatId && damaSourceGroupId && incomingChatId === damaSourceGroupId) {
+      const currentDama = await ensureDamaStateLoaded(true);
+      if (currentDama.paused) {
+        return res.status(200).json({
+          ok: true,
+          channel: 'dama',
+          ignored: true,
+          reason: 'dama_paused',
+          paused: true,
+        });
+      }
       const parsed = parseDamaWhatsAppMessage(req.body, damaSourceGroupId);
       if (!parsed) {
         return res.status(200).json({ ok: true, channel: 'dama', ignored: true, reason: 'not_dama_template' });
