@@ -250,7 +250,8 @@ export class TelegramAiRouter {
     chatId: number | string,
     userText: string,
     executors: NemotronToolExecutors,
-    fetchImpl: typeof fetch
+    fetchImpl: typeof fetch,
+    media?: { mimeType: string; base64Data: string }
   ): Promise<TelegramAiChatResult> {
     const startedAt = Date.now();
     const historyEntry = this.getHistoryEntry(chatId);
@@ -259,9 +260,20 @@ export class TelegramAiRouter {
     const hints = extractEntities(userText);
     const systemPrompt = buildSystemPrompt(hints, lastContext);
 
+    const userParts: any[] = [];
+    if (media) {
+      userParts.push({
+        inlineData: {
+          mimeType: media.mimeType,
+          data: media.base64Data,
+        },
+      });
+    }
+    userParts.push({ text: userText });
+
     const contents: any[] = [
       ...history.map((m) => ({ role: m.role, parts: [{ text: m.text }] })),
-      { role: 'user', parts: [{ text: userText }] },
+      { role: 'user', parts: userParts },
     ];
 
     const documents: Array<{ buffer: Buffer; fileName: string; caption?: string }> = [];
@@ -449,6 +461,63 @@ export class TelegramAiRouter {
       geminiError ||
         'AI chat is not configured: set GEMINI_API_KEY or NVIDIA_API_KEY in server environment variables.'
     );
+  }
+
+  /**
+   * Native multimodal handler for Telegram voice notes (audio/ogg) and photos/screenshots (image/jpeg)
+   * using Gemini 3.8 Flash with full hospital tool calling (0 Whisper API needed).
+   */
+  public async chatMultimodal(
+    chatId: number | string,
+    params: {
+      kind: 'voice' | 'photo';
+      mimeType: string;
+      base64Data: string;
+      caption?: string;
+    },
+    executors: NemotronToolExecutors,
+    fetchImpl: typeof fetch = fetch
+  ): Promise<TelegramAiChatResult> {
+    if (!this.isGeminiConfigured()) {
+      return {
+        provider: 'gemini',
+        replyText:
+          'Voice notes and photos require GEMINI_API_KEY. Please type your question in text (الرسايل الصوتية والصور محتاجة تفعيل GEMINI_API_KEY، تقدر تبعت سؤالك كتابة).',
+        documents: [],
+        modelUsed: 'none',
+      };
+    }
+
+    const prompt =
+      params.kind === 'voice'
+        ? params.caption?.trim() ||
+          'Listen carefully to this voice message (Egyptian Arabic or English) and answer the user using the hospital tools. Reply in the same language the user spoke.'
+        : params.caption?.trim() ||
+          'Read this hospital screenshot/photo carefully. If it mentions any patient name, room, or MRN, look them up using lookup_patient and summarize the live hospital record cleanly.';
+
+    try {
+      return await this.runGeminiChat(chatId, prompt, executors, fetchImpl, {
+        mimeType: params.mimeType,
+        base64Data: params.base64Data,
+      });
+    } catch (err: any) {
+      const errMsg = err?.message || String(err);
+      console.warn(
+        JSON.stringify({
+          event: 'telegram_ai_multimodal_error',
+          kind: params.kind,
+          error: errMsg,
+        })
+      );
+      return {
+        provider: 'gemini',
+        geminiError: errMsg,
+        replyText:
+          'Gemini quota/timeout reached for voice/photo right now. Please type your question as text and I will answer immediately (حد الاستخدام المجاني لـ Gemini خلص حالياً للرسايل الصوتية والصور، ابعت سؤالك كتابة وهرد عليك فوراً).',
+        documents: [],
+        modelUsed: this.getConfiguredGeminiModel(),
+      };
+    }
   }
 }
 

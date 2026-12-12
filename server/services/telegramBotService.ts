@@ -4,6 +4,16 @@ import {
   detectUserLanguage,
   formatFriendlyError,
 } from './telegramNlu.js';
+import {
+  buildConfirmWhatsAppKeyboard,
+  buildMainReplyKeyboard,
+  extractDirectPatient360Query,
+  isOwnerRestrictionActive,
+  isTelegramOwner,
+  matchZeroTokenMenuAction,
+  type TelegramReplyMarkup,
+  type ZeroTokenMenuAction,
+} from './telegramCommandCenter.js';
 
 dotenv.config({ quiet: true });
 
@@ -21,7 +31,55 @@ export interface TelegramUpdate {
       type?: string;
     };
     text?: string;
+    caption?: string;
+    voice?: {
+      file_id: string;
+      mime_type?: string;
+      duration?: number;
+    };
+    audio?: {
+      file_id: string;
+      mime_type?: string;
+      duration?: number;
+    };
+    photo?: Array<{
+      file_id: string;
+      width?: number;
+      height?: number;
+    }>;
   };
+  callback_query?: {
+    id: string;
+    from: {
+      id: number;
+      first_name?: string;
+      username?: string;
+    };
+    message?: {
+      message_id: number;
+      chat: {
+        id: number;
+        type?: string;
+      };
+    };
+    data?: string;
+  };
+}
+
+export interface TelegramRichReply {
+  replyText?: string;
+  replyMarkup?: TelegramReplyMarkup;
+  photo?: {
+    buffer: Buffer;
+    fileName: string;
+    caption?: string;
+  };
+  documents?: Array<{
+    buffer: Buffer;
+    fileName: string;
+    caption?: string;
+  }>;
+  callbackToast?: string;
 }
 
 export interface TelegramDocumentResult {
@@ -57,6 +115,30 @@ export interface TelegramBotHandlers {
     chatId: number | string,
     text: string
   ) => Promise<TelegramNaturalLanguageResult | null>;
+  onMenuAction?: (
+    chatId: number | string,
+    action: ZeroTokenMenuAction,
+    isOwner: boolean
+  ) => Promise<TelegramRichReply | null>;
+  onPatient360?: (
+    chatId: number | string,
+    query: string,
+    isOwner: boolean
+  ) => Promise<TelegramRichReply | null>;
+  onCallbackQuery?: (
+    chatId: number | string,
+    data: string,
+    isOwner: boolean
+  ) => Promise<TelegramRichReply | null>;
+  onMultimodal?: (
+    chatId: number | string,
+    params: {
+      kind: 'voice' | 'photo';
+      mimeType: string;
+      base64Data: string;
+      caption?: string;
+    }
+  ) => Promise<TelegramNaturalLanguageResult | null>;
 }
 
 export interface SendDocumentOptions {
@@ -66,6 +148,15 @@ export interface SendDocumentOptions {
   caption?: string;
   replyToMessageId?: number;
   mimeType?: string;
+}
+
+export interface SendPhotoOptions {
+  chatId: number | string;
+  photoBuffer: Buffer;
+  fileName?: string;
+  caption?: string;
+  replyToMessageId?: number;
+  replyMarkup?: TelegramReplyMarkup;
 }
 
 const EXCEL_MIME_TYPE =
@@ -161,7 +252,7 @@ export class TelegramBotService {
   ): Promise<boolean> {
     const payload: Record<string, any> = {
       url: webhookUrl,
-      allowed_updates: ['message'],
+      allowed_updates: ['message', 'callback_query'],
     };
     const secret = (secretToken ?? this.getWebhookSecret()).trim();
     if (secret) {
@@ -173,23 +264,24 @@ export class TelegramBotService {
   public async setMyCommands(): Promise<boolean> {
     return this.callJsonApi<boolean>('setMyCommands', {
       commands: [
+        { command: 'summary', description: 'Hospital KPI Dashboard Card & Summary' },
+        { command: 'vips', description: 'Active Admitted VIP Cases' },
+        { command: 'vacant', description: 'Vacant Rooms by Category & Floor' },
+        { command: 'handover', description: 'Duty Manager Shift Handover Brief' },
+        { command: 'reports', description: 'One-Tap Excel Reports Menu' },
+        { command: 'admin', description: 'Owner Admin & Sync Bridge Controls' },
+        { command: 'myid', description: 'Show your Telegram Chat ID' },
         { command: 'refined', description: 'Get Refined Combined Sheet (.xlsx)' },
         { command: 'duty', description: 'Get Combined Duty Manager Sheet (.xlsx)' },
-        {
-          command: 'whatsapp',
-          description: 'Send Refined Combined Sheet (.xlsx) to WhatsApp',
-        },
-        {
-          command: 'image',
-          description: 'Send Refined Combined Sheet Images to WhatsApp',
-        },
+        { command: 'whatsapp', description: 'Send Refined Combined Sheet (.xlsx) to WhatsApp' },
+        { command: 'image', description: 'Send Refined Combined Sheet Images to WhatsApp' },
       ],
     });
   }
 
   public async sendChatAction(
     chatId: number | string,
-    action: 'typing' | 'upload_document'
+    action: 'typing' | 'upload_document' | 'upload_photo'
   ): Promise<void> {
     try {
       await this.callJsonApi('sendChatAction', {
@@ -202,10 +294,25 @@ export class TelegramBotService {
     }
   }
 
+  public async answerCallbackQuery(
+    callbackQueryId: string,
+    text?: string
+  ): Promise<void> {
+    try {
+      await this.callJsonApi('answerCallbackQuery', {
+        callback_query_id: callbackQueryId,
+        ...(text ? { text: text.slice(0, 180) } : {}),
+      });
+    } catch (err: any) {
+      console.warn('[TelegramBotService] answerCallbackQuery warning:', err?.message || err);
+    }
+  }
+
   public async sendMessage(
     chatId: number | string,
     text: string,
-    replyToMessageId?: number
+    replyToMessageId?: number,
+    replyMarkup?: TelegramReplyMarkup
   ): Promise<any> {
     const payload: Record<string, any> = {
       chat_id: chatId,
@@ -214,7 +321,143 @@ export class TelegramBotService {
     if (replyToMessageId !== undefined) {
       payload.reply_parameters = { message_id: replyToMessageId };
     }
+    if (replyMarkup) {
+      payload.reply_markup = replyMarkup;
+    }
     return this.callJsonApi('sendMessage', payload);
+  }
+
+  public async sendPhoto(options: SendPhotoOptions): Promise<any> {
+    const url = this.getApiUrl('sendPhoto');
+    const formData = new FormData();
+    formData.append('chat_id', String(options.chatId));
+    formData.append(
+      'photo',
+      new Blob([new Uint8Array(options.photoBuffer)], { type: 'image/png' }),
+      options.fileName || 'kpi_dashboard.png'
+    );
+    if (options.caption) {
+      formData.append('caption', options.caption.slice(0, 1000));
+    }
+    if (options.replyToMessageId !== undefined) {
+      formData.append(
+        'reply_parameters',
+        JSON.stringify({ message_id: options.replyToMessageId })
+      );
+    }
+    if (options.replyMarkup) {
+      formData.append('reply_markup', JSON.stringify(options.replyMarkup));
+    }
+
+    const response = await fetch(url, { method: 'POST', body: formData });
+    const data = (await response.json().catch(() => ({}))) as {
+      ok?: boolean;
+      result?: any;
+      description?: string;
+    };
+    if (!response.ok || !data.ok) {
+      throw new Error(
+        `Telegram API sendPhoto failed (HTTP ${response.status}): ${
+          data.description || response.statusText || 'Unknown error'
+        }`
+      );
+    }
+    return data.result;
+  }
+
+  public async downloadTelegramFile(
+    fileId: string
+  ): Promise<{ buffer: Buffer; filePath: string }> {
+    const fileInfo = await this.callJsonApi<{ file_path?: string }>('getFile', {
+      file_id: fileId,
+    });
+    const filePath = String(fileInfo?.file_path || '').trim();
+    if (!filePath) {
+      throw new Error('Telegram getFile did not return a file_path.');
+    }
+    const token = this.getToken();
+    const downloadUrl = `https://api.telegram.org/file/bot${token}/${filePath}`;
+    const res = await fetch(downloadUrl);
+    if (!res.ok) {
+      throw new Error(`Telegram file download failed (HTTP ${res.status})`);
+    }
+    const arrayBuf = await res.arrayBuffer();
+    return { buffer: Buffer.from(arrayBuf), filePath };
+  }
+
+  private async deliverRichReply(
+    chatId: number | string,
+    reply: TelegramRichReply,
+    replyToMessageId?: number
+  ): Promise<void> {
+    if (reply.photo) {
+      await this.sendChatAction(chatId, 'upload_photo');
+      await this.sendPhoto({
+        chatId,
+        photoBuffer: reply.photo.buffer,
+        fileName: reply.photo.fileName,
+        caption: reply.photo.caption || (reply.replyText && reply.replyText.length <= 950 ? reply.replyText : undefined),
+        replyToMessageId,
+        replyMarkup: !reply.replyText || reply.replyText.length <= 950 ? reply.replyMarkup : undefined,
+      });
+      if (reply.replyText && reply.replyText.length > 950) {
+        await this.sendChunkedText(chatId, reply.replyText, undefined, reply.replyMarkup);
+      }
+    } else if (reply.replyText) {
+      await this.sendChunkedText(chatId, reply.replyText, replyToMessageId, reply.replyMarkup);
+    }
+
+    const docs = reply.documents || [];
+    if (docs.length > 0) {
+      await this.sendChatAction(chatId, 'upload_document');
+      for (const doc of docs) {
+        await this.sendDocument({
+          chatId,
+          fileBuffer: doc.buffer,
+          fileName: doc.fileName,
+          caption: doc.caption,
+          replyToMessageId,
+        });
+      }
+    }
+  }
+
+  private async sendChunkedText(
+    chatId: number | string,
+    replyText: string,
+    replyToMessageId?: number,
+    replyMarkup?: TelegramReplyMarkup
+  ): Promise<void> {
+    const clean = (replyText || '').trim();
+    if (!clean) return;
+    const maxLen = 4000;
+    if (clean.length <= maxLen) {
+      await this.sendMessage(chatId, clean, replyToMessageId, replyMarkup);
+      return;
+    }
+    let remaining = clean;
+    let first = true;
+    while (remaining.length > 0) {
+      let cut = remaining.length <= maxLen ? remaining.length : remaining.lastIndexOf('\n', maxLen);
+      if (cut < Math.floor(maxLen * 0.5)) {
+        cut = remaining.lastIndexOf(' ', maxLen);
+      }
+      if (cut <= 0 || remaining.length <= maxLen) {
+        cut = Math.min(maxLen, remaining.length);
+      }
+      const chunk = remaining.slice(0, cut).trim();
+      remaining = remaining.slice(cut).trim();
+      const isLast = remaining.length === 0;
+      if (chunk) {
+        await this.sendMessage(
+          chatId,
+          chunk,
+          first ? replyToMessageId : undefined,
+          isLast ? replyMarkup : undefined
+        );
+        first = false;
+      }
+    }
   }
 
   public async sendDocument(options: SendDocumentOptions): Promise<any> {
@@ -264,14 +507,87 @@ export class TelegramBotService {
     update: TelegramUpdate,
     handlers: TelegramBotHandlers
   ): Promise<{ handled: boolean; command?: string }> {
+    const startedAt = Date.now();
+
+    // 1. Handle inline keyboard button taps (`callback_query`)
+    if (update?.callback_query) {
+      const cq = update.callback_query;
+      const chatId = cq.message?.chat?.id ?? cq.from?.id;
+      const data = String(cq.data || '').trim();
+      if (!chatId || !data) {
+        await this.answerCallbackQuery(cq.id);
+        return { handled: false };
+      }
+      const ownerRestricted = isOwnerRestrictionActive();
+      const isOwner = !ownerRestricted || isTelegramOwner(chatId);
+      try {
+        if (handlers.onCallbackQuery) {
+          const reply = await handlers.onCallbackQuery(chatId, data, isOwner);
+          await this.answerCallbackQuery(cq.id, reply?.callbackToast);
+          if (reply) {
+            await this.deliverRichReply(chatId, reply);
+          }
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: `callback:${data.slice(0, 32)}`, durationMs: Date.now() - startedAt }));
+          return { handled: true, command: `callback:${data.split(':')[1] || 'action'}` };
+        }
+        await this.answerCallbackQuery(cq.id);
+        return { handled: false };
+      } catch (err: any) {
+        await this.answerCallbackQuery(cq.id, 'Action failed');
+        await this.sendMessage(chatId, formatFriendlyError(err, 'en')).catch(() => {});
+        return { handled: true, command: 'callback_error' };
+      }
+    }
+
     const message = update?.message;
-    if (!message || !message.chat?.id || typeof message.text !== 'string') {
+    if (!message || !message.chat?.id) {
       return { handled: false };
     }
 
     const chatId = message.chat.id;
     const messageId = message.message_id;
-    const startedAt = Date.now();
+    const ownerRestricted = isOwnerRestrictionActive();
+    const isOwner = !ownerRestricted || isTelegramOwner(chatId);
+
+    // 2. Handle Voice Notes & Photos (Multimodal via Gemini 3.8 Flash)
+    const voiceOrAudio = message.voice || message.audio;
+    const photos = Array.isArray(message.photo) && message.photo.length > 0 ? message.photo : null;
+    if ((voiceOrAudio || photos) && handlers.onMultimodal) {
+      try {
+        await this.sendChatAction(chatId, 'typing');
+        const kind: 'voice' | 'photo' = voiceOrAudio ? 'voice' : 'photo';
+        const fileId = voiceOrAudio
+          ? voiceOrAudio.file_id
+          : photos![photos!.length - 1].file_id;
+        const mimeType = voiceOrAudio
+          ? voiceOrAudio.mime_type || 'audio/ogg'
+          : 'image/jpeg';
+        const downloaded = await this.downloadTelegramFile(fileId);
+        const mmResult = await handlers.onMultimodal(chatId, {
+          kind,
+          mimeType,
+          base64Data: downloaded.buffer.toString('base64'),
+          caption: message.caption,
+        });
+        if (mmResult) {
+          await this.deliverRichReply(
+            chatId,
+            { replyText: mmResult.replyText, documents: mmResult.documents },
+            messageId
+          );
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: `multimodal:${kind}`, durationMs: Date.now() - startedAt }));
+          return { handled: true, command: `multimodal_${kind}` };
+        }
+      } catch (err: any) {
+        await this.sendMessage(chatId, formatFriendlyError(err, 'ar'), messageId).catch(() => {});
+        return { handled: true, command: 'multimodal_error' };
+      }
+    }
+
+    if (typeof message.text !== 'string') {
+      return { handled: false };
+    }
+
     const rawText = message.text.trim();
     if (!rawText) {
       return { handled: false };
@@ -281,6 +597,53 @@ export class TelegramBotService {
     const userLang = detectUserLanguage(rawText);
 
     try {
+      // 3. Zero-token Command Center Menu Buttons & /myid
+      const menuAction = matchZeroTokenMenuAction(rawText);
+      if (menuAction === 'myid') {
+        const roleLabel = ownerRestricted
+          ? isOwner
+            ? 'Owner (Full Admin + Alerts)'
+            : 'Read-Only Staff'
+          : 'Unrestricted (set TELEGRAM_OWNER_CHAT_IDS to enable two-tier access)';
+        await this.sendMessage(
+          chatId,
+          `Your Telegram Chat ID: ${chatId}\nAccess Level: ${roleLabel}`,
+          messageId,
+          buildMainReplyKeyboard(isOwner)
+        );
+        return { handled: true, command: 'myid' };
+      }
+
+      if (menuAction && handlers.onMenuAction) {
+        if (menuAction === 'admin' && !isOwner) {
+          await this.sendMessage(
+            chatId,
+            'Admin controls are restricted to the hospital owner account. Use /myid to check your chat ID.',
+            messageId
+          );
+          return { handled: true, command: 'admin_denied' };
+        }
+        await this.sendChatAction(chatId, 'typing');
+        const reply = await handlers.onMenuAction(chatId, menuAction, isOwner);
+        if (reply) {
+          await this.deliverRichReply(chatId, reply, messageId);
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: `menu:${menuAction}`, durationMs: Date.now() - startedAt }));
+          return { handled: true, command: menuAction };
+        }
+      }
+
+      // 4. Zero-token Direct Patient 360° Lookup (room number or MRN)
+      const directQuery = !fastIntent ? extractDirectPatient360Query(rawText) : null;
+      if (directQuery && handlers.onPatient360) {
+        await this.sendChatAction(chatId, 'typing');
+        const p360Reply = await handlers.onPatient360(chatId, directQuery, isOwner);
+        if (p360Reply) {
+          await this.deliverRichReply(chatId, p360Reply, messageId);
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'patient_360:direct', durationMs: Date.now() - startedAt }));
+          return { handled: true, command: 'patient_360' };
+        }
+      }
+
       if (fastIntent === 'refined') {
         await this.sendChatAction(chatId, 'upload_document');
         const doc = await handlers.onRefined();
@@ -310,6 +673,23 @@ export class TelegramBotService {
       }
 
       if (fastIntent === 'whatsapp') {
+        if (ownerRestricted) {
+          if (!isOwner) {
+            await this.sendMessage(
+              chatId,
+              'WhatsApp broadcasts are restricted to the hospital owner account.',
+              messageId
+            );
+            return { handled: true, command: 'whatsapp_denied' };
+          }
+          await this.sendMessage(
+            chatId,
+            'Confirm sending Refined Combined Excel (.xlsx) to WhatsApp Mazingers?',
+            messageId,
+            buildConfirmWhatsAppKeyboard('combined_excel')
+          );
+          return { handled: true, command: 'whatsapp_confirm' };
+        }
         await this.sendChatAction(chatId, 'typing');
         const result = await handlers.onWhatsapp();
         if (result.success) {
@@ -326,6 +706,23 @@ export class TelegramBotService {
       }
 
       if (fastIntent === 'image') {
+        if (ownerRestricted) {
+          if (!isOwner) {
+            await this.sendMessage(
+              chatId,
+              'WhatsApp broadcasts are restricted to the hospital owner account.',
+              messageId
+            );
+            return { handled: true, command: 'image_denied' };
+          }
+          await this.sendMessage(
+            chatId,
+            'Confirm sending Refined Combined Sheet Images to WhatsApp Mazingers?',
+            messageId,
+            buildConfirmWhatsAppKeyboard('refined_images')
+          );
+          return { handled: true, command: 'image_confirm' };
+        }
         await this.sendChatAction(chatId, 'typing');
         const result = await handlers.onImage();
         if (result.success) {
@@ -351,22 +748,22 @@ export class TelegramBotService {
         const helpMsg =
           userLang === 'ar'
             ? [
-                'بوت إشغال المستشفى جاهز. يمكنك إرسال أمر سريع أو السؤال بشكل طبيعي:',
-                '• Refined — تحميل شيت المجمع المعدل (.xlsx)',
-                '• Duty — تحميل شيت مدير النوبتجية (.xlsx)',
-                '• whatsapp — إرسال شيت الإكسيل لجروب مازينجرز',
-                '• image — إرسال صور الشيتات لجروب مازينجرز',
-                '• أو اسأل بأي صيغة (مثال: "كم حالة في الرعاية؟"، "ابعت شيت الغرف الفاضية"، "حالة الجيت واي").',
+                'بوت إشغال المستشفى جاهز. استخدم الأزرار تحت أو ابعت أي سؤال (نص أو فويس أو صورة):',
+                '• Summary / VIPs / Vacant / OR & Units / Reports — بيانات فورية بدون استهلاك AI',
+                '• اكتب أي رقم غرفة (402) أو MRN لعرض بطاقة المريض الكاملة (Patient 360)',
+                '• /handover — ملخص تسليم الشفت (Shift Handover)',
+                '• /myid — معرفة رقم الشات الخاص بك',
+                '• Refined / Duty — تحميل شيتات الإكسيل مباشرة',
               ].join('\n')
             : [
-                'Hospital Occupancy Bot is ready. Send a quick command or chat naturally:',
-                '• Refined — Get Refined Combined Sheet (.xlsx)',
-                '• Duty — Get Combined Duty Manager Sheet (.xlsx)',
-                '• whatsapp — Send Refined Combined Sheet (.xlsx) to WhatsApp',
-                '• image — Send Refined Combined Sheet Images to WhatsApp',
-                '• Or ask anything in English/Arabic (e.g. "how many ICU patients?", "send vacant rooms sheet", "check gateway ping").',
+                'Hospital Occupancy Command Center is ready. Tap a button below or send text, a voice note, or a screenshot:',
+                '• Summary / VIPs / Vacant / OR & Units / Reports — instant 0-token views',
+                '• Type any room (e.g. 402, ICU VIP 1) or MRN for an instant Patient 360° card',
+                '• /handover — Duty Manager Shift Handover brief',
+                '• /myid — Get your Telegram Chat ID',
+                '• Refined / Duty — Download Excel sheets directly',
               ].join('\n');
-        await this.sendMessage(chatId, helpMsg, messageId);
+        await this.sendMessage(chatId, helpMsg, messageId, buildMainReplyKeyboard(isOwner));
         console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'fast_path:help', durationMs: Date.now() - startedAt }));
         return { handled: true, command: normalizeTelegramCommand(rawText) || 'help' };
       }
@@ -472,7 +869,7 @@ export class TelegramBotService {
             const updates = await this.callJsonApi<TelegramUpdate[]>('getUpdates', {
               offset: this.pollingOffset,
               timeout: 25,
-              allowed_updates: ['message'],
+              allowed_updates: ['message', 'callback_query'],
             });
 
             if (Array.isArray(updates) && updates.length > 0) {

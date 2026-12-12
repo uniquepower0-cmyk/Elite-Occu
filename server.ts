@@ -37,6 +37,25 @@ import {
   type AutoVipState,
 } from './server/services/greenApiVipMonitor.js';
 import {
+  buildAdminInlineKeyboard,
+  buildAutoVipAlertKeyboard,
+  buildConfirmWhatsAppKeyboard,
+  buildPatient360InlineKeyboard,
+  buildReportsInlineKeyboard,
+  buildSummaryInlineKeyboard,
+  buildUnitsInlineKeyboard,
+  buildVacantInlineKeyboard,
+  checkHealthAlertRecovery,
+  formatPatient360Card,
+  formatShiftHandoverBrief,
+  formatUnitsSectionBrief,
+  formatVacantRoomsBrief,
+  formatVipsBrief,
+  getTelegramOwnerChatIds,
+  renderKpiDashboardPng,
+  shouldSendHealthAlert,
+} from './server/services/telegramCommandCenter.js';
+import {
   fetchReportBufferById,
   queryHospitalData,
   fetchGatewayPingStatus,
@@ -10745,6 +10764,7 @@ async function reconcileAndNotifyVipEvents(params: {
     console.log(
       `[VIP WhatsApp:${params.source}] Auto-sent ${sentAdmissions} admission(s), ${sentDischarges} discharge(s) directly from app.`
     );
+    void notifyTelegramOwnersVipEvent(sentAdmissions, sentDischarges).catch(() => {});
   }
   return { sentDischarges, sentAdmissions };
 }
@@ -12070,6 +12090,7 @@ app.post('/api/cumulative/backfill', async (req, res) => {
 // Database Auto-Fetch & Synchronization Status Endpoint
 // Returns in-memory state to avoid PostgREST query egress on every client poll
 app.get('/api/database/auto-sync-status', async (req, res) => {
+  void evaluateTelegramSystemHealthAlerts().catch(() => {});
   try {
     const forceCheck = req.query.force_check === 'true';
     const now = Date.now();
@@ -20006,7 +20027,205 @@ app.post('/api/whatsapp/send-combined-excel', async (req, res) => {
   }
 });
 
-// --- TELEGRAM BOT ROUTES ---
+// --- TELEGRAM BOT COMMAND CENTER & PROACTIVE ALERTS ---
+const telegramToolExecutors = {
+  getHospitalData: (section: any, date?: string | null, searchQuery?: string | null) =>
+    queryHospitalData(app, section, date, searchQuery),
+  lookupPatient: (query: string) => lookupPatientAcrossApp(app, query),
+  getSystemHealth: (opts?: any) => getFullSystemHealth(app, opts),
+  downloadReport: (reportId: string, date?: string | null) =>
+    fetchReportBufferById(app, reportId, date),
+  getGatewayPingStatus: (fresh?: boolean) => fetchGatewayPingStatus(fresh),
+  sendWhatsAppReport: (mode: 'combined_excel' | 'refined_images') =>
+    mode === 'refined_images'
+      ? executeSendRefinedCombinedImagesToWhatsApp(null)
+      : executeSendCombinedExcelToWhatsApp(null),
+};
+
+async function buildTelegramSummaryRichReply(title = 'Hospital Occupancy Snapshot') {
+  const [summary, vacant, vips, orData] = await Promise.all([
+    queryHospitalData(app, 'summary'),
+    queryHospitalData(app, 'vacant_rooms'),
+    queryHospitalData(app, 'vip'),
+    queryHospitalData(app, 'or_schedule'),
+  ]);
+  const counts = summary?.counts || {};
+  const admitted = counts.admittedInpatientsCount ?? 0;
+  const totalVacant = vacant?.totalVacant ?? vacant?.total ?? 0;
+  const vipCountVal = Array.isArray(vips?.items) ? vips.items.length : (counts.vipCount ?? 0);
+  const orCountVal = orData?.totalCases ?? (Array.isArray(orData?.items) ? orData.items.length : 0);
+  const admissions = counts.todayAdmissions ?? 0;
+  const discharges = counts.todayDischarges ?? 0;
+  const transfers = counts.transfers ?? 0;
+  const dialysis = counts.dialysisSessions ?? 0;
+  const cairoTimeLabel = getCairoDateTime().fullStr;
+
+  const topSpecialties = Object.entries((summary?.bySpecialty || {}) as Record<string, number>)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4);
+
+  const caption = [
+    `${title} — ${cairoTimeLabel}`,
+    `• Admitted Inpatients: ${admitted} | Vacant: ${totalVacant}`,
+    `• Active VIPs: ${vipCountVal} | OR Cases: ${orCountVal}`,
+    `• Flow: +${admissions} Adm | -${discharges} Disc | ${transfers} Trans | ${dialysis} Dialysis`,
+  ].join('\n');
+
+  const pngBuffer = await renderKpiDashboardPng({
+    title,
+    cairoTimeLabel,
+    admitted,
+    vacant: totalVacant,
+    vips: vipCountVal,
+    orCases: orCountVal,
+    admissions,
+    discharges,
+    transfers,
+    dialysis,
+    topSpecialties,
+  });
+
+  return {
+    replyText: caption,
+    replyMarkup: buildSummaryInlineKeyboard(),
+    ...(pngBuffer
+      ? {
+          photo: {
+            buffer: pngBuffer,
+            fileName: `kpi_snapshot_${getCairoDateTime().dateStr}.png`,
+            caption,
+          },
+        }
+      : {}),
+  };
+}
+
+async function notifyTelegramOwnersAutoVip(
+  entries: Array<{ name: string; room?: string }>
+): Promise<void> {
+  if (!telegramBotService.isConfigured() || entries.length === 0) return;
+  const owners = getTelegramOwnerChatIds();
+  if (owners.length === 0) return;
+  for (const entry of entries) {
+    const msg = `Auto-VIP Detected (WhatsApp VIP Group)\n• Patient: ${entry.name}\n• Room: ${entry.room || 'N/A'}\n• Added to top of VIP Cases.`;
+    const kb = buildAutoVipAlertKeyboard(entry.name);
+    for (const chatId of owners) {
+      await telegramBotService.sendMessage(chatId, msg, undefined, kb).catch(() => {});
+    }
+  }
+}
+
+async function notifyTelegramOwnersVipEvent(
+  sentAdmissions: number,
+  sentDischarges: number
+): Promise<void> {
+  if (!telegramBotService.isConfigured() || (sentAdmissions === 0 && sentDischarges === 0)) return;
+  const owners = getTelegramOwnerChatIds();
+  if (owners.length === 0) return;
+  const parts: string[] = [];
+  if (sentAdmissions > 0) parts.push(`${sentAdmissions} VIP admission(s)`);
+  if (sentDischarges > 0) parts.push(`${sentDischarges} VIP discharge(s)`);
+  const msg = `VIP Status Alert (${getCairoDateTime().fullStr})\n• Detected ${parts.join(' & ')}. Tap VIPs below to inspect.`;
+  for (const chatId of owners) {
+    await telegramBotService
+      .sendMessage(chatId, msg, undefined, {
+        inline_keyboard: [[{ text: 'View Active VIPs', callback_data: 'cc:vips' }]],
+      })
+      .catch(() => {});
+  }
+}
+
+async function notifyTelegramOwnersExecutiveBriefing(label: string): Promise<void> {
+  if (!telegramBotService.isConfigured()) return;
+  const owners = getTelegramOwnerChatIds();
+  if (owners.length === 0) return;
+  try {
+    const card = await buildTelegramSummaryRichReply(label);
+    for (const chatId of owners) {
+      if (card.photo) {
+        await telegramBotService
+          .sendPhoto({
+            chatId,
+            photoBuffer: card.photo.buffer,
+            fileName: card.photo.fileName,
+            caption: card.photo.caption,
+            replyMarkup: card.replyMarkup,
+          })
+          .catch(() => {});
+      } else {
+        await telegramBotService
+          .sendMessage(chatId, card.replyText, undefined, card.replyMarkup)
+          .catch(() => {});
+      }
+    }
+  } catch (err: any) {
+    console.warn('[TelegramBriefing] Non-fatal error:', err?.message || err);
+  }
+}
+
+async function evaluateTelegramSystemHealthAlerts(): Promise<void> {
+  if (!telegramBotService.isConfigured()) return;
+  const owners = getTelegramOwnerChatIds();
+  if (owners.length === 0) return;
+  try {
+    const fullSync = await syncSupervisor.getFullStatus();
+    const runners = Array.isArray(fullSync?.runners) ? fullSync.runners : [];
+    const nowMs = Date.now();
+    const OFFLINE_MS = 15 * 60 * 1000;
+    const STALE_HIS_MS = 2 * 60 * 60 * 1000;
+
+    if (runners.length > 0) {
+      const anyOnline = runners.some((r) => {
+        const ts = Date.parse(String(r.lastHeartbeatAt || ''));
+        return Number.isFinite(ts) && nowMs - ts <= OFFLINE_MS;
+      });
+      if (!anyOnline) {
+        if (shouldSendHealthAlert('sync_runners_offline')) {
+          const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• All Python sync runners have been offline for >15 minutes.`;
+          for (const chatId of owners) {
+            await telegramBotService
+              .sendMessage(chatId, msg, undefined, {
+                inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
+              })
+              .catch(() => {});
+          }
+        }
+      } else if (checkHealthAlertRecovery('sync_runners_offline')) {
+        for (const chatId of owners) {
+          await telegramBotService
+            .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): Python sync bridge is back online.`)
+            .catch(() => {});
+        }
+      }
+    }
+
+    const lastDbTs = lastKnownDatabaseUpdatedAt ? Date.parse(lastKnownDatabaseUpdatedAt) : NaN;
+    if (Number.isFinite(lastDbTs)) {
+      if (nowMs - lastDbTs > STALE_HIS_MS) {
+        if (shouldSendHealthAlert('his_sync_stale')) {
+          const minsAgo = Math.round((nowMs - lastDbTs) / 60000);
+          const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• HIS occupancy data has not updated for ${minsAgo} minutes (>2h).`;
+          for (const chatId of owners) {
+            await telegramBotService
+              .sendMessage(chatId, msg, undefined, {
+                inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
+              })
+              .catch(() => {});
+          }
+        }
+      } else if (checkHealthAlertRecovery('his_sync_stale')) {
+        for (const chatId of owners) {
+          await telegramBotService
+            .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): HIS occupancy sync is fresh again.`)
+            .catch(() => {});
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn('[TelegramHealthAlert] Non-fatal warning:', err?.message || err);
+  }
+}
+
 const telegramBotHandlers: TelegramBotHandlers = {
   onRefined: async () => {
     const { buffer, fileName, dateLabel } = await generateCombinedReportBuffer(null, true);
@@ -20032,22 +20251,248 @@ const telegramBotHandlers: TelegramBotHandlers = {
   onImage: async () => {
     return executeSendRefinedCombinedImagesToWhatsApp(null);
   },
+  onMenuAction: async (_chatId, action, isOwner) => {
+    if (action === 'summary') {
+      return buildTelegramSummaryRichReply('Hospital Occupancy Snapshot');
+    }
+    if (action === 'vips') {
+      const vipData = await queryHospitalData(app, 'vip');
+      const formatted = formatVipsBrief(vipData);
+      return { replyText: formatted.text, replyMarkup: formatted.keyboard };
+    }
+    if (action === 'vacant') {
+      const vacantData = await queryHospitalData(app, 'vacant_rooms');
+      return {
+        replyText: formatVacantRoomsBrief(vacantData),
+        replyMarkup: buildVacantInlineKeyboard(),
+      };
+    }
+    if (action === 'or_units') {
+      const orData = await queryHospitalData(app, 'or_schedule');
+      return {
+        replyText: `${formatUnitsSectionBrief('or_schedule', orData)}\n\nTap any unit below for live details:`,
+        replyMarkup: buildUnitsInlineKeyboard(),
+      };
+    }
+    if (action === 'reports') {
+      return {
+        replyText: 'Select a Shift Handover brief or one-tap Excel report:',
+        replyMarkup: buildReportsInlineKeyboard(),
+      };
+    }
+    if (action === 'handover') {
+      const [summary, vips, vacant, orSchedule, exceedingAlos, cashDebts] = await Promise.all([
+        queryHospitalData(app, 'summary'),
+        queryHospitalData(app, 'vip'),
+        queryHospitalData(app, 'vacant_rooms'),
+        queryHospitalData(app, 'or_schedule'),
+        queryHospitalData(app, 'exceeding_alos'),
+        queryHospitalData(app, 'cash_debts'),
+      ]);
+      const brief = formatShiftHandoverBrief({
+        summary,
+        vips,
+        vacant,
+        orSchedule,
+        exceedingAlos,
+        cashDebts,
+        cairoTimeLabel: getCairoDateTime().fullStr,
+      });
+      return {
+        replyText: brief,
+        replyMarkup: {
+          inline_keyboard: [
+            [
+              { text: 'Download Duty Excel', callback_data: 'cc:report:duty_combined' },
+              { text: 'Download Refined Excel', callback_data: 'cc:report:refined_combined' },
+            ],
+          ],
+        },
+      };
+    }
+    if (action === 'admin') {
+      if (!isOwner) {
+        return { replyText: 'Admin controls are restricted to the hospital owner.' };
+      }
+      return {
+        replyText: 'Owner Admin & Sync Bridge Controls:',
+        replyMarkup: buildAdminInlineKeyboard(),
+      };
+    }
+    return null;
+  },
+  onPatient360: async (_chatId, query, isOwner) => {
+    const lookup = await lookupPatientAcrossApp(app, query);
+    const card = formatPatient360Card(lookup, query);
+    return {
+      replyText: card.text,
+      replyMarkup: buildPatient360InlineKeyboard(card.primaryName || query, card.isVip, isOwner),
+    };
+  },
+  onCallbackQuery: async (chatId, data, isOwner) => {
+    if (data === 'cc:cancel') {
+      return { replyText: 'Cancelled.', callbackToast: 'Cancelled' };
+    }
+    if (data === 'cc:summary') {
+      const card = await buildTelegramSummaryRichReply('Hospital Occupancy Snapshot');
+      return { ...card, callbackToast: 'Updated' };
+    }
+    if (data === 'cc:vips') {
+      const vipData = await queryHospitalData(app, 'vip');
+      const formatted = formatVipsBrief(vipData);
+      return { replyText: formatted.text, replyMarkup: formatted.keyboard, callbackToast: 'Loaded VIPs' };
+    }
+    if (data === 'cc:handover') {
+      const res = await telegramBotHandlers.onMenuAction!(chatId, 'handover', isOwner);
+      return res ? { ...res, callbackToast: 'Handover ready' } : null;
+    }
+    if (data.startsWith('cc:vacant:')) {
+      const floor = data.slice('cc:vacant:'.length);
+      const query = floor === '3' ? 'floor 3' : floor === '4' ? 'floor 4' : null;
+      const vacantData = await queryHospitalData(app, 'vacant_rooms', null, query);
+      const label = floor === '3' ? 'Floor 3' : floor === '4' ? 'Floor 4' : undefined;
+      return {
+        replyText: formatVacantRoomsBrief(vacantData, label),
+        replyMarkup: buildVacantInlineKeyboard(),
+        callbackToast: label || 'All vacant',
+      };
+    }
+    if (data.startsWith('cc:unit:')) {
+      const unit = data.slice('cc:unit:'.length) as
+        | 'or_schedule'
+        | 'opd'
+        | 'cath_lab'
+        | 'endoscopy'
+        | 'dialysis';
+      const unitData =
+        unit === 'cath_lab' || unit === 'endoscopy'
+          ? await queryHospitalData(app, 'procedures', null, unit === 'cath_lab' ? 'cath' : 'endoscopy')
+          : await queryHospitalData(app, unit);
+      return {
+        replyText: formatUnitsSectionBrief(unit, unitData),
+        replyMarkup: buildUnitsInlineKeyboard(),
+        callbackToast: 'Loaded',
+      };
+    }
+    if (data.startsWith('cc:report:')) {
+      const reportId = data.slice('cc:report:'.length);
+      const doc = await fetchReportBufferById(app, reportId, null);
+      return {
+        documents: [{ buffer: doc.buffer, fileName: doc.fileName, caption: doc.label }],
+        callbackToast: `Sending ${doc.label}`,
+      };
+    }
+    if (data.startsWith('cc:p360:')) {
+      const q = data.slice('cc:p360:'.length);
+      const lookup = await lookupPatientAcrossApp(app, q);
+      const card = formatPatient360Card(lookup, q);
+      return {
+        replyText: card.text,
+        replyMarkup: buildPatient360InlineKeyboard(card.primaryName || q, card.isVip, isOwner),
+        callbackToast: 'Patient 360',
+      };
+    }
+    if (data.startsWith('cc:uncat:')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required to uncategorize VIP cases.', callbackToast: 'Owner only' };
+      }
+      const patientName = data.slice('cc:uncat:'.length).trim();
+      await ensureVipCasesLoaded();
+      const state = await ensureAutoVipStateLoaded(true);
+      const { nextVipCasesText, nextState } = uncategorizeAutoVip({
+        name: patientName,
+        currentVipCasesText: vipCasesText,
+        currentState: state,
+      });
+      vipCasesText = nextVipCasesText;
+      vipExplicitlyCleared = !vipCasesText.trim();
+      await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(nextState)]);
+      invalidateOccupancyResponseCache();
+      return {
+        replyText: `Uncategorized "${patientName}" from VIP Cases (will not be re-added automatically).`,
+        callbackToast: 'Uncategorized',
+      };
+    }
+    if (data.startsWith('cc:sync:')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required for sync bridge controls.', callbackToast: 'Owner only' };
+      }
+      const action = data.slice('cc:sync:'.length);
+      if (action === 'status') {
+        const fullSync = await syncSupervisor.getFullStatus();
+        const control = fullSync?.control || { paused: false };
+        const runners = Array.isArray(fullSync?.runners) ? fullSync.runners : [];
+        const lines = [
+          `Sync Bridge Status`,
+          `• Desired State: ${control.paused ? 'PAUSED' : 'RUNNING'}`,
+          `• Runners: ${runners.length}`,
+          ...runners.map((r: any) => `• ${r.platform || 'runner'} — heartbeat: ${r.lastHeartbeatAt || 'N/A'}`),
+        ];
+        return { replyText: lines.join('\n'), replyMarkup: buildAdminInlineKeyboard(), callbackToast: 'Status loaded' };
+      }
+      if (action === 'run-now') {
+        await syncSupervisor.saveControlState({ paused: false, desiredState: 'running', runNowRequestId: Date.now(), updatedBy: `telegram:${chatId}` });
+        return { replyText: 'Triggered Python Sync Bridge: RUN NOW requested.', replyMarkup: buildAdminInlineKeyboard(), callbackToast: 'Run Now sent' };
+      }
+      if (action === 'pause') {
+        await syncSupervisor.saveControlState({ paused: true, desiredState: 'paused', updatedBy: `telegram:${chatId}` });
+        return { replyText: 'Python Sync Bridge PAUSED.', replyMarkup: buildAdminInlineKeyboard(), callbackToast: 'Paused' };
+      }
+      if (action === 'resume') {
+        await syncSupervisor.saveControlState({ paused: false, desiredState: 'running', updatedBy: `telegram:${chatId}` });
+        return { replyText: 'Python Sync Bridge RESUMED.', replyMarkup: buildAdminInlineKeyboard(), callbackToast: 'Resumed' };
+      }
+      if (action === 'restart') {
+        await syncSupervisor.saveControlState({ paused: false, desiredState: 'running', restartRequestId: Date.now(), updatedBy: `telegram:${chatId}` });
+        return { replyText: 'Python Sync Bridge RESTART requested.', replyMarkup: buildAdminInlineKeyboard(), callbackToast: 'Restart sent' };
+      }
+    }
+    if (data.startsWith('cc:wa_ask:')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required for WhatsApp broadcasts.', callbackToast: 'Owner only' };
+      }
+      const mode = data.slice('cc:wa_ask:'.length) === 'refined_images' ? 'refined_images' : 'combined_excel';
+      return {
+        replyText:
+          mode === 'refined_images'
+            ? 'Confirm sending Combined Images to WhatsApp Mazingers?'
+            : 'Confirm sending Refined Combined Excel (.xlsx) to WhatsApp Mazingers?',
+        replyMarkup: buildConfirmWhatsAppKeyboard(mode),
+        callbackToast: 'Confirm required',
+      };
+    }
+    if (data.startsWith('cc:wa_go:')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required for WhatsApp broadcasts.', callbackToast: 'Owner only' };
+      }
+      const mode = data.slice('cc:wa_go:'.length) === 'refined_images' ? 'refined_images' : 'combined_excel';
+      const waRes =
+        mode === 'refined_images'
+          ? await executeSendRefinedCombinedImagesToWhatsApp(null)
+          : await executeSendCombinedExcelToWhatsApp(null);
+      return {
+        replyText: waRes.success
+          ? mode === 'refined_images'
+            ? 'Combined Images sent to Mazingers.'
+            : 'Sent Refined Combined Excel to Mazingers.'
+          : `WhatsApp send failed: ${waRes.error || 'Unknown error'}`,
+        callbackToast: waRes.success ? 'Sent!' : 'Failed',
+      };
+    }
+    return null;
+  },
+  onMultimodal: async (chatId, params) => {
+    const result = await telegramAiRouter.chatMultimodal(chatId, params, telegramToolExecutors);
+    return {
+      replyText: result.replyText,
+      documents: result.documents,
+    };
+  },
   onNaturalLanguage: async (chatId, text) => {
     if (!telegramAiRouter.isAnyConfigured()) {
       return null;
     }
-    const result = await telegramAiRouter.chat(chatId, text, {
-      getHospitalData: (section, date, searchQuery) =>
-        queryHospitalData(app, section, date, searchQuery),
-      lookupPatient: (query) => lookupPatientAcrossApp(app, query),
-      getSystemHealth: (opts) => getFullSystemHealth(app, opts),
-      downloadReport: (reportId, date) => fetchReportBufferById(app, reportId, date),
-      getGatewayPingStatus: (fresh) => fetchGatewayPingStatus(fresh),
-      sendWhatsAppReport: (mode) =>
-        mode === 'refined_images'
-          ? executeSendRefinedCombinedImagesToWhatsApp(null)
-          : executeSendCombinedExcelToWhatsApp(null),
-    });
+    const result = await telegramAiRouter.chat(chatId, text, telegramToolExecutors);
     return {
       replyText: result.replyText,
       documents: result.documents,
@@ -20331,6 +20776,9 @@ async function handleGreenApiGroupWebhook(req: express.Request, res: express.Res
       vipExplicitlyCleared = false;
       await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(result.nextState)]);
       invalidateOccupancyResponseCache();
+      if (result.added.length > 0) {
+        void notifyTelegramOwnersAutoVip(result.added).catch(() => {});
+      }
     } else if (result.stateChanged) {
       await saveAutoVipState(result.nextState);
       invalidateOccupancyResponseCache();
@@ -21656,6 +22104,14 @@ async function executeScheduledWhatsAppReports(params: {
   const summary = `Sent ${sentImages} image(s), ${sentTexts} text(s), skipped ${skippedCount}${errors.length > 0 ? `, ${errors.length} error(s)` : ''}`;
 
   console.log(`[CronWhatsApp:${params.jobKey}] ${status} (${durationMs}ms) — ${summary}`);
+
+  if (params.jobKey === 'whatsapp_morning' || params.jobKey === 'whatsapp_night') {
+    const briefTitle =
+      params.jobKey === 'whatsapp_morning'
+        ? 'Morning Executive Briefing (09:00 AM)'
+        : 'Night Executive Briefing (11:50 PM)';
+    void notifyTelegramOwnersExecutiveBriefing(briefTitle).catch(() => {});
+  }
 
   await cronMonitorHistoryStore.recordRun(
     {

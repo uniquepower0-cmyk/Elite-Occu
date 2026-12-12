@@ -1,0 +1,296 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  buildMainReplyKeyboard,
+  buildAutoVipAlertKeyboard,
+  extractDirectPatient360Query,
+  formatPatient360Card,
+  formatShiftHandoverBrief,
+  formatUnitsSectionBrief,
+  getTelegramOwnerChatIds,
+  isInCairoQuietHours,
+  isTelegramOwner,
+  matchZeroTokenMenuAction,
+  renderKpiDashboardPng,
+  shouldSendHealthAlert,
+  checkHealthAlertRecovery,
+  resetHealthAlertState,
+} from './services/telegramCommandCenter';
+import { TelegramBotService } from './services/telegramBotService';
+import { TelegramAiRouter } from './services/telegramAiRouter';
+
+describe('Telegram Hospital Command Center', () => {
+  const origToken = process.env.TELEGRAM_BOT_TOKEN;
+  const origOwners = process.env.TELEGRAM_OWNER_CHAT_IDS;
+  const origGemini = process.env.GEMINI_API_KEY;
+
+  beforeEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = 'test-bot-token';
+    process.env.TELEGRAM_OWNER_CHAT_IDS = '111222, 333444';
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    resetHealthAlertState();
+  });
+
+  afterEach(() => {
+    if (origToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+    else process.env.TELEGRAM_BOT_TOKEN = origToken;
+    if (origOwners === undefined) delete process.env.TELEGRAM_OWNER_CHAT_IDS;
+    else process.env.TELEGRAM_OWNER_CHAT_IDS = origOwners;
+    if (origGemini === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = origGemini;
+    vi.restoreAllMocks();
+  });
+
+  it('enforces two-tier owner access control and hides Admin button from non-owners', () => {
+    expect(getTelegramOwnerChatIds()).toEqual(['111222', '333444']);
+    expect(isTelegramOwner(111222)).toBe(true);
+    expect(isTelegramOwner(999999)).toBe(false);
+
+    const ownerKb = buildMainReplyKeyboard(true);
+    const staffKb = buildMainReplyKeyboard(false);
+    expect(ownerKb.keyboard[1].map((b) => b.text)).toContain('Admin');
+    expect(staffKb.keyboard[1].map((b) => b.text)).not.toContain('Admin');
+  });
+
+  it('matches all 0-token menu buttons & direct room/MRN Patient 360° queries', () => {
+    expect(matchZeroTokenMenuAction('Summary')).toBe('summary');
+    expect(matchZeroTokenMenuAction('VIPs')).toBe('vips');
+    expect(matchZeroTokenMenuAction('Vacant')).toBe('vacant');
+    expect(matchZeroTokenMenuAction('OR & Units')).toBe('or_units');
+    expect(matchZeroTokenMenuAction('Reports')).toBe('reports');
+    expect(matchZeroTokenMenuAction('Admin')).toBe('admin');
+    expect(matchZeroTokenMenuAction('/handover')).toBe('handover');
+    expect(matchZeroTokenMenuAction('/myid')).toBe('myid');
+
+    expect(extractDirectPatient360Query('402')).toBe('402');
+    expect(extractDirectPatient360Query('402 A')).toBe('402 A');
+    expect(extractDirectPatient360Query('غرفة ٤٠٢')).toBe('402');
+    expect(extractDirectPatient360Query('ICU VIP 1')).toBe('ICU VIP 1');
+    expect(extractDirectPatient360Query('215584')).toBe('215584');
+    expect(extractDirectPatient360Query('how many patients in ICU?')).toBeNull();
+  });
+
+  it('formats Patient 360° card with VIP badge, ALOS outlier flag, SBAR, OR, and debts', () => {
+    const card = formatPatient360Card(
+      {
+        isVip: true,
+        occupancy: [
+          {
+            name: 'عبدالله محمد السعيد عبدالله',
+            room: 'ICU Bed 1',
+            mrn: '215584',
+            physician: 'Dr. Mohamed Abdelaleem',
+            specialty: 'Cardiology',
+            contractor: 'Cash',
+            admissionDate: '2026-12-03',
+          },
+        ],
+        los: [{ los: 8, alos: 5 }],
+        medicalPlans: [{ plan: 'Stable on IV antibiotics, repeat echo tomorrow' }],
+        cashDebts: [{ remaining: 42500 }],
+        orSchedule: [{ operation: 'Cath', orRoom: 'Cath 1', startTime: '10:00', status: 'Scheduled' }],
+      },
+      '215584'
+    );
+
+    expect(card.isVip).toBe(true);
+    expect(card.text).toContain('Patient 360 [VIP]');
+    expect(card.text).toContain('عبدالله محمد السعيد عبدالله');
+    expect(card.text).toContain('EXCEEDING ALOS');
+    expect(card.text).toContain('Stable on IV antibiotics');
+    expect(card.text).toContain('42500');
+  });
+
+  it('formats Duty Manager Shift Handover brief & Units sections cleanly', () => {
+    const brief = formatShiftHandoverBrief({
+      summary: {
+        counts: {
+          admittedInpatientsCount: 49,
+          todayAdmissions: 6,
+          todayDischarges: 4,
+          transfers: 2,
+          dialysisSessions: 5,
+          cashDebtCases: 12,
+          totalPositiveCashDebt: 185000,
+        },
+        bySpecialty: { Cardiology: 12, 'Internal Medicine': 10 },
+      },
+      vips: { items: [{ name: 'احمد سالم عبدالحليم متولي', room: 'ICU Bed 7' }] },
+      vacant: { totalVacant: 19 },
+      orSchedule: { totalCases: 9, items: [] },
+      exceedingAlos: { total: 1, items: [{ name: 'Test Patient', room: '402', los: 9, alos: 5 }] },
+      cashDebts: { items: [] },
+      cairoTimeLabel: '2026-12-12 09:00',
+    });
+
+    expect(brief).toContain('Admitted Inpatients: 49');
+    expect(brief).toContain('Vacant Rooms: 19');
+    expect(brief).toContain('احمد سالم عبدالحليم متولي');
+    expect(brief).toContain('185,000 EGP');
+
+    const opdBrief = formatUnitsSectionBrief('opd', {
+      total: 1,
+      items: [{ clinicName: 'Cardiology OPD', doctorName: 'Dr. Sherif', status: 'Open' }],
+    });
+    expect(opdBrief).toContain('OPD Clinics (1 sessions)');
+    expect(opdBrief).toContain('Cardiology OPD');
+  });
+
+  it('renders a valid PNG KPI Dashboard Card via sharp (0 new dependencies)', async () => {
+    const png = await renderKpiDashboardPng({
+      title: 'Morning Executive Briefing',
+      cairoTimeLabel: '2026-12-12 09:00',
+      admitted: 49,
+      vacant: 19,
+      vips: 8,
+      orCases: 9,
+      admissions: 6,
+      discharges: 4,
+      transfers: 2,
+      dialysis: 5,
+      topSpecialties: [
+        ['Cardiology', 12],
+        ['Internal Medicine', 10],
+      ],
+    });
+    expect(png).not.toBeNull();
+    // PNG magic bytes: 89 50 4E 47
+    expect(png![0]).toBe(0x89);
+    expect(png![1]).toBe(0x50);
+    expect(png![2]).toBe(0x4e);
+    expect(png![3]).toBe(0x47);
+  });
+
+  it('respects 12 AM - 7 AM Cairo quiet hours, 1h cooldown, and auto-recovery on health alerts', () => {
+    // 03:00 Africa/Cairo = 01:00 UTC -> quiet hours
+    const nightCairo = new Date('2026-12-12T01:00:00Z');
+    expect(isInCairoQuietHours(nightCairo)).toBe(true);
+    expect(shouldSendHealthAlert('sync_runners_offline', nightCairo)).toBe(false);
+
+    // 10:00 Africa/Cairo = 08:00 UTC -> active hours
+    const dayCairo = new Date('2026-12-12T08:00:00Z');
+    expect(isInCairoQuietHours(dayCairo)).toBe(false);
+    expect(shouldSendHealthAlert('sync_runners_offline', dayCairo)).toBe(true);
+    // Second check 10 minutes later is suppressed by 1h cooldown
+    expect(
+      shouldSendHealthAlert('sync_runners_offline', new Date('2026-12-12T08:10:00Z'))
+    ).toBe(false);
+    // Recovery triggers once then resets
+    expect(checkHealthAlertRecovery('sync_runners_offline')).toBe(true);
+    expect(checkHealthAlertRecovery('sync_runners_offline')).toBe(false);
+  });
+
+  it('keeps Auto-VIP callback_data safely under Telegram 64-byte UTF-8 limit even for long Arabic names', () => {
+    const kb = buildAutoVipAlertKeyboard('عبدالخالق المرغنى عطيه عبدالنبى محمد ابراهيم');
+    for (const row of kb.inline_keyboard) {
+      for (const btn of row) {
+        expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
+    }
+  });
+
+  it('blocks non-owners from Admin & WhatsApp broadcasts while requiring Confirm for Owners', async () => {
+    const sentPayloads: any[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      if (init?.body && typeof init.body === 'string') {
+        sentPayloads.push(JSON.parse(init.body));
+      }
+      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const bot = new TelegramBotService();
+    const handlers: any = {
+      onRefined: vi.fn(),
+      onDuty: vi.fn(),
+      onWhatsapp: vi.fn(),
+      onImage: vi.fn(),
+      onMenuAction: vi.fn(),
+      onCallbackQuery: vi.fn(async (_c, data, isOwner) => ({
+        replyText: isOwner ? `Executed ${data}` : 'Owner only',
+        callbackToast: 'OK',
+      })),
+    };
+
+    // Non-owner tries "whatsapp" -> denied
+    const r1 = await bot.handleUpdate(
+      { update_id: 1, message: { message_id: 10, chat: { id: 999999 }, text: 'whatsapp' } },
+      handlers
+    );
+    expect(r1.command).toBe('whatsapp_denied');
+    expect(handlers.onWhatsapp).not.toHaveBeenCalled();
+
+    // Owner tries "whatsapp" -> gets inline Confirm button instead of immediate broadcast
+    const r2 = await bot.handleUpdate(
+      { update_id: 2, message: { message_id: 11, chat: { id: 111222 }, text: 'whatsapp' } },
+      handlers
+    );
+    expect(r2.command).toBe('whatsapp_confirm');
+    expect(handlers.onWhatsapp).not.toHaveBeenCalled();
+    const confirmMsg = sentPayloads.find((p) => String(p.text || '').includes('Confirm sending'));
+    expect(confirmMsg?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data).toBe(
+      'cc:wa_go:combined_excel'
+    );
+
+    // Owner taps inline callback button
+    const r3 = await bot.handleUpdate(
+      {
+        update_id: 3,
+        callback_query: {
+          id: 'cq-1',
+          from: { id: 111222 },
+          message: { message_id: 12, chat: { id: 111222 } },
+          data: 'cc:sync:run-now',
+        },
+      },
+      handlers
+    );
+    expect(r3.handled).toBe(true);
+    expect(handlers.onCallbackQuery).toHaveBeenCalledWith(111222, 'cc:sync:run-now', true);
+  });
+
+  it('processes voice notes & photos natively via Gemini inlineData with hospital tools', async () => {
+    const router = new TelegramAiRouter();
+    const executors: any = {
+      getHospitalData: vi.fn(async () => ({ admittedInpatientsCount: 49 })),
+      lookupPatient: vi.fn(async () => ({ occupancy: [{ name: 'أحمد سالم', room: 'ICU Bed 7' }] })),
+      getSystemHealth: vi.fn(),
+      downloadReport: vi.fn(),
+      sendWhatsAppReport: vi.fn(),
+      getGatewayPingStatus: vi.fn(),
+    };
+
+    const fakeFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ text: 'سمعت الفويس: حالياً فيه 49 حالة محجوزة.' }],
+              },
+            },
+          ],
+        }),
+    });
+
+    const res = await router.chatMultimodal(
+      111222,
+      {
+        kind: 'voice',
+        mimeType: 'audio/ogg',
+        base64Data: Buffer.from('fake-ogg').toString('base64'),
+      },
+      executors,
+      fakeFetch as any
+    );
+
+    expect(res.provider).toBe('gemini');
+    expect(res.replyText).toContain('49');
+    const reqBody = JSON.parse(fakeFetch.mock.calls[0][1].body);
+    expect(reqBody.contents[0].parts[0].inlineData.mimeType).toBe('audio/ogg');
+  });
+});
