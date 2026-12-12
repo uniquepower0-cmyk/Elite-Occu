@@ -17,6 +17,7 @@ import {
 } from './services/telegramCommandCenter';
 import { TelegramBotService } from './services/telegramBotService';
 import { TelegramAiRouter } from './services/telegramAiRouter';
+import { lookupPatientAcrossApp } from './services/telegramDataBridge';
 
 describe('Telegram Hospital Command Center', () => {
   const origToken = process.env.TELEGRAM_BOT_TOKEN;
@@ -292,5 +293,34 @@ describe('Telegram Hospital Command Center', () => {
     expect(res.replyText).toContain('49');
     const reqBody = JSON.parse(fakeFetch.mock.calls[0][1].body);
     expect(reqBody.contents[0].parts[0].inlineData.mimeType).toBe('audio/ogg');
+  });
+
+  it('matches "ICU 1" to "ICU Bed 1" (without colliding with "ICU Bed 10") and formats Patient 360° from inpatientDetails', async () => {
+    const fakeApp: any = (req: any, res: any) => {
+      const path = String(req.url || '');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      if (path.startsWith('/api/occupancy/data')) {
+        return res.end(
+          JSON.stringify({
+            losData: [
+              { room: 'ICU Bed 1', mrn: '215584', name: 'عبدالله محمد السعيد عبدالله', physician: 'Dr. A', specialty: 'ICU', los: 4, alos: 3 },
+              { room: 'ICU Bed 10', mrn: '215599', name: 'مديحه محمد صلاح حسن ابو باشا', physician: 'Dr. B', specialty: 'ICU', los: 2, alos: 3 },
+            ],
+            rows: [],
+          })
+        );
+      }
+      return res.end(JSON.stringify({}));
+    };
+
+    const lookup = await lookupPatientAcrossApp(fakeApp, 'ICU 1');
+    expect(lookup.inpatientDetails).toHaveLength(1);
+    expect(lookup.inpatientDetails[0].room).toBe('ICU Bed 1');
+
+    const card = formatPatient360Card(lookup, 'ICU 1');
+    expect(card.text).toContain('عبدالله محمد السعيد عبدالله');
+    expect(card.text).toContain('ICU Bed 1');
+    expect(card.text).not.toContain('مديحه');
   });
 });

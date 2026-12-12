@@ -1144,7 +1144,17 @@ export async function lookupPatientAcrossApp(
   if (!q) {
     return { error: 'Please provide a patient name, room number, or MRN to look up.' };
   }
-  const qCompact = q.replace(/\s+/g, '');
+  const qCompact = q.replace(/[\s\-_/]+/g, '');
+  // Normalize unit bed queries like "icu 1" -> matches "ICU Bed 1" / "ICU Room 1" (and NOT "ICU Bed 10")
+  const unitBedMatch = q.match(
+    /^(icu\s*vip|vip\s*icu|vip\s*isolation|icu|sicu|ccu|nicu|picu|er)\s*(?:bed|room)?\s*#?\s*(\d{1,2}[ab]?)$/i
+  );
+  const unitBedRe = unitBedMatch
+    ? new RegExp(
+        `(?:^|[^a-z0-9])${unitBedMatch[1].replace(/\s+/g, '\\s*')}\\s*(?:bed|room)?\\s*#?\\s*${unitBedMatch[2]}(?=$|[^0-9])`,
+        'i'
+      )
+    : null;
 
   const [occData, vipFormatted, approvalsData, proceduresData] = await Promise.all([
     fetchInternalJson(app, '/api/occupancy/data').catch(() => ({})),
@@ -1155,8 +1165,12 @@ export async function lookupPatientAcrossApp(
 
   const matches = (obj: any) => {
     const hay = normalizeArabicText(JSON.stringify(obj || '')).toLowerCase();
+    if (unitBedRe) {
+      return unitBedRe.test(hay);
+    }
     if (hay.includes(q)) return true;
-    return qCompact.length >= 3 && hay.replace(/\s+/g, '').includes(qCompact);
+    const hayNoBed = hay.replace(/\b(?:bed|room)\b/g, '').replace(/[\s\-_/]+/g, '');
+    return qCompact.length >= 3 && hayNoBed.includes(qCompact);
   };
 
   const losMatches = (Array.isArray(occData?.losData) ? occData.losData : [])

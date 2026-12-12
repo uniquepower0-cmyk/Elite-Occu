@@ -285,15 +285,24 @@ export function formatPatient360Card(
   lookupData: Record<string, any>,
   query: string
 ): { text: string; isVip: boolean; primaryName: string } {
-  const occ = Array.isArray(lookupData?.occupancy) ? lookupData.occupancy : [];
-  const los = Array.isArray(lookupData?.los) ? lookupData.los : [];
+  const inpatientDetails = Array.isArray(lookupData?.inpatientDetails) ? lookupData.inpatientDetails : [];
+  const occ = inpatientDetails.length > 0
+    ? inpatientDetails
+    : Array.isArray(lookupData?.occupancy)
+      ? lookupData.occupancy
+      : [];
+  const los = Array.isArray(lookupData?.los) ? lookupData.los : inpatientDetails;
   const plans = Array.isArray(lookupData?.medicalPlans) ? lookupData.medicalPlans : [];
   const cashDebts = Array.isArray(lookupData?.cashDebts) ? lookupData.cashDebts : [];
   const insuredDebts = Array.isArray(lookupData?.insuredDebts) ? lookupData.insuredDebts : [];
-  const orCases = Array.isArray(lookupData?.orSchedule) ? lookupData.orSchedule : [];
+  const orCases = Array.isArray(lookupData?.orCases)
+    ? lookupData.orCases
+    : Array.isArray(lookupData?.orSchedule)
+      ? lookupData.orSchedule
+      : [];
   const companions = Array.isArray(lookupData?.companions) ? lookupData.companions : [];
   const vipMatches = Array.isArray(lookupData?.vipMatches) ? lookupData.vipMatches : [];
-  const isVip = Boolean(lookupData?.isVip || vipMatches.length > 0);
+  const isVip = Boolean(lookupData?.isVipMatch || lookupData?.isVip || vipMatches.length > 0);
 
   const primary = occ[0] || los[0] || orCases[0] || cashDebts[0] || insuredDebts[0];
   if (!primary) {
