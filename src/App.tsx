@@ -93,6 +93,7 @@ import {
   excludeNonStatRooms
 } from './logic/occupancy.ts';
 const PatientTransfersTable = React.lazy(() => import('./components/PatientTransfersTable').then(m => ({ default: m.PatientTransfersTable })));
+const OrToRoomTransfersView = React.lazy(() => import('./components/OrToRoomTransfersView').then(m => ({ default: m.OrToRoomTransfersView })));
 const OccupancyHistoryView = React.lazy(() => import('./components/OccupancyHistoryView').then(m => ({ default: m.OccupancyHistoryView })));
 const ORHistoryView = React.lazy(() => import('./components/ORHistoryView').then(m => ({ default: m.ORHistoryView })));
 const OPDStatusView = React.lazy(() => import('./components/OPDStatusView').then(m => ({ default: m.OPDStatusView })));
@@ -167,7 +168,7 @@ const ViewLoadingFallback = () => (
   </div>
 );
 
-type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'dama' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance' | 'cron-monitor';
+type View = 'dashboard' | 'patients' | 'approvals' | 'medical-director' | 'duty-manager' | 'mohanad-sheets' | 'dama' | 'or-to-room' | 'occupancy-history' | 'or-history' | 'audit-logs' | 'maintenance' | 'cron-monitor';
 type MohanadSubTab = 'downloads' | 'inputs' | 'transfers';
 type PaymentFilter = 'all' | 'cash' | 'insured' | 'vip';
 
@@ -195,6 +196,10 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   dama: {
     title: 'DAMA Tracking',
     subtitle: 'Daily discharge against medical advice cases logged from WhatsApp. Clears at 11:59 PM Cairo.',
+  },
+  'or-to-room': {
+    title: 'OR to Room',
+    subtitle: 'Automated OR and Recovery to Ordinary Room / ICU transfers, WhatsApp dispatch control, and refined Excel export.',
   },
   'mohanad-sheets': {
     title: "Mohanad's Sheets",
@@ -599,6 +604,10 @@ export default function App() {
   const [uncategorizingVip, setUncategorizingVip] = useState<string | null>(null);
   const [vipSaveStatus, setVipSaveStatus] = useState<'saved' | 'saving' | 'unsaved' | 'idle'>('idle');
   const [vipDischargeAutomationPaused, setVipDischargeAutomationPaused] = useState<boolean>(false);
+  const [orTransferAutomationPaused, setOrTransferAutomationPaused] = useState<boolean>(false);
+  const [isTogglingOrTransferAutomation, setIsTogglingOrTransferAutomation] = useState<boolean>(false);
+  const [orToRoomTransfers, setOrToRoomTransfers] = useState<any[]>([]);
+  const [isDownloadingOrToRoom, setIsDownloadingOrToRoom] = useState<boolean>(false);
   const [isTogglingVipAutomation, setIsTogglingVipAutomation] = useState<boolean>(false);
   const [manualVipModalMode, setManualVipModalMode] = useState<'admitted' | 'discharged' | null>(null);
   const isVipMatcher = useMemo(() => createVipMatcher(vipCases), [vipCases]);
@@ -1583,6 +1592,12 @@ export default function App() {
       if (typeof data.vipDischargeAutomationPaused === 'boolean') {
         setVipDischargeAutomationPaused(data.vipDischargeAutomationPaused);
       }
+      if (typeof data.orTransferAutomationPaused === 'boolean') {
+        setOrTransferAutomationPaused(data.orTransferAutomationPaused);
+      }
+      if (Array.isArray(data.orToRoomTransfers)) {
+        setOrToRoomTransfers(data.orToRoomTransfers);
+      }
       if (Array.isArray(data.opdList)) setOpdList(data.opdList);
       if (data.opdListDate) setOpdListDate(String(data.opdListDate));
       if (data.vipCasesText !== undefined && !isVipFocusedRef.current) {
@@ -1681,6 +1696,30 @@ export default function App() {
       toast.error(`Download failed: ${err.message}`);
     } finally {
       setProcessing(null);
+    }
+  };
+
+  const downloadOrToRoomReport = async () => {
+    setIsDownloadingOrToRoom(true);
+    try {
+      const res = await fetch('/api/reports/or_to_room_formatted');
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || 'Failed to download OR to Room transfers report');
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `OR_to_Room_Transfers_${getCairoDateString()}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      a.remove();
+    } catch (err: any) {
+      toast.error(`Download failed: ${err.message}`);
+    } finally {
+      setIsDownloadingOrToRoom(false);
     }
   };
 
@@ -3107,6 +3146,32 @@ export default function App() {
     }
   }, [vipDischargeAutomationPaused, toast]);
 
+  const handleToggleOrTransferAutomation = useCallback(async () => {
+    const nextPaused = !orTransferAutomationPaused;
+    setIsTogglingOrTransferAutomation(true);
+    try {
+      const res = await fetch('/api/whatsapp/or-transfer-automation-pause', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ paused: nextPaused }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json?.error || 'Failed to update OR to Room dispatch state');
+      }
+      setOrTransferAutomationPaused(Boolean(json.paused));
+      toast.info(
+        json.paused
+          ? 'OR to Room WhatsApp dispatch paused.'
+          : 'OR to Room WhatsApp dispatch resumed.'
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not update OR to Room dispatch state');
+    } finally {
+      setIsTogglingOrTransferAutomation(false);
+    }
+  }, [orTransferAutomationPaused, toast]);
+
   const handleCopyPatientSummary = useCallback(async (p: PatientRow) => {
     const text = [
       `Patient: ${p.name || 'N/A'}`,
@@ -3158,6 +3223,7 @@ export default function App() {
       { id: 'nav-dm', label: 'Go to Duty Manager', category: 'Navigation', onSelect: () => setCurrentView('duty-manager') },
       { id: 'nav-mohanad', label: "Go to Mohanad's Sheets", category: 'Navigation', keywords: 'vip transfers downloads', onSelect: () => { setCurrentView('mohanad-sheets'); setMohanadSubTab('downloads'); } },
       { id: 'nav-dama', label: 'Go to DAMA Tracking', category: 'Navigation', keywords: 'dama discharge against medical advice financial personal', onSelect: () => setCurrentView('dama') },
+      { id: 'nav-or-to-room', label: 'Go to OR to Room', category: 'Navigation', keywords: 'or room icu transfer whatsapp pause sheet', onSelect: () => setCurrentView('or-to-room') },
       { id: 'nav-occ-hist', label: 'Go to Occupancy History (11:59 PM)', category: 'Navigation', onSelect: () => setCurrentView('occupancy-history') },
       { id: 'nav-opd', label: 'Go to OPD Dashboard', category: 'Navigation', keywords: 'outpatient clinics queue opd', onSelect: () => { setCurrentView('dashboard'); setDashboardTab('opd'); } },
       { id: 'nav-procedures', label: 'Go to Cath Lab & Endoscopy', category: 'Navigation', keywords: 'cath lab endoscopy procedures heart', onSelect: () => { setCurrentView('dashboard'); setDashboardTab('procedures'); } },
@@ -3418,6 +3484,13 @@ export default function App() {
                 icon={<FileWarning />}
                 label="DAMA Tracking"
                 badge={damaCount > 0 ? String(damaCount) : undefined}
+              />
+              <NavItem
+                active={currentView === 'or-to-room'}
+                onClick={() => handleNav('or-to-room')}
+                icon={<ArrowRightLeft />}
+                label="OR to Room"
+                badge={orToRoomTransfers.length > 0 ? String(orToRoomTransfers.length) : undefined}
               />
             </nav>
           </div>
@@ -5738,7 +5811,7 @@ export default function App() {
               </div>
             )}
 
-            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'dama' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance' || currentView === 'cron-monitor') && (
+            {(currentView === 'approvals' || currentView === 'medical-director' || currentView === 'duty-manager' || currentView === 'mohanad-sheets' || currentView === 'dama' || currentView === 'or-to-room' || currentView === 'occupancy-history' || currentView === 'or-history' || currentView === 'audit-logs' || currentView === 'maintenance' || currentView === 'cron-monitor') && (
               <motion.div 
                 key="role-workflows"
                 initial={{ opacity: 0, y: 10 }}
@@ -6467,6 +6540,28 @@ export default function App() {
                   >
                     <React.Suspense fallback={<ViewLoadingFallback />}>
                       <DamaTrackingView onCountChange={setDamaCount} />
+                    </React.Suspense>
+                  </ErrorBoundary>
+                )}
+
+                {/* Section: OR to Room Transfers */}
+                {currentView === 'or-to-room' && (
+                  <ErrorBoundary
+                    fallbackTitle="OR to Room Unavailable"
+                    fallbackSubtitle="Could not load OR to Room transfer tracking. Please retry."
+                  >
+                    <React.Suspense fallback={<ViewLoadingFallback />}>
+                      <OrToRoomTransfersView
+                        transfers={orToRoomTransfers}
+                        paused={orTransferAutomationPaused}
+                        isTogglingPause={isTogglingOrTransferAutomation}
+                        isDownloading={isDownloadingOrToRoom}
+                        onTogglePause={handleToggleOrTransferAutomation}
+                        onDownloadExcel={downloadOrToRoomReport}
+                        onRefresh={async () => {
+                          await fetchData({ force: true });
+                        }}
+                      />
                     </React.Suspense>
                   </ErrorBoundary>
                 )}

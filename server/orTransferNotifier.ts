@@ -1,0 +1,613 @@
+import { cleanContractorForDisplay } from './contractorOfficers.js';
+import {
+  cleanRoomStr,
+  isCompanionBed,
+  isDialysisRoom,
+  isOperatingRoom,
+  isProcedureOrTemporaryRoom,
+} from './nameUtils.js';
+import { greenApiService } from './services/greenApiService.js';
+import {
+  buildVipDischargeKey,
+  formatCairoDischargeTime,
+  normalizeContractorForVipAlert,
+  resolveDeploymentNodeLabel,
+  ROLLING_VIP_DEDUP_TTL_MS,
+} from './vipDischargeNotifier.js';
+
+export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = ROLLING_VIP_DEDUP_TTL_MS; // 24 hours
+
+export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
+
+export interface OrTransferCandidate {
+  name?: string | null;
+  mrn?: string | null;
+  fromRoom?: string | null;
+  toRoom?: string | null;
+  roomType?: string | null;
+  physician?: string | null;
+  contractor?: string | null;
+}
+
+export interface OrTransferLogEntry {
+  id: string;
+  name: string;
+  mrn: string;
+  fromRoom: string;
+  toRoom: string;
+  roomType: OrTransferRoomType;
+  physician: string;
+  contractor: string;
+  transferTime: string;
+  source: 'bridge' | 'vercel';
+  status: 'sent' | 'paused' | 'dry_run';
+}
+
+export interface OrSightingEntry {
+  name: string;
+  mrn: string;
+  orRoom: string;
+  seenAt: number;
+  physician?: string;
+  contractor?: string;
+}
+
+export interface NotifyOrTransfersParams {
+  transfers: OrTransferCandidate[];
+  notifiedKeys: string[];
+  enabled?: boolean;
+  paused?: boolean;
+  dryRun?: boolean;
+  targetGroups?: string[];
+  cairoTime?: string;
+  sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (keys: string[]) => Promise<boolean>;
+  releaseKeyFn?: (keys: string[]) => Promise<void>;
+}
+
+export interface NotifyOrTransfersResult {
+  notifiedKeys: string[];
+  sentCount: number;
+  suppressedCount: number;
+  processedTransfers: Array<OrTransferCandidate & { roomType: OrTransferRoomType; status: 'sent' | 'paused' | 'dry_run' }>;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Returns true if a bed belongs to Operating Room or Recovery / PACU.
+ */
+export function isOrOrRecoveryBed(bed?: string | null): boolean {
+  const raw = String(bed || '').trim();
+  if (!raw) return false;
+  if (isOperatingRoom(raw)) return true;
+  const low = raw.toLowerCase();
+  return (
+    low.includes('recovery') ||
+    low.includes('pacu') ||
+    low.includes('إفاقة') ||
+    low.includes('افاقة') ||
+    low.includes('افاقه') ||
+    low.includes('إفاقه')
+  );
+}
+
+/**
+ * Classifies an inpatient destination room as either ICU (ICU, VIP ICU, SICU, CCU, VIP CCU, PICU, NICU)
+ * or Ordinary Room, matching src/logic/occupancy.ts.
+ */
+export function classifyOrDestinationRoom(room?: string | null): OrTransferRoomType {
+  const r = String(room || '').trim().toUpperCase();
+  if (!r) return 'Ordinary Room';
+  if (
+    r.includes('ICU') ||
+    r.includes('CCU') ||
+    r.includes('NICU') ||
+    r.includes('PICU') ||
+    r.includes('SICU') ||
+    r.includes('عناية') ||
+    r.includes('عنايه') ||
+    r.includes('حضانة') ||
+    r.includes('حضانه')
+  ) {
+    return 'ICU';
+  }
+  return 'Ordinary Room';
+}
+
+function normalizeRoomForKey(room?: string | null): string {
+  return String(room || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(room|غرفة|غرفه|سرير|bed)\s*/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeNameForOrKey(name?: string | null): string {
+  return String(name || '')
+    .trim()
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function cleanMrnDigits(mrn?: string | null): string {
+  const raw = String(mrn || '').trim();
+  if (!raw || /^unknown-/i.test(raw)) return '';
+  const digits = raw.replace(/\D+/g, '').replace(/^0+/, '');
+  if (!digits || digits === '65765') return '';
+  return digits;
+}
+
+/**
+ * Builds dual 24h deduplication keys for cross-source (Bridge <-> Vercel) protection:
+ * returns BOTH `mrn:<digits>->room:<normRoom>` (when MRN exists) AND
+ * `name:<normName>->room:<normRoom>` (when name exists).
+ */
+export function buildOrTransferDedupKeys(candidate: {
+  mrn?: string | null;
+  name?: string | null;
+  toRoom?: string | null;
+}): string[] {
+  const normRoom = normalizeRoomForKey(candidate.toRoom);
+  if (!normRoom) return [];
+
+  const keys: string[] = [];
+  const mrnDigits = cleanMrnDigits(candidate.mrn);
+  if (mrnDigits) {
+    keys.push(`mrn:${mrnDigits}->room:${normRoom}`);
+  }
+  const normName = normalizeNameForOrKey(candidate.name);
+  if (normName) {
+    keys.push(`name:${normName}->room:${normRoom}`);
+  }
+  if (keys.length === 0) {
+    const fallback = buildVipDischargeKey({ mrn: candidate.mrn, name: candidate.name });
+    if (fallback) keys.push(`${fallback}->room:${normRoom}`);
+  }
+  return Array.from(new Set(keys));
+}
+
+/**
+ * Primary canonical dedup key (backwards-compatible helper).
+ */
+export function buildOrTransferDedupKey(candidate: {
+  mrn?: string | null;
+  name?: string | null;
+  toRoom?: string | null;
+}): string {
+  return buildOrTransferDedupKeys(candidate)[0] || '';
+}
+
+/**
+ * Resolves target WhatsApp groups from GREEN_API_OR_TRANSFER_GROUP_IDS,
+ * falling back to GREEN_API_GROUP_IDS if unset.
+ */
+export function getOrTransferTargetGroups(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const override = (env.GREEN_API_OR_TRANSFER_GROUP_IDS || '').trim();
+  const raw = override || (env.GREEN_API_GROUP_IDS || '').trim();
+  if (!raw) return [];
+  return raw.split(',').map((g) => g.trim()).filter(Boolean);
+}
+
+/**
+ * Independent toggle for OR-to-Room transfer alerts (default enabled; set 0/false/no to disable).
+ * Unaffected by vipDischargeAutomationPaused.
+ */
+export function isOrTransferWhatsappEnabled(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = String(env.OR_TRANSFER_WHATSAPP_ENABLED ?? '1').trim().toLowerCase();
+  return !['0', 'false', 'no', 'off'].includes(raw);
+}
+
+export function isOrTransferWhatsappDryRun(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  const raw = String(env.OR_TRANSFER_WHATSAPP_DRY_RUN ?? '0').trim().toLowerCase();
+  return ['1', 'true', 'yes', 'on'].includes(raw);
+}
+
+/**
+ * Primary <-> Mirror gateway coordination for background OR transfer detection.
+ * Mirrors skip background detection while Primary is healthy unless OR_TRANSFER_ALLOW_MIRROR=true|1.
+ */
+export function shouldNodeRunBackgroundOrTransferAutomation(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (!isOrTransferWhatsappEnabled(env)) return false;
+  const nodeLabel = resolveDeploymentNodeLabel(env);
+  if (nodeLabel === 'mirror') {
+    const allowMirror = String(
+      env.OR_TRANSFER_ALLOW_MIRROR || env.VIP_AUTOMATION_ALLOW_MIRROR || '',
+    )
+      .trim()
+      .toLowerCase();
+    return allowMirror === 'true' || allowMirror === '1';
+  }
+  return true;
+}
+
+function normalizePhysicianForAlert(physician?: string | null): string {
+  const raw = String(physician || '').trim();
+  if (!raw || raw === '-' || raw === 'null' || raw === 'undefined') return '—';
+  return /^dr\.?\s/i.test(raw) ? raw : `Dr. ${raw}`;
+}
+
+function normalizeMrnForAlert(mrn?: string | null): string {
+  const raw = String(mrn || '').trim();
+  if (!raw || /^unknown-/i.test(raw)) return '—';
+  return raw;
+}
+
+/**
+ * Formats the reformulated "OR to Room Transfer Notification" WhatsApp message.
+ */
+export function formatOrTransferMessage(params: {
+  patientName: string;
+  mrn?: string | null;
+  fromRoom?: string | null;
+  toRoom: string;
+  roomType?: OrTransferRoomType;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const mrn = normalizeMrnForAlert(params.mrn);
+  const fromRoom = String(params.fromRoom || '').trim() || 'OR';
+  const toRoom = String(params.toRoom || '').trim() || '—';
+  const roomType = params.roomType || classifyOrDestinationRoom(toRoom);
+  const typeBadge = roomType === 'ICU' ? 'ICU 🚨' : 'Ordinary Room 🛏️';
+  const physician = normalizePhysicianForAlert(params.physician);
+  const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  return [
+    '🏥 *OR to Room Transfer Notification*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Patient:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom} (${typeBadge})`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+export function pruneOrSightings(
+  rawSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+): Record<string, OrSightingEntry> {
+  const cutoff = nowMs - Math.max(0, ttlMs);
+  const pruned: Record<string, OrSightingEntry> = {};
+  if (rawSightings && typeof rawSightings === 'object' && !Array.isArray(rawSightings)) {
+    for (const [k, v] of Object.entries(rawSightings as Record<string, any>)) {
+      if (!v || typeof v !== 'object') continue;
+      const seenAt = Number(v.seenAt || 0);
+      const name = String(v.name || '').trim();
+      if (Number.isFinite(seenAt) && seenAt >= cutoff && name) {
+        pruned[k] = {
+          name,
+          mrn: String(v.mrn || '').trim(),
+          orRoom: String(v.orRoom || 'OR').trim(),
+          seenAt,
+          physician: String(v.physician || '').trim(),
+          contractor: String(v.contractor || '').trim(),
+        };
+      }
+    }
+  }
+  return pruned;
+}
+
+interface ParsedRawRow {
+  name: string;
+  mrn: string;
+  cleanMrn: string;
+  bed: string;
+  physician: string;
+  contractor: string;
+}
+
+function parseRawRowForOrDetection(row: any): ParsedRawRow | null {
+  if (!row) return null;
+  let bed = '';
+  let name = '';
+  let mrn = '';
+  let physician = '';
+  let contractor = '';
+
+  if (Array.isArray(row)) {
+    if (row.length < 3) return null;
+    bed = cleanRoomStr(row[1]);
+    const cell2 = String(row[2] ?? '').trim();
+    const cell3 = String(row[3] ?? '').trim();
+    const hasArabicIn2 = /[\u0600-\u06FF]/.test(cell2);
+    if (row.length < 35 || hasArabicIn2 || (/^\d+$/.test(cell3) && !/^\d+$/.test(cell2))) {
+      name = cell2;
+      mrn = /^\d+$/.test(cell3) ? cell3 : '';
+      physician = String(row[14] ?? '').trim();
+      contractor = String(row[6] ?? '').trim();
+    } else {
+      mrn = cell2;
+      name = cell3;
+      physician = String(row[22] ?? '').trim();
+      contractor = String(row[12] ?? '').trim();
+    }
+  } else if (typeof row === 'object') {
+    bed = cleanRoomStr(row.bed ?? row.room ?? row['Bed#'] ?? row['Unnamed: 1'] ?? '');
+    if (row.name || row.Patient || row['Patient Name']) {
+      name = String(row.name ?? row.Patient ?? row['Patient Name'] ?? '').trim();
+      mrn = String(row.mrn ?? row.MRN ?? row['Unnamed: 2'] ?? '').trim();
+      physician = String(row.physician ?? row.TreatingPhysicianName ?? row['Unnamed: 22'] ?? row['Unnamed: 14'] ?? '').trim();
+      contractor = String(row.contractor ?? row.ContractorName ?? row['Unnamed: 12'] ?? row['Unnamed: 6'] ?? '').trim();
+    } else {
+      const cell2 = String(row['Unnamed: 2'] ?? '').trim();
+      const cell3 = String(row['Unnamed: 3'] ?? '').trim();
+      const hasArabicIn2 = /[\u0600-\u06FF]/.test(cell2);
+      if (hasArabicIn2 || (/^\d+$/.test(cell3) && !/^\d+$/.test(cell2))) {
+        name = cell2;
+        mrn = /^\d+$/.test(cell3) ? cell3 : '';
+      } else {
+        mrn = cell2;
+        name = cell3;
+      }
+      physician = String(row['Unnamed: 22'] ?? row['Unnamed: 14'] ?? '').trim();
+      contractor = String(row['Unnamed: 12'] ?? row['Unnamed: 6'] ?? '').trim();
+    }
+  }
+
+  if (!bed || !name || /^\d+$/.test(name)) return null;
+  const bedLow = bed.toLowerCase();
+  const nameLow = name.toLowerCase();
+  if (
+    ['bed', 'bed#', 'room', 'الغرفة', 'غرفة', 'unnamed: 1'].includes(bedLow) ||
+    ['patient', 'patient name', 'المريض', 'name'].includes(nameLow)
+  ) {
+    return null;
+  }
+
+  const cleanMrn = cleanMrnDigits(mrn);
+  return { name, mrn: cleanMrn || mrn, cleanMrn, bed, physician, contractor };
+}
+
+function isExcludedErBed(bed: string): boolean {
+  const low = bed.trim().toLowerCase();
+  return /\ber\b/i.test(bed) || low.startsWith('er') || low.includes('طوارئ');
+}
+
+/**
+ * Pure TypeScript port of the BI bridge's `detect_or_to_room_transfers`.
+ * Scans ALL raw rows (before inpatient deduplication) so simultaneous OR + reserved room
+ * rows and OR -> Recovery -> Room/ICU journeys match bridge detection 100%.
+ */
+export function detectOrToRoomTransfersFromRows(
+  rows: any[],
+  prevSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+): {
+  transfers: OrTransferCandidate[];
+  updatedSightings: Record<string, OrSightingEntry>;
+} {
+  const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+  const currentOrKeys = new Set<string>();
+  const currentOrNormNames = new Set<string>();
+  const currentInpatientByKey = new Map<string, ParsedRawRow>();
+
+  for (const rawRow of rows || []) {
+    const rec = parseRawRowForOrDetection(rawRow);
+    if (!rec) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+
+    if (isOrOrRecoveryBed(rec.bed)) {
+      currentOrKeys.add(pKey);
+      if (normName) currentOrNormNames.add(normName);
+      const existing = sightings[pKey];
+      const preservedOrRoom =
+        existing && isOperatingRoom(existing.orRoom) ? existing.orRoom : rec.bed;
+      sightings[pKey] = {
+        name: rec.name,
+        mrn: rec.cleanMrn || rec.mrn,
+        orRoom: preservedOrRoom || rec.bed,
+        seenAt: nowMs,
+        physician: rec.physician,
+        contractor: rec.contractor,
+      };
+      continue;
+    }
+
+    if (
+      isProcedureOrTemporaryRoom(rec.bed) ||
+      isDialysisRoom(rec.bed) ||
+      isExcludedErBed(rec.bed) ||
+      isCompanionBed(rec.bed) ||
+      rec.bed.includes('323')
+    ) {
+      continue;
+    }
+
+    currentInpatientByKey.set(pKey, rec);
+  }
+
+  const transfers: OrTransferCandidate[] = [];
+  const keysToRemove: string[] = [];
+
+  for (const [sKey, sInfo] of Object.entries(sightings)) {
+    const sNormName = normalizeNameForOrKey(sInfo.name);
+    const sCleanMrn = cleanMrnDigits(sInfo.mrn);
+    const stillInOr = currentOrKeys.has(sKey) || (sNormName && currentOrNormNames.has(sNormName));
+    if (stillInOr) continue;
+
+    let matched = currentInpatientByKey.get(sKey);
+    if (!matched && sNormName) {
+      for (const rec of currentInpatientByKey.values()) {
+        if (sCleanMrn && rec.cleanMrn && sCleanMrn !== rec.cleanMrn) continue;
+        if (normalizeNameForOrKey(rec.name) === sNormName) {
+          matched = rec;
+          break;
+        }
+      }
+    }
+
+    if (matched) {
+      transfers.push({
+        name: matched.name || sInfo.name,
+        mrn: matched.cleanMrn || matched.mrn || sCleanMrn,
+        fromRoom: sInfo.orRoom || 'OR',
+        toRoom: matched.bed,
+        roomType: classifyOrDestinationRoom(matched.bed),
+        physician: matched.physician || sInfo.physician || '',
+        contractor: matched.contractor || sInfo.contractor || '',
+      });
+      keysToRemove.push(sKey);
+    }
+  }
+
+  for (const k of keysToRemove) {
+    delete sightings[k];
+  }
+
+  return { transfers, updatedSightings: sightings };
+}
+
+/**
+ * Processes a batch of OR -> Ordinary Room / ICU transfer candidates with atomic
+ * dual-key rolling-24h deduplication, UI pause toggle, and independent enable/dry-run controls.
+ */
+export async function notifyOrToRoomTransfers(
+  params: NotifyOrTransfersParams,
+): Promise<NotifyOrTransfersResult> {
+  const notifiedSet = new Set<string>(Array.isArray(params.notifiedKeys) ? params.notifiedKeys : []);
+  const orderedKeys: string[] = Array.isArray(params.notifiedKeys) ? [...params.notifiedKeys] : [];
+  const addKeys = (keys: string[]) => {
+    for (const k of keys) {
+      if (k && !notifiedSet.has(k)) {
+        notifiedSet.add(k);
+        orderedKeys.push(k);
+      }
+    }
+  };
+
+  const enabled = params.enabled ?? isOrTransferWhatsappEnabled();
+  const paused = Boolean(params.paused);
+  const isDryRun = params.dryRun ?? isOrTransferWhatsappDryRun();
+  const targetGroups = params.targetGroups ?? getOrTransferTargetGroups();
+
+  let sentCount = 0;
+  let suppressedCount = 0;
+  const processedTransfers: NotifyOrTransfersResult['processedTransfers'] = [];
+
+  for (const t of params.transfers || []) {
+    if (!t) continue;
+    const name = String(t.name || '').trim();
+    const toRoom = String(t.toRoom || '').trim();
+    if (!name || !toRoom) continue;
+
+    if (isCompanionBed(toRoom)) continue;
+    if (toRoom.includes('323')) continue;
+    if (isProcedureOrTemporaryRoom(toRoom)) continue;
+
+    const keys = buildOrTransferDedupKeys(t);
+    if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;
+
+    const roomType: OrTransferRoomType =
+      t.roomType === 'ICU' || t.roomType === 'Ordinary Room'
+        ? t.roomType
+        : classifyOrDestinationRoom(toRoom);
+
+    if (!enabled || paused) {
+      const reason = paused ? 'UI pause toggle' : 'OR_TRANSFER_WHATSAPP_ENABLED';
+      console.log(`[OR Transfer WhatsApp] Paused/disabled (${reason}); suppressing alert for ${name} -> ${toRoom}`);
+      addKeys(keys);
+      suppressedCount++;
+      processedTransfers.push({ ...t, roomType, status: 'paused' });
+      continue;
+    }
+
+    const message = formatOrTransferMessage({
+      patientName: name,
+      mrn: t.mrn,
+      fromRoom: t.fromRoom,
+      toRoom,
+      roomType,
+      physician: t.physician,
+      contractor: t.contractor,
+      cairoTime: params.cairoTime,
+    });
+
+    if (isDryRun) {
+      console.log(`[OR Transfer WhatsApp][DRY-RUN] Would send:\n${message}`);
+      addKeys(keys);
+      sentCount++;
+      processedTransfers.push({ ...t, roomType, status: 'dry_run' });
+      continue;
+    }
+
+    if (targetGroups.length === 0) {
+      console.warn(`[OR Transfer WhatsApp] No target group IDs configured; skipping send for ${name}.`);
+      continue;
+    }
+
+    let claimed = false;
+    if (params.claimKeyFn) {
+      try {
+        claimed = await params.claimKeyFn(keys);
+      } catch (claimErr: any) {
+        console.warn(`[OR Transfer WhatsApp] Claim check warning for ${name}:`, claimErr?.message || claimErr);
+        continue;
+      }
+      if (!claimed) {
+        addKeys(keys);
+        continue;
+      }
+    }
+
+    try {
+      if (params.sendFn) {
+        await params.sendFn(message, targetGroups);
+      } else {
+        const results = await greenApiService.broadcastTextMessage(message, targetGroups);
+        const anySuccess = results.some((r) => r.success);
+        if (!anySuccess) {
+          console.error('[OR Transfer WhatsApp] All group sends failed:', results);
+          if (claimed && params.releaseKeyFn) {
+            try { await params.releaseKeyFn(keys); } catch (_) {}
+          }
+          continue;
+        }
+      }
+      addKeys(keys);
+      sentCount++;
+      processedTransfers.push({ ...t, roomType, status: 'sent' });
+      await sleep(300);
+    } catch (err: any) {
+      console.error(`[OR Transfer WhatsApp] Non-fatal error sending alert for ${name}:`, err?.message || err);
+      if (claimed && params.releaseKeyFn) {
+        try { await params.releaseKeyFn(keys); } catch (_) {}
+      }
+    }
+  }
+
+  return {
+    notifiedKeys: orderedKeys,
+    sentCount,
+    suppressedCount,
+    processedTransfers,
+  };
+}

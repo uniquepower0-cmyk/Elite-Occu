@@ -253,6 +253,57 @@ export function formatVipAdmissionMessage(params: {
   ].join('\n');
 }
 
+export const ROLLING_VIP_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+/**
+ * Merges a legacy string[] key list with a timestamp map (`Record<string, number>`)
+ * and prunes any entry older than `ttlMs` (default 24h).
+ * Legacy keys without a timestamp receive `nowMs` so existing notified patients
+ * are never re-sent during migration or across daily rollover.
+ */
+export function pruneRollingDedupMap(
+  rawMap: unknown,
+  legacyKeys?: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_VIP_DEDUP_TTL_MS,
+): Record<string, number> {
+  const cutoff = nowMs - Math.max(0, ttlMs);
+  const result: Record<string, number> = {};
+
+  if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+      const key = String(k || '').trim();
+      const ts = typeof v === 'number' ? v : Number(v);
+      if (key && Number.isFinite(ts) && ts >= cutoff) {
+        result[key] = ts;
+      }
+    }
+  }
+
+  if (Array.isArray(legacyKeys)) {
+    for (const rawKey of legacyKeys) {
+      const key = String(rawKey || '').trim();
+      if (key && !(key in result)) {
+        result[key] = nowMs;
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Extracts active (non-expired) keys from a rolling dedup map.
+ */
+export function getActiveDedupKeys(
+  rawMap: unknown,
+  legacyKeys?: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_VIP_DEDUP_TTL_MS,
+): string[] {
+  return Object.keys(pruneRollingDedupMap(rawMap, legacyKeys, nowMs, ttlMs));
+}
+
 /**
  * Builds a canonical deduplication key from MRN digits or collapsed name.
  */

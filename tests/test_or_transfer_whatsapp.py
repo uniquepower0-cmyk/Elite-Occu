@@ -1,0 +1,219 @@
+import filecmp
+import json
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+import sync_powerbi_relational as bridge
+
+
+def make_rec(name: str, bed: str, mrn: str = "", physician: str = "Dr. Ahmed", contractor: str = "Misr Insurance"):
+    clean_m = bridge.clean_mrn_str(mrn)
+    return SimpleNamespace(
+        name=name,
+        bed=bed,
+        mrn=mrn or f"UNKNOWN-{name}",
+        clean_mrn=clean_m,
+        floor="",
+        physician=physician,
+        contractor=contractor,
+        financial_status="",
+    )
+
+
+class TestOrTransferAndRolloverDedup(unittest.TestCase):
+    def test_rolling_24h_dedup_map_preserves_recent_and_expires_old(self):
+        now_ms = 1_765_670_400_000
+        one_hour_ago = now_ms - (60 * 60 * 1000)
+        expired = now_ms - (25 * 60 * 60 * 1000)
+
+        pruned = bridge.prune_rolling_dedup_map(
+            {"mrn:1001": one_hour_ago, "mrn:old": expired},
+            legacy_keys=["mrn:legacy"],
+            now_ms=now_ms,
+        )
+        self.assertIn("mrn:1001", pruned)
+        self.assertIn("mrn:legacy", pruned)
+        self.assertNotIn("mrn:old", pruned)
+
+    def test_fetch_existing_state_preserves_vip_dedup_across_new_day(self):
+        now_ms = int(bridge.time.time() * 1000)
+        recent_ts = now_ms - (30 * 60 * 1000)
+
+        class FakeResp:
+            status_code = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        class FakeSession:
+            def get(self, url, timeout=30, verify=True):
+                if "state/metadata" in url:
+                    return FakeResp([
+                        {
+                            "path": "state/metadata",
+                            "data": {
+                                "lastActiveDate": "2026-12-12",  # triggers is_new_day for 2026-12-13
+                                "vipDischargeNotified": ["mrn:1001"],
+                                "vipAdmissionNotified": ["mrn:2002"],
+                                "vipDischargeNotifiedAt": {"mrn:1001": recent_ts},
+                                "vipAdmissionNotifiedAt": {"mrn:2002": recent_ts},
+                            },
+                            "updated_at": "2026-12-12T23:59:00Z",
+                        }
+                    ])
+                return FakeResp([
+                    {
+                        "path": "state/occupancy",
+                        "data": {"current": [{"Unnamed: 1": "305"}, {"Unnamed: 1": "306"}]},
+                        "updated_at": "2026-12-12T23:59:00Z",
+                    }
+                ])
+
+        state = bridge.fetch_existing_supabase_state(
+            cairo_date_str="2026-12-13",
+            session_override=FakeSession(),
+            max_retries=1,
+            retry_delay_sec=0,
+        )
+        self.assertTrue(state["fetch_ok"])
+        self.assertTrue(state["is_new_day"])
+        self.assertIn("mrn:1001", state["vip_discharge_notified"])
+        self.assertIn("mrn:2002", state["vip_admission_notified"])
+
+    def test_detect_or_to_ordinary_room_and_or_recovery_to_icu(self):
+        t0 = 1_765_670_000_000
+        # Cycle 1: Patient A in OR-1, Patient B in OR-2
+        c1_transfers, sightings = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Ahmed Ali", "OR-1", "1001"),
+                make_rec("Mona Hassan", "OR-2", "2002"),
+            ],
+            prev_sightings={},
+            now_ms=t0,
+        )
+        self.assertEqual(c1_transfers, [])
+        self.assertIn("mrn:1001", sightings)
+        self.assertIn("mrn:2002", sightings)
+
+        # Cycle 2: Patient A moves to Room 305 (Ordinary), Patient B moves to Recovery (still in OR zone)
+        c2_transfers, sightings = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Ahmed Ali", "305", "1001"),
+                make_rec("Mona Hassan", "Recovery", "2002"),
+            ],
+            prev_sightings=sightings,
+            now_ms=t0 + 60_000,
+        )
+        self.assertEqual(len(c2_transfers), 1)
+        self.assertEqual(c2_transfers[0]["name"], "Ahmed Ali")
+        self.assertEqual(c2_transfers[0]["fromRoom"], "OR-1")
+        self.assertEqual(c2_transfers[0]["toRoom"], "305")
+        self.assertEqual(c2_transfers[0]["roomType"], "Ordinary Room")
+        self.assertNotIn("mrn:1001", sightings)
+        self.assertEqual(sightings["mrn:2002"]["orRoom"], "OR-2")  # preserved original OR room
+
+        # Cycle 3: Patient B moves from Recovery to ICU 4
+        c3_transfers, sightings = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Ahmed Ali", "305", "1001"),
+                make_rec("Mona Hassan", "ICU 4", "2002"),
+            ],
+            prev_sightings=sightings,
+            now_ms=t0 + 120_000,
+        )
+        self.assertEqual(len(c3_transfers), 1)
+        self.assertEqual(c3_transfers[0]["name"], "Mona Hassan")
+        self.assertEqual(c3_transfers[0]["fromRoom"], "OR-2")
+        self.assertEqual(c3_transfers[0]["toRoom"], "ICU 4")
+        self.assertEqual(c3_transfers[0]["roomType"], "ICU")
+        self.assertNotIn("mrn:2002", sightings)
+
+    def test_simultaneous_or_and_reserved_room_waits_until_or_clears(self):
+        t0 = 1_765_670_000_000
+        # Patient has BOTH an OR row and a reserved inpatient room row
+        c1, sightings = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Sami Youssef", "OR-3", "3003"),
+                make_rec("Sami Youssef", "401", "3003"),
+            ],
+            prev_sightings={},
+            now_ms=t0,
+        )
+        self.assertEqual(c1, [])
+        self.assertIn("mrn:3003", sightings)
+
+        # Once OR row disappears and patient remains in 401 -> triggers once
+        c2, sightings = bridge.detect_or_to_room_transfers(
+            records=[make_rec("Sami Youssef", "401", "3003")],
+            prev_sightings=sightings,
+            now_ms=t0 + 60_000,
+        )
+        self.assertEqual(len(c2), 1)
+        self.assertEqual(c2[0]["fromRoom"], "OR-3")
+        self.assertEqual(c2[0]["toRoom"], "401")
+
+    def test_dispatch_or_transfer_events_hmac_and_non_fatal(self):
+        captured = {}
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {"success": True, "sentTransfers": 1, "suppressedTransfers": 0}
+
+        def fake_post(url, data=None, headers=None, timeout=15):
+            captured["url"] = url
+            captured["data"] = data.decode("utf-8") if isinstance(data, bytes) else data
+            captured["headers"] = headers
+            return FakeResp()
+
+        old_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+        old_url = os.environ.get("OR_TRANSFER_EVENTS_URL")
+        try:
+            os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "test-secret-key"
+            os.environ["OR_TRANSFER_EVENTS_URL"] = "https://elite-occu.vercel.app/api/whatsapp/or-transfer-events"
+            ok = bridge.dispatch_or_transfer_events_to_vercel(
+                transfers=[{
+                    "name": "Ahmed Ali",
+                    "mrn": "1001",
+                    "fromRoom": "OR-1",
+                    "toRoom": "ICU 4",
+                    "roomType": "ICU",
+                    "physician": "Dr. Khaled",
+                    "contractor": "Misr Insurance",
+                }],
+                post_fn=fake_post,
+            )
+            self.assertTrue(ok)
+            self.assertEqual(captured["url"], "https://elite-occu.vercel.app/api/whatsapp/or-transfer-events")
+            self.assertIn("X-VIP-Alert-Signature", captured["headers"])
+            body = json.loads(captured["data"])
+            self.assertEqual(len(body["transfers"]), 1)
+            self.assertEqual(body["transfers"][0]["toRoom"], "ICU 4")
+        finally:
+            if old_key is None:
+                os.environ.pop("SUPABASE_SERVICE_ROLE_KEY", None)
+            else:
+                os.environ["SUPABASE_SERVICE_ROLE_KEY"] = old_key
+            if old_url is None:
+                os.environ.pop("OR_TRANSFER_EVENTS_URL", None)
+            else:
+                os.environ["OR_TRANSFER_EVENTS_URL"] = old_url
+
+    def test_all_three_bridge_copies_are_in_sync(self):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        main_script = os.path.join(root, "sync_powerbi_relational.py")
+        android_script = os.path.join(root, "android-bridge-package", "sync_powerbi_relational.py")
+        bridge_script = os.path.join(root, "Bridge", "sync_powerbi_relational.py")
+        self.assertTrue(filecmp.cmp(main_script, android_script, shallow=False))
+        self.assertTrue(filecmp.cmp(main_script, bridge_script, shallow=False))
+
+
+if __name__ == "__main__":
+    unittest.main()

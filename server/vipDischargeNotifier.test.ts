@@ -12,6 +12,9 @@ import {
   resolveDeploymentNodeLabel,
   isPrimaryNodeHealthy,
   resetPrimaryHealthCacheForTests,
+  pruneRollingDedupMap,
+  getActiveDedupKeys,
+  ROLLING_VIP_DEDUP_TTL_MS,
 } from './vipDischargeNotifier.js';
 
 describe('vipDischargeNotifier', () => {
@@ -347,5 +350,33 @@ describe('vipDischargeNotifier', () => {
       force: true,
     });
     expect(down).toBe(false);
+  });
+});
+
+describe('Rolling 24-hour VIP deduplication across daily rollover', () => {
+  it('preserves keys notified within 24 hours and expires older entries', () => {
+    const now = Date.UTC(2026, 11, 14, 0, 5, 0); // 00:05 after rollover
+    const oneHourAgo = now - 60 * 60 * 1000; // 23:05 before rollover
+    const twentyFiveHoursAgo = now - 25 * 60 * 60 * 1000;
+
+    const pruned = pruneRollingDedupMap(
+      {
+        'mrn:1001': oneHourAgo,
+        'mrn:9999': twentyFiveHoursAgo,
+      },
+      undefined,
+      now,
+      ROLLING_VIP_DEDUP_TTL_MS,
+    );
+
+    expect(pruned).toEqual({ 'mrn:1001': oneHourAgo });
+    expect(getActiveDedupKeys(pruned, undefined, now)).toEqual(['mrn:1001']);
+  });
+
+  it('migrates legacy string[] keys without timestamps so existing VIP alerts never resend', () => {
+    const now = Date.UTC(2026, 11, 14, 0, 1, 0);
+    const pruned = pruneRollingDedupMap(undefined, ['mrn:2002', 'name:vip patient'], now);
+    expect(pruned['mrn:2002']).toBe(now);
+    expect(pruned['name:vip patient']).toBe(now);
   });
 });

@@ -1059,3 +1059,99 @@ export async function addRefinedORReconciliationSheet(
   sheet.getColumn(10).width = 22;
   sheet.getColumn(11).width = 30;
 }
+
+/**
+ * Generates a downloadable "OR to Room Transfers" Excel sheet using the exact
+ * Refined Occupancy Sheet theme and colours (#DDEBF7 header, #B2B2B2 borders,
+ * hospital banner & logos) with continuous clean rows and NO separator rows.
+ */
+export async function generateFormattedOrToRoomExcel(
+  transfers: Array<{
+    name?: string;
+    mrn?: string;
+    fromRoom?: string;
+    toRoom?: string;
+    roomType?: string;
+    physician?: string;
+    contractor?: string;
+    transferTime?: string;
+  }>,
+): Promise<ExcelJS.Workbook> {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('OR to Room', {
+    views: [{ rightToLeft: false }],
+  });
+
+  const numCols = 9;
+  await applyRefinedHeader(
+    workbook,
+    sheet,
+    'OR to Room Transfers / تحويلات العمليات للغرف والعناية',
+    numCols,
+  );
+
+  const headerLabels = [
+    '#',
+    'From OR',
+    'To Room',
+    'Destination Type',
+    'Patient Name',
+    'MRN',
+    'Physician',
+    'Contractor',
+    'Transfer Time',
+  ];
+  const headerRow = sheet.addRow(headerLabels);
+  headerRow.height = 24;
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDDEBF7' } };
+    cell.font = { bold: true, size: 11, name: 'Arial', color: { argb: 'FF000000' } };
+    cell.alignment = { horizontal: 'center', vertical: 'middle' };
+    cell.border = {
+      top: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+      bottom: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+      left: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+      right: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+    };
+  });
+
+  // Continuous clean data rows — intentionally NO section separator rows
+  (transfers || []).forEach((t, idx) => {
+    const cleanedContractor = cleanContractorForDisplay(t.contractor || '') || 'Cash / Self-Pay';
+    const row = sheet.addRow([
+      idx + 1,
+      formatRoomForSheet(t.fromRoom || 'OR') || 'OR',
+      formatRoomForSheet(t.toRoom || '') || String(t.toRoom || '—'),
+      String(t.roomType || 'Ordinary Room'),
+      String(t.name || '—'),
+      formatMrnForSheet(t.mrn || '') || '—',
+      String(t.physician || '—'),
+      cleanedContractor,
+      String(t.transferTime || '—'),
+    ]);
+    row.height = 21;
+    row.eachCell((cell, colNumber) => {
+      cell.border = {
+        top: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+        bottom: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+        left: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+        right: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+      };
+      cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
+      const isBold = colNumber === 2 || colNumber === 3 || colNumber === 5;
+      cell.font = { name: 'Arial', size: 10, bold: isBold, color: { argb: 'FF000000' } };
+    });
+  });
+
+  sheet.getColumn(1).width = 6;
+  sheet.getColumn(2).width = 14;
+  sheet.getColumn(3).width = 16;
+  sheet.getColumn(4).width = 18;
+  sheet.getColumn(5).width = 30;
+  sheet.getColumn(6).width = 14;
+  sheet.getColumn(7).width = 24;
+  sheet.getColumn(8).width = 24;
+  sheet.getColumn(9).width = 20;
+
+  return workbook;
+}

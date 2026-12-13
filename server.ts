@@ -108,7 +108,18 @@ import {
   shouldNodeRunBackgroundVipAutomation,
   resolveDeploymentNodeLabel,
   isPrimaryNodeHealthy,
+  pruneRollingDedupMap,
 } from './server/vipDischargeNotifier.js';
+import {
+  notifyOrToRoomTransfers,
+  isOrTransferWhatsappEnabled,
+  buildOrTransferDedupKeys,
+  detectOrToRoomTransfersFromRows,
+  shouldNodeRunBackgroundOrTransferAutomation,
+  pruneOrSightings,
+  type OrTransferLogEntry,
+} from './server/orTransferNotifier.js';
+import { generateFormattedOrToRoomExcel } from './server/excelGenerators.js';
 import {
   addIsoDays,
   evaluateOpdAutoPurge,
@@ -455,7 +466,11 @@ const PORT = 3000;
 app.use(express.json({
   limit: '50mb',
   verify: (req: any, _res, buf) => {
-    if (req.originalUrl && req.originalUrl.startsWith('/api/whatsapp/vip-sync-events')) {
+    if (
+      req.originalUrl &&
+      (req.originalUrl.startsWith('/api/whatsapp/vip-sync-events') ||
+        req.originalUrl.startsWith('/api/whatsapp/or-transfer-events'))
+    ) {
       req.rawBody = buf.toString('utf8');
     }
   }
@@ -869,6 +884,13 @@ let manuallyDischargedNames: string[] = [];
 let restoredHmisOverrides: RestoredHmisOverride[] = [];
 let vipDischargeNotified: string[] = [];
 let vipAdmissionNotified: string[] = [];
+let vipDischargeNotifiedAt: Record<string, number> = {};
+let vipAdmissionNotifiedAt: Record<string, number> = {};
+let orTransferNotifiedAt: Record<string, number> = {};
+let orRecentSightings: Record<string, any> = {};
+let orTransferAutomationPaused: boolean = false;
+let cumulativeOrToRoomTransfers: OrTransferLogEntry[] = [];
+let lastOrTransferReconciledSig = "";
 let vipDischargeAutomationPaused: boolean = false;
 
 /**
@@ -3389,8 +3411,14 @@ async function executeLoadData(force = false) {
         if (parsed.lastDatabaseUpdatedAt) lastKnownDatabaseUpdatedAt = String(parsed.lastDatabaseUpdatedAt);
         manuallyDischargedNames = parsed.manuallyDischargedNames || [];
         restoredHmisOverrides = Array.isArray(parsed.restoredHmisOverrides) ? parsed.restoredHmisOverrides : [];
-        vipDischargeNotified = Array.isArray(parsed.vipDischargeNotified) ? parsed.vipDischargeNotified : [];
-        vipAdmissionNotified = Array.isArray(parsed.vipAdmissionNotified) ? parsed.vipAdmissionNotified : [];
+        vipDischargeNotifiedAt = pruneRollingDedupMap(parsed.vipDischargeNotifiedAt, parsed.vipDischargeNotified);
+        vipAdmissionNotifiedAt = pruneRollingDedupMap(parsed.vipAdmissionNotifiedAt, parsed.vipAdmissionNotified);
+        vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
+        vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+        orTransferNotifiedAt = pruneRollingDedupMap(parsed.orTransferNotifiedAt);
+        if (parsed.orRecentSightings && typeof parsed.orRecentSightings === 'object') orRecentSightings = parsed.orRecentSightings;
+        if (typeof parsed.orTransferAutomationPaused === 'boolean') orTransferAutomationPaused = parsed.orTransferAutomationPaused;
+        if (Array.isArray(parsed.orToRoomTransfers)) cumulativeOrToRoomTransfers = parsed.orToRoomTransfers;
         if (typeof parsed.vipDischargeAutomationPaused === 'boolean') vipDischargeAutomationPaused = parsed.vipDischargeAutomationPaused;
         cumulativeTransfers = parsed.transfers || [];
         patientRoomRegistry = parsed.patientRoomRegistry || {};
@@ -3621,8 +3649,26 @@ async function executeLoadData(force = false) {
         if (meta.lastTransfersDate) lastTransfersDate = String(meta.lastTransfersDate);
         if (Array.isArray(meta.manuallyDischargedNames)) manuallyDischargedNames = meta.manuallyDischargedNames;
         if (Array.isArray(meta.restoredHmisOverrides)) restoredHmisOverrides = meta.restoredHmisOverrides;
-        if (Array.isArray(meta.vipDischargeNotified)) vipDischargeNotified = meta.vipDischargeNotified;
-        if (Array.isArray(meta.vipAdmissionNotified)) vipAdmissionNotified = meta.vipAdmissionNotified;
+        if (Array.isArray(meta.vipDischargeNotified) || (meta.vipDischargeNotifiedAt && typeof meta.vipDischargeNotifiedAt === 'object')) {
+          vipDischargeNotifiedAt = pruneRollingDedupMap(meta.vipDischargeNotifiedAt, meta.vipDischargeNotified);
+          vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
+        }
+        if (Array.isArray(meta.vipAdmissionNotified) || (meta.vipAdmissionNotifiedAt && typeof meta.vipAdmissionNotifiedAt === 'object')) {
+          vipAdmissionNotifiedAt = pruneRollingDedupMap(meta.vipAdmissionNotifiedAt, meta.vipAdmissionNotified);
+          vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+        }
+        if (meta.orTransferNotifiedAt && typeof meta.orTransferNotifiedAt === 'object') {
+          orTransferNotifiedAt = pruneRollingDedupMap(meta.orTransferNotifiedAt);
+        }
+        if (meta.orRecentSightings && typeof meta.orRecentSightings === 'object') {
+          orRecentSightings = meta.orRecentSightings;
+        }
+        if (typeof meta.orTransferAutomationPaused === 'boolean') {
+          orTransferAutomationPaused = meta.orTransferAutomationPaused;
+        }
+        if (Array.isArray(meta.orToRoomTransfers)) {
+          cumulativeOrToRoomTransfers = meta.orToRoomTransfers;
+        }
         if (typeof meta.vipDischargeAutomationPaused === 'boolean') vipDischargeAutomationPaused = meta.vipDischargeAutomationPaused;
       }
     } else if (stateMap['state/dataset']) {
@@ -4582,6 +4628,12 @@ async function saveData() {
       restoredHmisOverrides: restoredHmisOverrides,
       vipDischargeNotified: vipDischargeNotified,
       vipAdmissionNotified: vipAdmissionNotified,
+      vipDischargeNotifiedAt: vipDischargeNotifiedAt,
+      vipAdmissionNotifiedAt: vipAdmissionNotifiedAt,
+      orTransferNotifiedAt: orTransferNotifiedAt,
+      orRecentSightings: orRecentSightings,
+      orTransferAutomationPaused: orTransferAutomationPaused,
+      orToRoomTransfers: cumulativeOrToRoomTransfers,
       vipDischargeAutomationPaused: vipDischargeAutomationPaused,
       transfers: cumulativeTransfers,
       patientRoomRegistry: patientRoomRegistry,
@@ -4739,6 +4791,11 @@ async function saveData() {
         !arePayloadsEqual(cachedMetaData.restoredHmisOverrides, restoredHmisOverrides || []) ||
         !arePayloadsEqual(cachedMetaData.vipDischargeNotified, vipDischargeNotified || []) ||
         !arePayloadsEqual(cachedMetaData.vipAdmissionNotified, vipAdmissionNotified || []) ||
+        !arePayloadsEqual(cachedMetaData.vipDischargeNotifiedAt, vipDischargeNotifiedAt || {}) ||
+        !arePayloadsEqual(cachedMetaData.vipAdmissionNotifiedAt, vipAdmissionNotifiedAt || {}) ||
+        !arePayloadsEqual(cachedMetaData.orTransferNotifiedAt, orTransferNotifiedAt || {}) ||
+        Boolean(cachedMetaData.orTransferAutomationPaused) !== Boolean(orTransferAutomationPaused) ||
+        !arePayloadsEqual(cachedMetaData.orToRoomTransfers, cumulativeOrToRoomTransfers || []) ||
         Boolean(cachedMetaData.vipDischargeAutomationPaused) !== Boolean(vipDischargeAutomationPaused) ||
         !arePayloadsEqual(cachedMetaData.counts, currentMetaCounts);
 
@@ -4764,6 +4821,12 @@ async function saveData() {
             restoredHmisOverrides: restoredHmisOverrides || [],
             vipDischargeNotified: vipDischargeNotified || [],
             vipAdmissionNotified: vipAdmissionNotified || [],
+            vipDischargeNotifiedAt: vipDischargeNotifiedAt || {},
+            vipAdmissionNotifiedAt: vipAdmissionNotifiedAt || {},
+            orTransferNotifiedAt: orTransferNotifiedAt || {},
+            orRecentSightings: orRecentSightings || {},
+            orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
+            orToRoomTransfers: cumulativeOrToRoomTransfers || [],
             vipDischargeAutomationPaused: Boolean(vipDischargeAutomationPaused),
             counts: currentMetaCounts
           },
@@ -9274,6 +9337,13 @@ app.get('/api/occupancy/data', async (req, res) => {
     console.warn('[VIP WhatsApp] Non-fatal reconciliation warning in GET /api/occupancy/data:', vipReconcileErr);
   }
 
+  // Vercel-side OR -> Room/ICU transfer reconciliation (automated sync/hydration only; 0 DB calls when unchanged)
+  try {
+    await reconcileAppStateOrTransfersIfChanged('occupancy_data_refresh');
+  } catch (orReconcileErr) {
+    console.warn('[OR Transfer WhatsApp] Non-fatal reconciliation warning in GET /api/occupancy/data:', orReconcileErr);
+  }
+
   const currentEtagTs = lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : 'empty');
   const vipEtagPart = `${currentAutoVip.lastMessageTimestamp || 'none'}:${currentAutoVip.autoAddedToday.length}`;
   const currentEtag = `"${currentEtagTs}|${vipEtagPart}"`;
@@ -9306,6 +9376,8 @@ app.get('/api/occupancy/data', async (req, res) => {
     (earlyDischargeRoomsText || '').length,
     (pendingDischargePatientsText || '').length,
     vipDischargeAutomationPaused ? 1 : 0,
+    orTransferAutomationPaused ? 1 : 0,
+    (cumulativeOrToRoomTransfers || []).length,
   ].join('|');
 
   if (!force && cachedOccupancyDataKey === responseCacheKey && cachedOccupancyDataJson && cachedOccupancyDataEtag === currentEtag) {
@@ -9436,6 +9508,8 @@ app.get('/api/occupancy/data', async (req, res) => {
         autoAddedVipCases: currentAutoVip.autoAddedToday,
         vipGroupLastMessageTimestamp: currentAutoVip.lastMessageTimestamp,
         vipDischargeAutomationPaused: vipDischargeAutomationPaused,
+        orTransferAutomationPaused: orTransferAutomationPaused,
+        orToRoomTransfers: cumulativeOrToRoomTransfers,
         earlyDischargeRoomsText: earlyDischargeRoomsText,
         pendingDischargePatientsText: pendingDischargePatientsText,
         vipCount: 0,
@@ -9474,6 +9548,8 @@ app.get('/api/occupancy/data', async (req, res) => {
         autoAddedVipCases: currentAutoVip.autoAddedToday,
         vipGroupLastMessageTimestamp: currentAutoVip.lastMessageTimestamp,
         vipDischargeAutomationPaused: vipDischargeAutomationPaused,
+        orTransferAutomationPaused: orTransferAutomationPaused,
+        orToRoomTransfers: cumulativeOrToRoomTransfers,
         earlyDischargeRoomsText: earlyDischargeRoomsText,
         pendingDischargePatientsText: pendingDischargePatientsText,
         vipCount: getActiveVipCount(occRows),
@@ -10150,6 +10226,7 @@ app.post('/api/restore-patient', async (req, res) => {
     const restoredVipKey = buildVipDischargeKey({ mrn: restoredMrn, name: restoredPtName });
     if (restoredVipKey) {
       vipDischargeNotified = (vipDischargeNotified || []).filter(k => k !== restoredVipKey);
+      delete vipDischargeNotifiedAt[restoredVipKey];
     }
 
     // 8. Re-extract derived sub-sheets (Debts, Insured Debts, Medical Plans, Companion Status, LOS)
@@ -10576,18 +10653,30 @@ function getYesterdayCairoDateStr(): string {
 // ─── App-Owned VIP WhatsApp Reconciliation, OPD 9:59 PM Auto-Purge & Procedures 11:59 PM Rollover ───
 
 function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissionNotified') {
-  const getLocalList = () => (field === 'vipDischargeNotified' ? vipDischargeNotified : vipAdmissionNotified);
-  const setLocalList = (next: string[]) => {
-    if (field === 'vipDischargeNotified') vipDischargeNotified = next;
-    else vipAdmissionNotified = next;
+  const tsField = field === 'vipDischargeNotified' ? 'vipDischargeNotifiedAt' : 'vipAdmissionNotifiedAt';
+  const getLocalMap = () => (field === 'vipDischargeNotified' ? vipDischargeNotifiedAt : vipAdmissionNotifiedAt);
+  const setLocalState = (nextMap: Record<string, number>) => {
+    const nextKeys = Object.keys(nextMap);
+    if (field === 'vipDischargeNotified') {
+      vipDischargeNotifiedAt = nextMap;
+      vipDischargeNotified = nextKeys;
+    } else {
+      vipAdmissionNotifiedAt = nextMap;
+      vipAdmissionNotified = nextKeys;
+    }
   };
 
   const claimKeyFn = async (key: string): Promise<boolean> => {
     if (!key) return false;
+    const nowMs = Date.now();
     if (!supabaseAdmin) {
-      const local = getLocalList();
-      if (local.includes(key)) return false;
-      setLocalList([...local, key]);
+      const localMap = pruneRollingDedupMap(getLocalMap(), undefined, nowMs);
+      if (key in localMap) {
+        setLocalState(localMap);
+        return false;
+      }
+      localMap[key] = nowMs;
+      setLocalState(localMap);
       return true;
     }
     try {
@@ -10598,14 +10687,15 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
         .maybeSingle();
       const metaData: Record<string, any> =
         metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
-      const existing: string[] = Array.isArray(metaData[field]) ? metaData[field].map(String) : [];
-      if (existing.includes(key)) {
-        setLocalList(existing);
+      const existingMap = pruneRollingDedupMap(metaData[tsField], metaData[field], nowMs);
+      if (key in existingMap) {
+        setLocalState(existingMap);
         return false;
       }
-      const nextKeys = [...existing, key];
+      const nextMap: Record<string, number> = { ...existingMap, [key]: nowMs };
+      const nextKeys = Object.keys(nextMap);
       const nowIso = new Date().toISOString();
-      const updatedMeta = { ...metaData, [field]: nextKeys };
+      const updatedMeta = { ...metaData, [field]: nextKeys, [tsField]: nextMap };
       const { data: upData, error } = await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
@@ -10615,7 +10705,7 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
         return false;
       }
       const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
-      setLocalList(nextKeys);
+      setLocalState(nextMap);
       inMemoryStateMap['state/metadata'] = updatedMeta;
       inMemoryNodeTimestamps['state/metadata'] = dbTs;
       lastKnownDatabaseUpdatedAt = dbTs;
@@ -10628,7 +10718,10 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
 
   const releaseKeyFn = async (key: string): Promise<void> => {
     if (!key) return;
-    setLocalList(getLocalList().filter((k) => k !== key));
+    const nowMs = Date.now();
+    const localMap = pruneRollingDedupMap(getLocalMap(), undefined, nowMs);
+    delete localMap[key];
+    setLocalState(localMap);
     if (!supabaseAdmin) return;
     try {
       const { data: metaRow } = await supabaseAdmin
@@ -10638,15 +10731,16 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
         .maybeSingle();
       const metaData: Record<string, any> =
         metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
-      const existing: string[] = Array.isArray(metaData[field]) ? metaData[field].map(String) : [];
-      if (!existing.includes(key)) return;
-      const nextKeys = existing.filter((k) => k !== key);
+      const existingMap = pruneRollingDedupMap(metaData[tsField], metaData[field], nowMs);
+      if (!(key in existingMap)) return;
+      delete existingMap[key];
+      const nextKeys = Object.keys(existingMap);
       const nowIso = new Date().toISOString();
-      const updatedMeta = { ...metaData, [field]: nextKeys };
+      const updatedMeta = { ...metaData, [field]: nextKeys, [tsField]: existingMap };
       await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso });
-      setLocalList(nextKeys);
+      setLocalState(existingMap);
       inMemoryStateMap['state/metadata'] = updatedMeta;
       inMemoryNodeTimestamps['state/metadata'] = nowIso;
     } catch (err: any) {
@@ -10655,6 +10749,238 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
   };
 
   return { claimKeyFn, releaseKeyFn };
+}
+
+function createSupabaseOrTransferClaimHooks() {
+  const claimKeyFn = async (keys: string[]): Promise<boolean> => {
+    const cleanKeys = (keys || []).map((k) => String(k || '').trim()).filter(Boolean);
+    if (cleanKeys.length === 0) return false;
+    const nowMs = Date.now();
+    if (!supabaseAdmin) {
+      const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+      if (cleanKeys.some((k) => k in localMap)) {
+        orTransferNotifiedAt = localMap;
+        return false;
+      }
+      for (const k of cleanKeys) localMap[k] = nowMs;
+      orTransferNotifiedAt = localMap;
+      return true;
+    }
+    try {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const metaData: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const existingMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+      if (cleanKeys.some((k) => k in existingMap)) {
+        orTransferNotifiedAt = existingMap;
+        return false;
+      }
+      const nextMap: Record<string, number> = { ...existingMap };
+      for (const k of cleanKeys) nextMap[k] = nowMs;
+      const nowIso = new Date().toISOString();
+      const updatedMeta = { ...metaData, orTransferNotifiedAt: nextMap };
+      const { data: upData, error } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
+        .select('updated_at');
+      if (error) {
+        console.warn('[OR Transfer Claim] Supabase upsert error:', error.message);
+        return false;
+      }
+      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      orTransferNotifiedAt = nextMap;
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = dbTs;
+      lastKnownDatabaseUpdatedAt = dbTs;
+      return true;
+    } catch (err: any) {
+      console.warn(`[OR Transfer Claim] Exception claiming ${cleanKeys[0]}:`, err?.message || err);
+      return false;
+    }
+  };
+
+  const releaseKeyFn = async (keys: string[]): Promise<void> => {
+    const cleanKeys = (keys || []).map((k) => String(k || '').trim()).filter(Boolean);
+    if (cleanKeys.length === 0) return;
+    const nowMs = Date.now();
+    const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+    for (const k of cleanKeys) delete localMap[k];
+    orTransferNotifiedAt = localMap;
+    if (!supabaseAdmin) return;
+    try {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const metaData: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const existingMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+      if (!cleanKeys.some((k) => k in existingMap)) return;
+      for (const k of cleanKeys) delete existingMap[k];
+      const nowIso = new Date().toISOString();
+      const updatedMeta = { ...metaData, orTransferNotifiedAt: existingMap };
+      await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso });
+      orTransferNotifiedAt = existingMap;
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = nowIso;
+    } catch (err: any) {
+      console.warn(`[OR Transfer Claim] Non-fatal error releasing ${cleanKeys[0]}:`, err?.message || err);
+    }
+  };
+
+  return { claimKeyFn, releaseKeyFn };
+}
+
+function appendOrToRoomTransferLogs(
+  entries: Array<{
+    name?: string | null;
+    mrn?: string | null;
+    fromRoom?: string | null;
+    toRoom?: string | null;
+    roomType: 'ICU' | 'Ordinary Room';
+    physician?: string | null;
+    contractor?: string | null;
+    status: 'sent' | 'paused' | 'dry_run';
+  }>,
+  source: 'bridge' | 'vercel',
+): OrTransferLogEntry[] {
+  if (!entries || entries.length === 0) return cumulativeOrToRoomTransfers;
+  const cairoTime = getCairoDateTime().fullStr;
+  const next = Array.isArray(cumulativeOrToRoomTransfers) ? [...cumulativeOrToRoomTransfers] : [];
+
+  for (const e of entries) {
+    const name = String(e.name || '').trim();
+    const toRoom = String(e.toRoom || '').trim();
+    if (!name || !toRoom) continue;
+    const keys = buildOrTransferDedupKeys({ name, mrn: e.mrn, toRoom });
+    const alreadyLogged = next.some((existing) => {
+      const exKeys = buildOrTransferDedupKeys({
+        name: existing.name,
+        mrn: existing.mrn,
+        toRoom: existing.toRoom,
+      });
+      return exKeys.some((ek) => keys.includes(ek));
+    });
+    if (alreadyLogged) continue;
+
+    next.unshift({
+      id: `or-tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      mrn: String(e.mrn || '').trim(),
+      fromRoom: String(e.fromRoom || 'OR').trim(),
+      toRoom,
+      roomType: e.roomType,
+      physician: String(e.physician || '').trim(),
+      contractor: String(e.contractor || '').trim(),
+      transferTime: cairoTime,
+      source,
+      status: e.status,
+    });
+  }
+  cumulativeOrToRoomTransfers = next.slice(0, 200);
+  return cumulativeOrToRoomTransfers;
+}
+
+async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<void> {
+  if (!isOrTransferWhatsappEnabled()) return;
+  const autoAllowed = shouldNodeRunBackgroundOrTransferAutomation();
+  const isMirror = resolveDeploymentNodeLabel() === 'mirror';
+  if (!autoAllowed && !isMirror) return;
+
+  const cairoToday = getCairoDateTime().dateStr;
+  if (lastEgyptianAutoResetDate === cairoToday) return;
+
+  const sig = [
+    inMemoryNodeTimestamps['state/occupancy'] || '',
+    inMemoryNodeTimestamps['state/metadata'] || '',
+    cairoToday,
+    hospitalData ? hospitalData.length : 0,
+    orTransferAutomationPaused ? 1 : 0,
+  ].join('|');
+
+  if (sig === lastOrTransferReconciledSig) return;
+  lastOrTransferReconciledSig = sig;
+
+  if (!hospitalData || !Array.isArray(hospitalData) || hospitalData.length === 0) return;
+
+  const nowMs = Date.now();
+  const prevSightings = pruneOrSightings(orRecentSightings, nowMs);
+  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(hospitalData, prevSightings, nowMs);
+  const sightingsChanged = !arePayloadsEqual(prevSightings, updatedSightings);
+
+  const activeNotifiedMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+  const unnotifiedTransfers = transfers.filter((t) => {
+    const keys = buildOrTransferDedupKeys(t);
+    return keys.length > 0 && !keys.some((k) => k in activeNotifiedMap);
+  });
+
+  if (unnotifiedTransfers.length === 0) {
+    if (sightingsChanged) {
+      orRecentSightings = updatedSightings;
+    }
+    return;
+  }
+
+  // Primary <-> Mirror gateway coordination: on Mirror, only take over if Primary is unreachable
+  if (isMirror && !autoAllowed) {
+    const primaryUp = await isPrimaryNodeHealthy();
+    if (primaryUp) return;
+    console.log(`[OR Transfer WhatsApp:${source}] Primary unreachable — mirror taking over OR-to-Room transfer dispatch.`);
+  }
+
+  const hooks = createSupabaseOrTransferClaimHooks();
+  const res = await notifyOrToRoomTransfers({
+    transfers: unnotifiedTransfers,
+    notifiedKeys: Object.keys(activeNotifiedMap),
+    enabled: isOrTransferWhatsappEnabled(),
+    paused: orTransferAutomationPaused,
+    claimKeyFn: hooks.claimKeyFn,
+    releaseKeyFn: hooks.releaseKeyFn,
+  });
+
+  orRecentSightings = updatedSightings;
+  const nextNotifiedMap = pruneRollingDedupMap(activeNotifiedMap, res.notifiedKeys, nowMs);
+  orTransferNotifiedAt = nextNotifiedMap;
+  if (res.processedTransfers.length > 0) {
+    appendOrToRoomTransferLogs(res.processedTransfers, 'vercel');
+  }
+
+  if (supabaseAdmin && (res.processedTransfers.length > 0 || sightingsChanged)) {
+    try {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      const metaData: Record<string, any> =
+        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const nowIso = new Date().toISOString();
+      const updatedMeta = {
+        ...metaData,
+        orRecentSightings: updatedSightings,
+        orTransferNotifiedAt: pruneRollingDedupMap(metaData.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs),
+        orToRoomTransfers: cumulativeOrToRoomTransfers,
+      };
+      const { data: upData } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
+        .select('updated_at');
+      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = dbTs;
+      lastKnownDatabaseUpdatedAt = dbTs;
+      invalidateOccupancyResponseCache();
+    } catch (err: any) {
+      console.warn('[OR Transfer WhatsApp] Non-fatal metadata persist warning:', err?.message || err);
+    }
+  }
 }
 
 async function reconcileAndNotifyVipEvents(params: {
@@ -10779,6 +11105,11 @@ async function reconcileAppStateVipIfChanged(source: string): Promise<void> {
   if (!autoAllowed && !isMirror) return;
 
   const cairoToday = getCairoDateTime().dateStr;
+  // Guard: if daily rollover already closed cairoToday (e.g. during 23:59:xx before midnight),
+  // never re-evaluate closing-day entries/discharges against the new day's state.
+  if (source !== 'pre_daily_rollover' && lastEgyptianAutoResetDate === cairoToday) {
+    return;
+  }
   const sig = [
     inMemoryNodeTimestamps['state/entries'] || '',
     inMemoryNodeTimestamps['state/discharged'] || '',
@@ -11082,11 +11413,17 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
     }
 
     // 3. Reset daily datasets (discharges, dialysis, transfers, OR list, entries, and transient text)
+    // Preserve VIP & OR transfer dedup keys using a rolling 24h window so rollover never causes duplicate WhatsApp messages
+    const rolloverNowMs = Date.now();
     cumulativeDischarged = [];
     manuallyDischargedNames = [];
     restoredHmisOverrides = [];
-    vipDischargeNotified = [];
-    vipAdmissionNotified = [];
+    vipDischargeNotifiedAt = pruneRollingDedupMap(vipDischargeNotifiedAt, vipDischargeNotified, rolloverNowMs);
+    vipAdmissionNotifiedAt = pruneRollingDedupMap(vipAdmissionNotifiedAt, vipAdmissionNotified, rolloverNowMs);
+    vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
+    vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+    orTransferNotifiedAt = pruneRollingDedupMap(orTransferNotifiedAt, undefined, rolloverNowMs);
+    cumulativeOrToRoomTransfers = [];
     cumulativeDialysis = [];
     cumulativeTransfers = [];
     cumulativeORList = [];
@@ -11528,6 +11865,11 @@ app.post('/api/reset', async (req, res) => {
     restoredHmisOverrides = [];
     vipDischargeNotified = [];
     vipAdmissionNotified = [];
+    vipDischargeNotifiedAt = {};
+    vipAdmissionNotifiedAt = {};
+    orTransferNotifiedAt = {};
+    orRecentSightings = {};
+    cumulativeOrToRoomTransfers = [];
     patientRoomRegistry = {};
     uploadedAt = null;
     pendingDischargePatientsText = "";
@@ -12749,6 +13091,24 @@ app.get('/api/reports/transfers_formatted', async (req, res) => {
     if (!res.writableEnded) res.end();
   } catch (error: any) {
     console.error('Transfers Report Error:', error);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Internal Server Error' });
+    }
+  }
+});
+
+app.get('/api/reports/or_to_room_formatted', async (req, res) => {
+  try {
+    await loadData();
+    const cairoDate = getCairoDateTime().dateStr;
+    const workbook = await generateFormattedOrToRoomExcel(cumulativeOrToRoomTransfers || []);
+    const filename = `OR_to_Room_Transfers_${cairoDate}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    await workbook.xlsx.write(res);
+    if (!res.writableEnded) res.end();
+  } catch (error: any) {
+    console.error('OR to Room Report Error:', error);
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -19627,12 +19987,11 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
       metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
 
     const paused = Boolean(metaData.vipDischargeAutomationPaused);
-    const prevDiscNotified: string[] = Array.isArray(metaData.vipDischargeNotified)
-      ? metaData.vipDischargeNotified.map(String)
-      : [];
-    const prevAdmNotified: string[] = Array.isArray(metaData.vipAdmissionNotified)
-      ? metaData.vipAdmissionNotified.map(String)
-      : [];
+    const nowMs = Date.now();
+    const prevDiscMap = pruneRollingDedupMap(metaData.vipDischargeNotifiedAt, metaData.vipDischargeNotified, nowMs);
+    const prevAdmMap = pruneRollingDedupMap(metaData.vipAdmissionNotifiedAt, metaData.vipAdmissionNotified, nowMs);
+    const prevDiscNotified: string[] = Object.keys(prevDiscMap);
+    const prevAdmNotified: string[] = Object.keys(prevAdmMap);
 
     const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
     const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
@@ -19660,19 +20019,27 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
         })
       : { notifiedKeys: prevAdmNotified, sentCount: 0, suppressedCount: 0 };
 
-    const discChanged = !arePayloadsEqual(prevDiscNotified, discRes.notifiedKeys);
-    const admChanged = !arePayloadsEqual(prevAdmNotified, admRes.notifiedKeys);
+    const nextDiscMap = pruneRollingDedupMap(prevDiscMap, discRes.notifiedKeys, nowMs);
+    const nextAdmMap = pruneRollingDedupMap(prevAdmMap, admRes.notifiedKeys, nowMs);
+    const discChanged = !arePayloadsEqual(prevDiscNotified, Object.keys(nextDiscMap));
+    const admChanged = !arePayloadsEqual(prevAdmNotified, Object.keys(nextAdmMap));
 
     let metadataUpdatedAt: string | null = null;
     if (discChanged || admChanged) {
       const nowIso = new Date().toISOString();
+      const nextDiscKeys = Object.keys(nextDiscMap);
+      const nextAdmKeys = Object.keys(nextAdmMap);
       const updatedMeta = {
         ...metaData,
-        vipDischargeNotified: discRes.notifiedKeys,
-        vipAdmissionNotified: admRes.notifiedKeys,
+        vipDischargeNotified: nextDiscKeys,
+        vipAdmissionNotified: nextAdmKeys,
+        vipDischargeNotifiedAt: nextDiscMap,
+        vipAdmissionNotifiedAt: nextAdmMap,
       };
-      vipDischargeNotified = discRes.notifiedKeys;
-      vipAdmissionNotified = admRes.notifiedKeys;
+      vipDischargeNotified = nextDiscKeys;
+      vipAdmissionNotified = nextAdmKeys;
+      vipDischargeNotifiedAt = nextDiscMap;
+      vipAdmissionNotifiedAt = nextAdmMap;
       const { data: upData } = await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
@@ -19696,6 +20063,151 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
   } catch (err: any) {
     console.error('[VIP WhatsApp] Error in /api/whatsapp/vip-sync-events:', err);
     return res.status(500).json({ success: false, error: err?.message || 'Failed to process VIP sync events' });
+  }
+});
+
+// HMAC-signed OR -> Ordinary Room / ICU transfer WhatsApp notification endpoint (dispatched by BI bridge)
+app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
+  try {
+    const signingSecret = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '').trim();
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+    const auth = verifyVipSyncEventRequest({
+      rawBody,
+      timestampHeader: req.header('x-vip-alert-timestamp'),
+      signatureHeader: req.header('x-vip-alert-signature'),
+      secret: signingSecret,
+    });
+    if (!auth.ok) {
+      return res.status(401).json({ success: false, error: auth.error || 'Unauthorized' });
+    }
+
+    const transfers = Array.isArray(req.body?.transfers) ? req.body.transfers : [];
+    if (transfers.length === 0) {
+      return res.json({ success: true, sentTransfers: 0, suppressedTransfers: 0 });
+    }
+
+    const enabled = isOrTransferWhatsappEnabled();
+    const nowMs = Date.now();
+
+    const { data: metaRow } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', 'state/metadata')
+      .maybeSingle();
+    const metaData: Record<string, any> =
+      metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+
+    const paused = Boolean(metaData.orTransferAutomationPaused);
+    orTransferAutomationPaused = paused;
+    const prevMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+    const prevKeys = Object.keys(prevMap);
+    const hooks = createSupabaseOrTransferClaimHooks();
+
+    const result = await notifyOrToRoomTransfers({
+      transfers,
+      notifiedKeys: prevKeys,
+      enabled,
+      paused,
+      claimKeyFn: hooks.claimKeyFn,
+      releaseKeyFn: hooks.releaseKeyFn,
+    });
+
+    if (result.processedTransfers.length > 0) {
+      if (Array.isArray(metaData.orToRoomTransfers)) {
+        cumulativeOrToRoomTransfers = metaData.orToRoomTransfers;
+      }
+      appendOrToRoomTransferLogs(result.processedTransfers, 'bridge');
+    }
+
+    const nextMap = pruneRollingDedupMap(prevMap, result.notifiedKeys, nowMs);
+    const changed = !arePayloadsEqual(prevKeys, Object.keys(nextMap)) || result.processedTransfers.length > 0;
+    let metadataUpdatedAt: string | null = null;
+    if (changed) {
+      const nowIso = new Date().toISOString();
+      const updatedMeta = {
+        ...metaData,
+        orTransferNotifiedAt: nextMap,
+        orToRoomTransfers: cumulativeOrToRoomTransfers,
+      };
+      orTransferNotifiedAt = nextMap;
+      const { data: upData } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
+        .select('updated_at');
+      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      metadataUpdatedAt = dbTs;
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = dbTs;
+      lastKnownDatabaseUpdatedAt = dbTs;
+      invalidateOccupancyResponseCache();
+    }
+
+    return res.json({
+      success: true,
+      enabled,
+      paused,
+      sentTransfers: result.sentCount,
+      suppressedTransfers: result.suppressedCount,
+      metadataUpdatedAt,
+    });
+  } catch (err: any) {
+    console.error('[OR Transfer WhatsApp] Error in /api/whatsapp/or-transfer-events:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to process OR transfer events' });
+  }
+});
+
+// Pause/Resume OR -> Room/ICU WhatsApp dispatch from the "OR to Room" UI tab
+app.post('/api/whatsapp/or-transfer-automation-pause', async (req, res) => {
+  try {
+    const nextPaused = Boolean(req.body?.paused);
+    const nowIso = new Date().toISOString();
+    let baseMeta: Record<string, any> =
+      inMemoryStateMap['state/metadata'] && typeof inMemoryStateMap['state/metadata'] === 'object'
+        ? { ...inMemoryStateMap['state/metadata'] }
+        : {};
+
+    if (supabaseAdmin && (!baseMeta || Object.keys(baseMeta).length === 0)) {
+      const { data: metaRow } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/metadata')
+        .maybeSingle();
+      if (metaRow?.data && typeof metaRow.data === 'object') {
+        baseMeta = { ...metaRow.data };
+      }
+    }
+
+    orTransferAutomationPaused = nextPaused;
+    const updatedMeta = {
+      ...baseMeta,
+      orTransferAutomationPaused: nextPaused,
+    };
+
+    if (supabaseAdmin) {
+      const { data: upData, error: upErr } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({
+          path: 'state/metadata',
+          data: updatedMeta,
+          updated_at: nowIso,
+        })
+        .select('updated_at');
+
+      if (upErr) {
+        return res.status(500).json({ success: false, error: upErr.message });
+      }
+      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      inMemoryStateMap['state/metadata'] = updatedMeta;
+      inMemoryNodeTimestamps['state/metadata'] = dbTs;
+      lastKnownDatabaseUpdatedAt = dbTs;
+    }
+
+    invalidateOccupancyResponseCache();
+    console.log(`[OR Transfer WhatsApp] Automation ${nextPaused ? 'PAUSED' : 'RESUMED'} via OR to Room tab.`);
+    return res.json({ success: true, paused: nextPaused });
+  } catch (err: any) {
+    console.error('[OR Transfer WhatsApp] Error toggling pause state:', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to toggle OR transfer pause state' });
   }
 });
 

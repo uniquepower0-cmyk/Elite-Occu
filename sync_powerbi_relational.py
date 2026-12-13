@@ -484,6 +484,299 @@ def dispatch_vip_sync_events_to_vercel(
                 log(f"[VIP Sync] Failing over to next configured node ({ordered_targets[idx + 1][0]})...", level="warning")
     return False
 
+
+# --- ROLLING 24-HOUR DEDUP & OR-TO-ROOM TRANSFER WHATSAPP DISPATCHER ---
+ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours
+OR_TRANSFER_WHATSAPP_ENABLED: Final[bool] = (
+    os.getenv("OR_TRANSFER_WHATSAPP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+_in_memory_or_sightings: dict[str, dict[str, Any]] = {}
+
+
+def prune_rolling_dedup_map(
+    raw_map: Any,
+    legacy_keys: Any = None,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> dict[str, int]:
+    """Merges a legacy key list with a timestamp map and prunes entries older than ttl_ms (24h)."""
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = cur_ms - max(0, int(ttl_ms))
+    result: dict[str, int] = {}
+
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            key = str(k or "").strip()
+            if not key:
+                continue
+            try:
+                ts = int(float(v))
+            except (TypeError, ValueError):
+                continue
+            if ts >= cutoff:
+                result[key] = ts
+
+    if isinstance(legacy_keys, list):
+        for raw_k in legacy_keys:
+            key = str(raw_k or "").strip()
+            if key and key not in result:
+                result[key] = cur_ms
+
+    return result
+
+
+def get_or_transfer_events_urls() -> list[str]:
+    """Returns ordered Primary + Mirror OR-to-Room transfer event endpoint URLs."""
+    explicit = os.getenv("OR_TRANSFER_EVENTS_URL", "").strip()
+    if explicit:
+        urls = [u.strip() for u in explicit.split(",") if u.strip()]
+        if urls:
+            return urls
+    return [f"{base}/api/whatsapp/or-transfer-events" for base in get_app_base_urls()]
+
+
+def is_or_or_recovery_bed(bed_str: str) -> bool:
+    """Returns True if a bed belongs to Operating Room or Recovery/PACU."""
+    if not bed_str:
+        return False
+    if is_operating_room_bed(bed_str):
+        return True
+    b_low = str(bed_str).strip().lower()
+    return any(kw in b_low for kw in ("recovery", "pacu", "إفاقة", "افاقة", "افاقه", "إفاقه"))
+
+
+def classify_or_destination_room(room_str: str) -> str:
+    """Classifies an inpatient room as 'ICU' or 'Ordinary Room'."""
+    r = str(room_str or "").strip().lower()
+    if any(kw in r for kw in ("icu", "ccu", "nicu", "picu", "sicu", "عناية", "عنايه", "حضانة", "حضانه")):
+        return "ICU"
+    return "Ordinary Room"
+
+
+def _prune_or_sightings(
+    raw_sightings: Any,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> dict[str, dict[str, Any]]:
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = cur_ms - max(0, int(ttl_ms))
+    pruned: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_sightings, dict):
+        for k, v in raw_sightings.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                seen_at = int(float(v.get("seenAt", 0)))
+            except (TypeError, ValueError):
+                seen_at = 0
+            if seen_at >= cutoff and str(v.get("name") or "").strip():
+                pruned[str(k)] = dict(v)
+    return pruned
+
+
+def detect_or_to_room_transfers(
+    records: list[Any],
+    prev_sightings: Any,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Read-only side-channel detector for patients moving from OR/Recovery to an Ordinary Room or ICU.
+
+    Does not mutate records, census, or cumulative_transfers.
+    """
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    sightings = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+
+    current_or_keys: set[str] = set()
+    current_or_names: list[str] = []
+    current_inpatient_by_key: dict[str, Any] = {}
+
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name:
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if not p_key or p_key == "name:":
+            continue
+
+        if is_or_or_recovery_bed(bed):
+            current_or_keys.add(p_key)
+            current_or_names.append(name)
+            existing_entry = sightings.get(p_key)
+            # Preserve the original OR room name if patient progressed OR -> Recovery
+            preserved_or_room = (
+                str(existing_entry.get("orRoom") or "").strip()
+                if isinstance(existing_entry, dict) and is_operating_room_bed(str(existing_entry.get("orRoom") or ""))
+                else bed
+            )
+            sightings[p_key] = {
+                "name": name,
+                "mrn": clean_m or str(getattr(rec, "mrn", "") or ""),
+                "orRoom": preserved_or_room or bed,
+                "seenAt": cur_ms,
+                "physician": str(getattr(rec, "physician", "") or "").strip(),
+                "contractor": str(getattr(rec, "contractor", "") or "").strip(),
+            }
+            continue
+
+        # Check if this row is a genuine inpatient Ordinary Room or ICU bed
+        b_low = bed.lower()
+        is_er = bool(RE_ER_ROOM.search(bed)) or b_low.startswith("er") or "طوارئ" in b_low
+        if (
+            is_procedure_or_temporary_room(bed)
+            or is_dialysis_room(bed)
+            or is_er
+            or is_companion_bed(bed)
+            or "323" in bed
+            or is_excluded_from_inpatient_census(
+                bed,
+                str(getattr(rec, "floor", "") or ""),
+                str(getattr(rec, "contractor", "") or ""),
+                str(getattr(rec, "financial_status", "") or ""),
+                name,
+            )
+        ):
+            continue
+
+        current_inpatient_by_key[p_key] = rec
+
+    transfers: list[dict[str, Any]] = []
+    keys_to_remove: list[str] = []
+
+    for s_key, s_info in list(sightings.items()):
+        s_name = str(s_info.get("name") or "").strip()
+        s_mrn = clean_mrn_str(s_info.get("mrn") or "")
+        if s_mrn.startswith("UNKNOWN-"):
+            s_mrn = ""
+
+        # Still occupying an OR or Recovery bed — wait until they leave OR/Recovery
+        still_in_or = (s_key in current_or_keys) or any(is_name_match(s_name, on) for on in current_or_names)
+        if still_in_or:
+            continue
+
+        matched_rec = current_inpatient_by_key.get(s_key)
+        if matched_rec is None and s_name:
+            for rec in current_inpatient_by_key.values():
+                rec_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or "")
+                if s_mrn and rec_m and s_mrn != rec_m:
+                    continue
+                if is_name_match(s_name, getattr(rec, "name", "")):
+                    matched_rec = rec
+                    break
+
+        if matched_rec is not None:
+            dest_room = clean_room_str(getattr(matched_rec, "bed", "") or "")
+            transfers.append({
+                "name": str(getattr(matched_rec, "name", "") or s_name).strip(),
+                "mrn": str(getattr(matched_rec, "clean_mrn", "") or getattr(matched_rec, "mrn", "") or s_mrn).strip(),
+                "fromRoom": str(s_info.get("orRoom") or "OR").strip(),
+                "toRoom": dest_room,
+                "roomType": classify_or_destination_room(dest_room),
+                "physician": str(getattr(matched_rec, "physician", "") or s_info.get("physician") or "").strip(),
+                "contractor": str(getattr(matched_rec, "contractor", "") or s_info.get("contractor") or "").strip(),
+            })
+            keys_to_remove.append(s_key)
+
+    for k in keys_to_remove:
+        sightings.pop(k, None)
+
+    return transfers, sightings
+
+
+def dispatch_or_transfer_events_to_vercel(
+    transfers: list[dict[str, Any]],
+    post_fn: Optional[Any] = None,
+    get_fn: Optional[Any] = None,
+) -> bool:
+    """Sends newly detected OR -> Ordinary Room / ICU transfers to exactly ONE healthy app node (non-fatal)."""
+    global _last_synced_meta_updated_at
+    if not transfers or not OR_TRANSFER_WHATSAPP_ENABLED:
+        return True
+    secret = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or SUPABASE_KEY or "").strip()
+    if not secret:
+        log("[OR Transfer Sync] Missing SUPABASE_KEY/SUPABASE_SERVICE_ROLE_KEY; skipping OR transfer dispatch.", level="warning")
+        return False
+
+    payload = {
+        "transfers": [
+            {
+                "name": str(t.get("name") or ""),
+                "mrn": str(t.get("mrn") or ""),
+                "fromRoom": str(t.get("fromRoom") or "OR"),
+                "toRoom": str(t.get("toRoom") or ""),
+                "roomType": str(t.get("roomType") or classify_or_destination_room(str(t.get("toRoom") or ""))),
+                "physician": str(t.get("physician") or ""),
+                "contractor": str(t.get("contractor") or ""),
+            }
+            for t in transfers
+            if isinstance(t, dict) and t.get("name") and t.get("toRoom")
+        ]
+    }
+    if not payload["transfers"]:
+        return True
+
+    candidate_urls = get_or_transfer_events_urls()
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    ts_sec = int(time.time())
+    signature = sign_vip_sync_events_payload(raw_body, ts_sec, secret)
+    headers = {
+        "Content-Type": "application/json",
+        "X-VIP-Alert-Timestamp": str(ts_sec),
+        "X-VIP-Alert-Signature": signature,
+    }
+
+    ordered_targets: list[tuple[str, str]] = []
+    if len(candidate_urls) > 1:
+        healthy_targets: list[tuple[str, str]] = []
+        fallback_targets: list[tuple[str, str]] = []
+        for endpoint_url in candidate_urls:
+            base = endpoint_url.split("/api/")[0] if "/api/" in endpoint_url else endpoint_url
+            ok, label = probe_app_node(base, get_fn=get_fn)
+            if ok:
+                healthy_targets.append((endpoint_url, label))
+            else:
+                fallback_targets.append((endpoint_url, label))
+        ordered_targets = healthy_targets + fallback_targets
+    else:
+        ordered_targets = [(candidate_urls[0], "primary")]
+
+    sender = post_fn or requests.post
+    for idx, (url, node_label) in enumerate(ordered_targets):
+        try:
+            res = sender(url, data=raw_body.encode("utf-8"), headers=headers, timeout=15)
+            status = getattr(res, "status_code", 0)
+            if status == 200:
+                body = res.json() if hasattr(res, "json") else {}
+                if isinstance(body, dict):
+                    sent_t = int(body.get("sentTransfers", 0))
+                    sup_t = int(body.get("suppressedTransfers", 0))
+                    meta_ts = str(body.get("metadataUpdatedAt") or "").strip()
+                    if meta_ts:
+                        _last_synced_meta_updated_at = meta_ts
+                    log(
+                        f"[OR Transfer Sync -> {node_label}] Dispatched {len(payload['transfers'])} transfer(s) to {url} "
+                        f"-> sent={sent_t}, suppressed={sup_t}"
+                    )
+                return True
+            log(
+                f"[OR Transfer Sync -> {node_label}] Relay HTTP {status} from {url}: {str(getattr(res, 'text', ''))[:200]}",
+                level="warning",
+            )
+            if idx + 1 < len(ordered_targets):
+                base = url.split("/api/")[0] if "/api/" in url else url
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, node_label)
+        except Exception as exc:
+            log(f"[OR Transfer Sync -> {node_label}] Non-fatal error dispatching OR transfer events to {url}: {exc}", level="warning")
+            if idx + 1 < len(ordered_targets):
+                base = url.split("/api/")[0] if "/api/" in url else url
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, node_label)
+    return False
+
 ARABIC_DIGITS_TRANS: Final = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 SPECIALTY_CANONICAL_MAP: Final[dict[str, str]] = {
@@ -1318,6 +1611,12 @@ def fetch_existing_supabase_state(
             "restored_hmis_overrides": [],
             "vip_discharge_notified": [],
             "vip_admission_notified": [],
+            "vip_discharge_notified_at": {},
+            "vip_admission_notified_at": {},
+            "or_transfer_notified_at": {},
+            "or_recent_sightings": {},
+            "or_transfer_automation_paused": False,
+            "or_to_room_transfers": [],
             "vip_discharge_automation_paused": False,
             "occupancy_index": [],
             "existing_metadata": {},
@@ -1434,15 +1733,32 @@ def fetch_existing_supabase_state(
         raw_restored_overrides = []
     restored_hmis_overrides = [ov for ov in raw_restored_overrides if isinstance(ov, dict)]
 
-    raw_vip_notified = meta.get("vipDischargeNotified") or []
-    if not isinstance(raw_vip_notified, list) or is_new_day or is_system_reset:
-        raw_vip_notified = []
-    vip_discharge_notified = [str(k) for k in raw_vip_notified if k]
-    raw_vip_adm_notified = meta.get("vipAdmissionNotified") or []
-    if not isinstance(raw_vip_adm_notified, list) or is_new_day or is_system_reset:
-        raw_vip_adm_notified = []
-    vip_admission_notified = [str(k) for k in raw_vip_adm_notified if k]
+    now_ms = int(time.time() * 1000)
+    if is_system_reset:
+        vip_discharge_notified_at: dict[str, int] = {}
+        vip_admission_notified_at: dict[str, int] = {}
+        or_transfer_notified_at: dict[str, int] = {}
+        or_recent_sightings: dict[str, dict[str, Any]] = {}
+    else:
+        # Preserve rolling 24h dedup maps across daily rollover (never wipe at midnight/11:59 PM)
+        vip_discharge_notified_at = prune_rolling_dedup_map(
+            meta.get("vipDischargeNotifiedAt"), meta.get("vipDischargeNotified"), now_ms=now_ms
+        )
+        vip_admission_notified_at = prune_rolling_dedup_map(
+            meta.get("vipAdmissionNotifiedAt"), meta.get("vipAdmissionNotified"), now_ms=now_ms
+        )
+        or_transfer_notified_at = prune_rolling_dedup_map(
+            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms
+        )
+        or_recent_sightings = _prune_or_sightings(meta.get("orRecentSightings"), now_ms=now_ms)
+    vip_discharge_notified = list(vip_discharge_notified_at.keys())
+    vip_admission_notified = list(vip_admission_notified_at.keys())
     vip_discharge_automation_paused = bool(meta.get("vipDischargeAutomationPaused", False))
+    or_transfer_automation_paused = bool(meta.get("orTransferAutomationPaused", False))
+    raw_or_to_room_transfers = meta.get("orToRoomTransfers") or []
+    if not isinstance(raw_or_to_room_transfers, list) or is_new_day or is_system_reset:
+        raw_or_to_room_transfers = []
+    or_to_room_transfers = [t for t in raw_or_to_room_transfers if isinstance(t, dict)]
 
     return {
         "fetch_ok": True,
@@ -1462,6 +1778,12 @@ def fetch_existing_supabase_state(
         "restored_hmis_overrides": restored_hmis_overrides,
         "vip_discharge_notified": vip_discharge_notified,
         "vip_admission_notified": vip_admission_notified,
+        "vip_discharge_notified_at": vip_discharge_notified_at,
+        "vip_admission_notified_at": vip_admission_notified_at,
+        "or_transfer_notified_at": or_transfer_notified_at,
+        "or_recent_sightings": or_recent_sightings,
+        "or_transfer_automation_paused": or_transfer_automation_paused,
+        "or_to_room_transfers": or_to_room_transfers,
         "vip_discharge_automation_paused": vip_discharge_automation_paused,
         "occupancy_index": state_map.get("history/occupancy_index") or [],
         "existing_metadata": meta,
@@ -2458,6 +2780,21 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     dry_run=HMIS_PENDING_DRY_RUN,
                 )
 
+            # 2c. Non-fatal OR -> Ordinary Room / ICU transfer side-channel detection (does not alter census or transfers)
+            or_transfer_candidates: list[dict[str, Any]] = []
+            updated_or_sightings: dict[str, dict[str, Any]] = {}
+            try:
+                merged_or_sightings = dict(existing.get("or_recent_sightings") or {})
+                merged_or_sightings.update(_in_memory_or_sightings)
+                or_transfer_candidates, updated_or_sightings = detect_or_to_room_transfers(
+                    records=records,
+                    prev_sightings=merged_or_sightings,
+                )
+                _in_memory_or_sightings.clear()
+                _in_memory_or_sightings.update(updated_or_sightings)
+            except Exception as or_det_err:
+                log(f"[OR Transfer Sync] Non-fatal error detecting OR-to-room transfers: {or_det_err}", level="warning")
+
             # 3. Partition Data Streams (Admissions, Debts, Dialysis, Entries, Medical Plans, Companion, LOS)
             rpc_payload: list[dict[str, Any]] = []
             active_records: list[NormalizedPatientRecord] = []
@@ -3303,8 +3640,14 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                         "lastActiveDate": cairo_date_str,
                         "manuallyDischargedNames": manual_names,
                         "restoredHmisOverrides": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else restored_hmis_overrides,
-                        "vipDischargeNotified": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else (existing.get("vip_discharge_notified") or []),
-                        "vipAdmissionNotified": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else (existing.get("vip_admission_notified") or []),
+                        "vipDischargeNotified": [] if existing.get("is_system_reset") else (existing.get("vip_discharge_notified") or []),
+                        "vipAdmissionNotified": [] if existing.get("is_system_reset") else (existing.get("vip_admission_notified") or []),
+                        "vipDischargeNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("vip_discharge_notified_at") or {}),
+                        "vipAdmissionNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("vip_admission_notified_at") or {}),
+                        "orTransferNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("or_transfer_notified_at") or {}),
+                        "orRecentSightings": {} if existing.get("is_system_reset") else updated_or_sightings,
+                        "orTransferAutomationPaused": bool(existing.get("or_transfer_automation_paused", False)),
+                        "orToRoomTransfers": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else (existing.get("or_to_room_transfers") or []),
                         "vipDischargeAutomationPaused": bool(existing.get("vip_discharge_automation_paused", False)),
                         "counts": {
                             "occupiedBeds": occupied_beds_count,
@@ -3370,6 +3713,15 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                         discharges=powerbi_vip_discharge_candidates,
                         admissions=powerbi_vip_admission_candidates,
                     )
+                if (
+                    OR_TRANSFER_WHATSAPP_ENABLED
+                    and or_transfer_candidates
+                    and not existing.get("is_system_reset")
+                ):
+                    try:
+                        dispatch_or_transfer_events_to_vercel(transfers=or_transfer_candidates)
+                    except Exception as or_disp_err:
+                        log(f"[OR Transfer Sync] Non-fatal dispatch error: {or_disp_err}", level="warning")
                 return True
             else:
                 log(f"Supabase RTDB upsert failed with status {sb_response.status_code}: {sb_response.text}", level="warning")
