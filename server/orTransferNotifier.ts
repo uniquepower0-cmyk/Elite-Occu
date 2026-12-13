@@ -2,9 +2,7 @@ import { cleanContractorForDisplay } from './contractorOfficers.js';
 import {
   cleanRoomStr,
   isCompanionBed,
-  isDialysisRoom,
   isOperatingRoom,
-  isProcedureOrTemporaryRoom,
 } from './nameUtils.js';
 import { greenApiService } from './services/greenApiService.js';
 import {
@@ -85,6 +83,7 @@ export function isOrOrRecoveryBed(bed?: string | null): boolean {
   if (isOperatingRoom(raw)) return true;
   const low = raw.toLowerCase();
   return (
+    low.includes('operation room') ||
     low.includes('recovery') ||
     low.includes('pacu') ||
     low.includes('إفاقة') ||
@@ -384,11 +383,6 @@ function parseRawRowForOrDetection(row: any): ParsedRawRow | null {
   return { name, mrn: cleanMrn || mrn, cleanMrn, bed, physician, contractor };
 }
 
-function isExcludedErBed(bed: string): boolean {
-  const low = bed.trim().toLowerCase();
-  return /\ber\b/i.test(bed) || low.startsWith('er') || low.includes('طوارئ');
-}
-
 /**
  * Pure TypeScript port of the BI bridge's `detect_or_to_room_transfers`.
  * Scans ALL raw rows (before inpatient deduplication) so simultaneous OR + reserved room
@@ -432,13 +426,9 @@ export function detectOrToRoomTransfersFromRows(
       continue;
     }
 
-    if (
-      isProcedureOrTemporaryRoom(rec.bed) ||
-      isDialysisRoom(rec.bed) ||
-      isExcludedErBed(rec.bed) ||
-      isCompanionBed(rec.bed) ||
-      rec.bed.includes('323')
-    ) {
+    // Any non-OR/Recovery, non-companion room is a valid post-OR destination
+    // (Ordinary Rooms, ICU/SICU/CCU/PICU/NICU, Day Case, Room 323, ER, Well-Baby, etc.)
+    if (isCompanionBed(rec.bed)) {
       continue;
     }
 
@@ -520,8 +510,7 @@ export async function notifyOrToRoomTransfers(
     if (!name || !toRoom) continue;
 
     if (isCompanionBed(toRoom)) continue;
-    if (toRoom.includes('323')) continue;
-    if (isProcedureOrTemporaryRoom(toRoom)) continue;
+    if (isOrOrRecoveryBed(toRoom)) continue;
 
     const keys = buildOrTransferDedupKeys(t);
     if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;

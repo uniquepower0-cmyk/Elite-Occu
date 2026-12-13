@@ -158,6 +158,38 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
         self.assertEqual(c2[0]["fromRoom"], "OR-3")
         self.assertEqual(c2[0]["toRoom"], "401")
 
+    def test_or_to_any_non_or_room_including_sicu_daycase_323_and_er(self):
+        t0 = 1_765_670_000_000
+        _, sightings = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Patient DayCase", "OR-1", "4001"),
+                make_rec("Patient 323", "OR-2", "4002"),
+                make_rec("Patient SICU", "OR-3", "4003"),
+                make_rec("Patient ER", "OR-4", "4004"),
+                make_rec("Patient StillOR", "OR-5", "4005"),
+            ],
+            prev_sightings={},
+            now_ms=t0,
+        )
+        transfers, _ = bridge.detect_or_to_room_transfers(
+            records=[
+                make_rec("Patient DayCase", "Day Case 1", "4001"),
+                make_rec("Patient 323", "323", "4002"),
+                make_rec("Patient SICU", "SICU 2", "4003"),
+                make_rec("Patient ER", "ER 2", "4004"),
+                make_rec("Patient StillOR", "OR-6", "4005"),
+            ],
+            prev_sightings=sightings,
+            now_ms=t0 + 60_000,
+        )
+        by_mrn = {t["mrn"]: t for t in transfers}
+        self.assertEqual(set(by_mrn.keys()), {"4001", "4002", "4003", "4004"})
+        self.assertEqual(by_mrn["4001"]["toRoom"], "Day Case 1")
+        self.assertEqual(by_mrn["4002"]["toRoom"], "323")
+        self.assertEqual(by_mrn["4003"]["toRoom"], "SICU 2")
+        self.assertEqual(by_mrn["4003"]["roomType"], "ICU")
+        self.assertEqual(by_mrn["4004"]["toRoom"], "ER 2")
+
     def test_dispatch_or_transfer_events_hmac_and_non_fatal(self):
         captured = {}
 

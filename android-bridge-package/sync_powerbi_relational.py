@@ -542,7 +542,7 @@ def is_or_or_recovery_bed(bed_str: str) -> bool:
     if is_operating_room_bed(bed_str):
         return True
     b_low = str(bed_str).strip().lower()
-    return any(kw in b_low for kw in ("recovery", "pacu", "إفاقة", "افاقة", "افاقه", "إفاقه"))
+    return any(kw in b_low for kw in ("operation room", "recovery", "pacu", "إفاقة", "افاقة", "افاقه", "إفاقه"))
 
 
 def classify_or_destination_room(room_str: str) -> str:
@@ -624,23 +624,9 @@ def detect_or_to_room_transfers(
             }
             continue
 
-        # Check if this row is a genuine inpatient Ordinary Room or ICU bed
-        b_low = bed.lower()
-        is_er = bool(RE_ER_ROOM.search(bed)) or b_low.startswith("er") or "طوارئ" in b_low
-        if (
-            is_procedure_or_temporary_room(bed)
-            or is_dialysis_room(bed)
-            or is_er
-            or is_companion_bed(bed)
-            or "323" in bed
-            or is_excluded_from_inpatient_census(
-                bed,
-                str(getattr(rec, "floor", "") or ""),
-                str(getattr(rec, "contractor", "") or ""),
-                str(getattr(rec, "financial_status", "") or ""),
-                name,
-            )
-        ):
+        # Any non-OR/Recovery, non-companion room is a valid post-OR destination
+        # (Ordinary Rooms, ICU/SICU/CCU/PICU/NICU, Day Case, Room 323, ER, Well-Baby, etc.)
+        if is_companion_bed(bed):
             continue
 
         current_inpatient_by_key[p_key] = rec

@@ -216,6 +216,40 @@ describe('OR to Room Transfer Notifier', () => {
     });
   });
 
+  it('triggers for OR -> any non-OR room (SICU, Day Case, Room 323, ER) while skipping OR-to-OR and companions', () => {
+    const t0 = 1_765_670_000_000;
+    const c1 = detectOrToRoomTransfersFromRows(
+      [
+        { 'Unnamed: 1': 'OR-1', 'Unnamed: 2': '4001', 'Unnamed: 3': 'Patient DayCase' },
+        { 'Unnamed: 1': 'OR-2', 'Unnamed: 2': '4002', 'Unnamed: 3': 'Patient 323' },
+        { 'Unnamed: 1': 'OR-3', 'Unnamed: 2': '4003', 'Unnamed: 3': 'Patient SICU' },
+        { 'Unnamed: 1': 'OR-4', 'Unnamed: 2': '4004', 'Unnamed: 3': 'Patient ER' },
+        { 'Unnamed: 1': 'OR-5', 'Unnamed: 2': '4005', 'Unnamed: 3': 'Patient StillOR' },
+      ],
+      {},
+      t0,
+    );
+
+    const c2 = detectOrToRoomTransfersFromRows(
+      [
+        { 'Unnamed: 1': 'Day Case 1', 'Unnamed: 2': '4001', 'Unnamed: 3': 'Patient DayCase' },
+        { 'Unnamed: 1': '323', 'Unnamed: 2': '4002', 'Unnamed: 3': 'Patient 323' },
+        { 'Unnamed: 1': 'SICU 2', 'Unnamed: 2': '4003', 'Unnamed: 3': 'Patient SICU' },
+        { 'Unnamed: 1': 'ER 2', 'Unnamed: 2': '4004', 'Unnamed: 3': 'Patient ER' },
+        { 'Unnamed: 1': 'OR-6', 'Unnamed: 2': '4005', 'Unnamed: 3': 'Patient StillOR' },
+      ],
+      c1.updatedSightings,
+      t0 + 60_000,
+    );
+
+    expect(c2.transfers).toHaveLength(4);
+    expect(c2.transfers.find((t) => t.mrn === '4001')?.toRoom).toBe('DAY CASE 1');
+    expect(c2.transfers.find((t) => t.mrn === '4002')?.toRoom).toBe('323');
+    expect(c2.transfers.find((t) => t.mrn === '4003')).toMatchObject({ toRoom: 'SICU 2', roomType: 'ICU' });
+    expect(c2.transfers.find((t) => t.mrn === '4004')?.toRoom).toBe('ER 2');
+    expect(c2.transfers.find((t) => t.mrn === '4005')).toBeUndefined();
+  });
+
   it('generates a refined OR to Room Excel sheet with #DDEBF7 header and zero separator rows', async () => {
     const wb = await generateFormattedOrToRoomExcel([
       {
