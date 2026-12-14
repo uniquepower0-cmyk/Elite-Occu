@@ -13,6 +13,7 @@ import {
   ROLLING_VIP_DEDUP_TTL_MS,
 } from './vipDischargeNotifier.js';
 
+export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
 export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = ROLLING_VIP_DEDUP_TTL_MS; // 24 hours
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
@@ -393,11 +394,32 @@ export function detectOrToRoomTransfersFromRows(
   prevSightings: unknown,
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+  prevRows?: any[],
 ): {
   transfers: OrTransferCandidate[];
   updatedSightings: Record<string, OrSightingEntry>;
 } {
   const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+
+  // Seed OR/Recovery sightings from previous snapshot first so any transition
+  // that occurred between syncs is still caught cleanly.
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRowForOrDetection(rawPrev);
+    if (!rec || !isOrOrRecoveryBed(rec.bed)) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+    if (!sightings[pKey]) {
+      sightings[pKey] = {
+        name: rec.name,
+        mrn: rec.cleanMrn || rec.mrn,
+        orRoom: rec.bed,
+        seenAt: nowMs,
+        physician: rec.physician,
+        contractor: rec.contractor,
+      };
+    }
+  }
   const currentOrKeys = new Set<string>();
   const currentOrNormNames = new Set<string>();
   const currentInpatientByKey = new Map<string, ParsedRawRow>();

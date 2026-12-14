@@ -246,6 +246,40 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
         self.assertTrue(filecmp.cmp(main_script, android_script, shallow=False))
         self.assertTrue(filecmp.cmp(main_script, bridge_script, shallow=False))
 
+    def test_apply_remote_bridge_update_verifies_sha_syntax_and_creates_backup(self):
+        import hashlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = os.path.join(tmpdir, "sync_powerbi_relational.py")
+            original = "# original\n" + ("x = 1\n" * 200)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(original)
+
+            valid_new = "# updated\n" + ("def fetch_powerbi_and_sync():\n    return True\n" * 40)
+            valid_sha = hashlib.sha256(valid_new.encode("utf-8")).hexdigest()
+
+            # 1. Wrong SHA-256 rejected
+            ok, msg = bridge.apply_remote_bridge_update(valid_new, "0" * 64, target_path=target)
+            self.assertFalse(ok)
+            self.assertIn("sha256_mismatch", msg)
+
+            # 2. Invalid Python syntax rejected
+            bad_py = "def broken(:\n" + ("pass\n" * 300)
+            bad_sha = hashlib.sha256(bad_py.encode("utf-8")).hexdigest()
+            ok, msg = bridge.apply_remote_bridge_update(bad_py, bad_sha, target_path=target)
+            self.assertFalse(ok)
+            self.assertIn("syntax_error", msg)
+
+            # 3. Valid update swaps atomically and saves .bak
+            ok, sha = bridge.apply_remote_bridge_update(valid_new, valid_sha, target_path=target)
+            self.assertTrue(ok)
+            self.assertEqual(sha, valid_sha)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), valid_new)
+            with open(target + ".bak", "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), original)
+
 
 if __name__ == "__main__":
     unittest.main()

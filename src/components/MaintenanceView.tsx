@@ -17,6 +17,7 @@ import {
  Laptop,
  Monitor,
  Smartphone,
+ Upload,
 } from 'lucide-react';
 
 interface SyncLogEntry {
@@ -55,6 +56,17 @@ interface RunnerInfo {
  lastError: string | null;
  nextRunEta: string | null;
  pendingDischarge: PendingDischargeStats;
+ scriptSha256?: string | null;
+ lastUpdateStatus?: string | null;
+}
+
+interface BridgeReleaseMeta {
+ releaseId: number;
+ sha256: string;
+ sizeBytes: number;
+ notes: string;
+ publishedAt: string;
+ publishedBy: string;
 }
 
 interface MaintenanceStatusResponse {
@@ -101,6 +113,27 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  const [logFilter, setLogFilter] = useState<'all' | 'info' | 'warning' | 'error'>('all');
  const [copiedLogs, setCopiedLogs] = useState<boolean>(false);
  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+ const [bridgeRelease, setBridgeRelease] = useState<BridgeReleaseMeta | null>(null);
+ const [otaFileName, setOtaFileName] = useState<string>('');
+ const [otaScriptText, setOtaScriptText] = useState<string>('');
+ const [otaNotes, setOtaNotes] = useState<string>('');
+ const [otaPushing, setOtaPushing] = useState<boolean>(false);
+ const [otaMessage, setOtaMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+ const fetchBridgeRelease = useCallback(async () => {
+  try {
+   const res = await fetch('/api/admin/bridge-release', {
+    headers: { 'x-user-email': userEmail },
+   });
+   if (!res.ok) return;
+   const json = await res.json();
+   if (json?.success) {
+    setBridgeRelease(json.release || null);
+   }
+  } catch {
+   // Non-fatal
+  }
+ }, [userEmail]);
 
  const fetchStatus = useCallback(async () => {
  try {
@@ -122,13 +155,67 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
 
  useEffect(() => {
  fetchStatus();
+ fetchBridgeRelease();
  const timer = setInterval(() => {
  if (!document.hidden) {
  fetchStatus();
  }
  }, 60000);
  return () => clearInterval(timer);
- }, [fetchStatus]);
+ }, [fetchStatus, fetchBridgeRelease]);
+
+ const handleOtaFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  setOtaFileName(file.name);
+  setOtaMessage(null);
+  try {
+   const text = await file.text();
+   setOtaScriptText(text);
+  } catch {
+   setOtaMessage({ type: 'err', text: 'Failed to read selected .py file.' });
+  }
+ };
+
+ const handlePushBridgeRelease = async () => {
+  if (!otaScriptText) {
+   setOtaMessage({ type: 'err', text: 'Please select sync_powerbi_relational.py first.' });
+   return;
+  }
+  setOtaPushing(true);
+  setOtaMessage(null);
+  try {
+   const res = await fetch('/api/admin/bridge-release', {
+    method: 'POST',
+    headers: {
+     'Content-Type': 'application/json',
+     'x-user-email': userEmail,
+    },
+    body: JSON.stringify({
+     scriptContent: otaScriptText,
+     notes: otaNotes,
+     email: userEmail,
+    }),
+   });
+   const json = await res.json();
+   if (!res.ok || !json?.success) {
+    throw new Error(json?.error || `Upload failed (HTTP ${res.status})`);
+   }
+   setBridgeRelease(json.release);
+   setOtaNotes('');
+   setOtaScriptText('');
+   setOtaFileName('');
+   setOtaMessage({
+    type: 'ok',
+    text: `Published release #${json.release.releaseId} (SHA-256: ${String(json.release.sha256).slice(0, 12)}). Android runner will self-update on its next poll.`,
+   });
+   await fetchStatus();
+  } catch (err: any) {
+   setOtaMessage({ type: 'err', text: err?.message || 'Failed to publish bridge script.' });
+  } finally {
+   setOtaPushing(false);
+  }
+ };
 
  const sendControlAction = async (action: 'run-now' | 'restart' | 'pause' | 'resume') => {
  setActionLoading(action);
@@ -473,6 +560,78 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  ))
  )}
  </div>
+ </div>
+
+ {/* Remote Android Bridge OTA Update */}
+ <div className="bg-white dark:bg-[#0F241E] border border-slate-200 dark:border-[#1E3B33] rounded-xl p-5 space-y-4">
+  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+   <div className="flex items-center gap-2.5">
+    <Smartphone className="w-4 h-4 text-slate-700 dark:text-[#C8DCD5]" />
+    <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#EAF3F0]">
+     Remote Android Bridge Update (OTA)
+    </h3>
+   </div>
+   {bridgeRelease ? (
+    <span className="text-[12px] font-mono text-slate-600 dark:text-[#9FB3AC]">
+     Published SHA: {bridgeRelease.sha256.slice(0, 12)} · {formatRelativeTime(bridgeRelease.publishedAt)}
+    </span>
+   ) : (
+    <span className="text-[12px] text-slate-500 dark:text-[#9FB3AC]">No OTA release published yet</span>
+   )}
+  </div>
+
+  <p className="text-[12.5px] text-slate-600 dark:text-[#9FB3AC]">
+   Upload an updated <code className="font-mono">sync_powerbi_relational.py</code> to push it to the on-premise Android runner. The runner verifies SHA-256 and Python syntax, backs up <code className="font-mono">.bak</code>, swaps atomically, and auto-rolls back if startup fails.
+  </p>
+
+  {bridgeRelease?.notes && (
+   <div className="text-[12.5px] px-3 py-2 rounded-md bg-slate-50 dark:bg-[#0B1B16] border border-slate-200 dark:border-[#1E3B33] text-slate-700 dark:text-[#C8DCD5]">
+    <span className="font-medium">Last release notes:</span> {bridgeRelease.notes}
+   </div>
+  )}
+
+  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+   <label className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-md border border-slate-300 dark:border-[#265D4E] bg-slate-50 dark:bg-[#0B1B16] text-[13px] font-medium text-slate-800 dark:text-[#EAF3F0] cursor-pointer hover:bg-slate-100 dark:hover:bg-[#132C25] transition">
+    <Upload className="w-3.5 h-3.5" />
+    <span>{otaFileName || 'Choose sync_powerbi_relational.py'}</span>
+    <input
+     type="file"
+     accept=".py,text/x-python"
+     onChange={handleOtaFileSelected}
+     className="hidden"
+    />
+   </label>
+
+   <input
+    type="text"
+    value={otaNotes}
+    onChange={(e) => setOtaNotes(e.target.value)}
+    placeholder="Optional release notes (e.g. OR-to-Room & rollover fix)"
+    className="flex-1 px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0] placeholder-slate-400 focus:outline-none focus:ring-1 focus:ring-slate-400"
+   />
+
+   <button
+    type="button"
+    onClick={handlePushBridgeRelease}
+    disabled={otaPushing || !otaScriptText}
+    className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md text-[13px] font-medium bg-slate-900 hover:bg-slate-800 dark:bg-[#194035] dark:hover:bg-[#1F4E41] text-white border border-slate-900 dark:border-[#265D4E] transition disabled:opacity-50"
+   >
+    <Upload className="w-3.5 h-3.5" />
+    {otaPushing ? 'Publishing...' : 'Push Update to Android'}
+   </button>
+  </div>
+
+  {otaMessage && (
+   <div
+    className={`text-[12.5px] px-3 py-2 rounded-md border ${
+     otaMessage.type === 'ok'
+      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/60'
+      : 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-200 dark:border-rose-800/60'
+    }`}
+   >
+    {otaMessage.text}
+   </div>
+  )}
  </div>
  </section>
  );

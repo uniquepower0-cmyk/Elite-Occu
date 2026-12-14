@@ -6352,12 +6352,117 @@ def publish_standalone_heartbeat() -> None:
         pass
 
 
+def _compute_file_sha256(file_path: str) -> str:
+    try:
+        with open(file_path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except Exception:
+        return ""
+
+
+_LOCAL_SCRIPT_PATH: Final[str] = os.path.abspath(__file__)
+_LOCAL_SCRIPT_SHA256: str = _compute_file_sha256(_LOCAL_SCRIPT_PATH)
+_last_attempted_release_id: int = 0
+OTA_RESTART_EXIT_CODE: Final[int] = 42
+
+
+def apply_remote_bridge_update(
+    script_content: str,
+    expected_sha256: str,
+    target_path: Optional[str] = None,
+) -> tuple[bool, str]:
+    """Safely verifies SHA-256 + Python syntax, backs up .bak, and atomically replaces the bridge script."""
+    dest = os.path.abspath(target_path or _LOCAL_SCRIPT_PATH)
+    if not isinstance(script_content, str) or len(script_content) < 1000:
+        return False, "script_too_short"
+
+    actual_sha = hashlib.sha256(script_content.encode("utf-8")).hexdigest()
+    if expected_sha256 and actual_sha.lower() != str(expected_sha256).strip().lower():
+        return False, f"sha256_mismatch (expected={expected_sha256[:12]}, actual={actual_sha[:12]})"
+
+    try:
+        compile(script_content, dest, "exec")
+    except SyntaxError as syn_err:
+        return False, f"syntax_error: {syn_err}"
+
+    bak_path = f"{dest}.bak"
+    tmp_path = f"{dest}.new"
+    try:
+        if os.path.exists(dest):
+            with open(dest, "rb") as src_f, open(bak_path, "wb") as bak_f:
+                bak_f.write(src_f.read())
+        with open(tmp_path, "wb") as tmp_f:
+            tmp_f.write(script_content.encode("utf-8"))
+        os.replace(tmp_path, dest)
+        return True, actual_sha
+    except Exception as io_err:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+        return False, f"io_error: {io_err}"
+
+
+def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
+    """Checks settings/sync_control for a newer bridgeReleaseId and performs verified OTA self-update."""
+    global _last_attempted_release_id
+    release_id = int(ctrl.get("bridgeReleaseId") or 0)
+    target_sha = str(ctrl.get("bridgeReleaseSha256") or "").strip().lower()
+    if release_id <= 0 or not target_sha:
+        return
+    if target_sha == _LOCAL_SCRIPT_SHA256.lower():
+        _runner_state["scriptSha256"] = _LOCAL_SCRIPT_SHA256
+        _runner_state["lastUpdateStatus"] = "up_to_date"
+        return
+    if release_id <= _last_attempted_release_id:
+        return
+
+    _last_attempted_release_id = release_id
+    log(f"[Bridge OTA] New release #{release_id} detected (sha256={target_sha[:12]}). Downloading from Supabase...")
+    try:
+        session = get_supabase_session()
+        res = session.get(
+            f"{SUPABASE_REST_URL}?path=eq.settings/bridge_release&select=data",
+            timeout=25,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if res.status_code != 200 or not res.json():
+            log(f"[Bridge OTA] Failed to fetch settings/bridge_release (HTTP {res.status_code}).", level="warning")
+            _runner_state["lastUpdateStatus"] = f"fetch_failed_{res.status_code}"
+            return
+        rel = res.json()[0].get("data") or {}
+        script_content = rel.get("scriptContent")
+        ok, detail = apply_remote_bridge_update(
+            script_content=str(script_content or ""),
+            expected_sha256=target_sha,
+            target_path=_LOCAL_SCRIPT_PATH,
+        )
+        if not ok:
+            log(f"[Bridge OTA] Rejected update #{release_id}: {detail}", level="error")
+            _runner_state["lastUpdateStatus"] = f"rejected:{detail[:40]}"
+            publish_standalone_heartbeat()
+            return
+
+        log(f"[Bridge OTA] Verified & installed release #{release_id} ({detail[:12]}). Exiting with code {OTA_RESTART_EXIT_CODE} for watchdog restart...")
+        _runner_state["scriptSha256"] = detail
+        _runner_state["lastUpdateStatus"] = f"restarting_{release_id}"
+        publish_standalone_heartbeat()
+        sys.exit(OTA_RESTART_EXIT_CODE)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"[Bridge OTA] Non-fatal OTA error: {exc}", level="warning")
+        _runner_state["lastUpdateStatus"] = "error"
+
+
 def poll_standalone_control(init_only: bool = False) -> None:
-    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart commands."""
+    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart / OTA Update commands."""
     global _last_seen_run_now_id, _last_seen_restart_id, _is_paused
     if not SUPABASE_KEY:
         return
     try:
+        _runner_state["scriptSha256"] = _LOCAL_SCRIPT_SHA256
         session = get_supabase_session()
         res = session.get(
             f"{SUPABASE_REST_URL}?path=eq.settings/sync_control&select=data",
@@ -6375,7 +6480,10 @@ def poll_standalone_control(init_only: bool = False) -> None:
             _last_seen_run_now_id = run_now_id
             _last_seen_restart_id = restart_id
             _is_paused = paused_flag
+            check_and_apply_bridge_ota(ctrl)
             return
+
+        check_and_apply_bridge_ota(ctrl)
 
         if paused_flag != _is_paused:
             _is_paused = paused_flag

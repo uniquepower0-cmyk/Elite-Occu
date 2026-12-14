@@ -110,7 +110,9 @@ import {
   isPrimaryNodeHealthy,
   pruneRollingDedupMap,
 } from './server/vipDischargeNotifier.js';
+import nodeCrypto from 'crypto';
 import {
+  OR_TRANSFER_MONITOR_PATH,
   notifyOrToRoomTransfers,
   isOrTransferWhatsappEnabled,
   buildOrTransferDedupKeys,
@@ -9337,8 +9339,9 @@ app.get('/api/occupancy/data', async (req, res) => {
     console.warn('[VIP WhatsApp] Non-fatal reconciliation warning in GET /api/occupancy/data:', vipReconcileErr);
   }
 
-  // Vercel-side OR -> Room/ICU transfer reconciliation (automated sync/hydration only; 0 DB calls when unchanged)
+  // Hydrate dedicated state/or_transfer_monitor & run Vercel-side OR -> Room/ICU reconciliation
   try {
+    await ensureOrTransferMonitorLoaded();
     await reconcileAppStateOrTransfersIfChanged('occupancy_data_refresh');
   } catch (orReconcileErr) {
     console.warn('[OR Transfer WhatsApp] Non-fatal reconciliation warning in GET /api/occupancy/data:', orReconcileErr);
@@ -10751,6 +10754,47 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
   return { claimKeyFn, releaseKeyFn };
 }
 
+async function ensureOrTransferMonitorLoaded(): Promise<Record<string, any>> {
+  const nowMs = Date.now();
+  if (!supabaseAdmin) {
+    return {
+      dayKey: getCairoDateTime().dateStr,
+      orRecentSightings: pruneOrSightings(orRecentSightings, nowMs),
+      orTransferNotifiedAt: pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs),
+      orToRoomTransfers: cumulativeOrToRoomTransfers || [],
+      orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
+    };
+  }
+  try {
+    const { data: row } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', OR_TRANSFER_MONITOR_PATH)
+      .maybeSingle();
+    if (row?.data && typeof row.data === 'object') {
+      const d = row.data as Record<string, any>;
+      orRecentSightings = pruneOrSightings(d.orRecentSightings, nowMs);
+      orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs);
+      if (typeof d.orTransferAutomationPaused === 'boolean') {
+        orTransferAutomationPaused = d.orTransferAutomationPaused;
+      }
+      if (Array.isArray(d.orToRoomTransfers)) {
+        cumulativeOrToRoomTransfers = d.orToRoomTransfers;
+      }
+      return d;
+    }
+  } catch (err: any) {
+    console.warn('[OR Transfer Monitor] Non-fatal read warning:', err?.message || err);
+  }
+  return {
+    dayKey: getCairoDateTime().dateStr,
+    orRecentSightings: pruneOrSightings(orRecentSightings, nowMs),
+    orTransferNotifiedAt: pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs),
+    orToRoomTransfers: cumulativeOrToRoomTransfers || [],
+    orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
+  };
+}
+
 function createSupabaseOrTransferClaimHooks() {
   const claimKeyFn = async (keys: string[]): Promise<boolean> => {
     const cleanKeys = (keys || []).map((k) => String(k || '').trim()).filter(Boolean);
@@ -10767,14 +10811,8 @@ function createSupabaseOrTransferClaimHooks() {
       return true;
     }
     try {
-      const { data: metaRow } = await supabaseAdmin
-        .from('rtdb_nodes')
-        .select('data')
-        .eq('path', 'state/metadata')
-        .maybeSingle();
-      const metaData: Record<string, any> =
-        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
-      const existingMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+      const monitorData = await ensureOrTransferMonitorLoaded();
+      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
       if (cleanKeys.some((k) => k in existingMap)) {
         orTransferNotifiedAt = existingMap;
         return false;
@@ -10782,20 +10820,19 @@ function createSupabaseOrTransferClaimHooks() {
       const nextMap: Record<string, number> = { ...existingMap };
       for (const k of cleanKeys) nextMap[k] = nowMs;
       const nowIso = new Date().toISOString();
-      const updatedMeta = { ...metaData, orTransferNotifiedAt: nextMap };
-      const { data: upData, error } = await supabaseAdmin
+      const updatedMonitor = {
+        ...monitorData,
+        dayKey: getCairoDateTime().dateStr,
+        orTransferNotifiedAt: nextMap,
+      };
+      const { error } = await supabaseAdmin
         .from('rtdb_nodes')
-        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
-        .select('updated_at');
+        .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
       if (error) {
         console.warn('[OR Transfer Claim] Supabase upsert error:', error.message);
         return false;
       }
-      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       orTransferNotifiedAt = nextMap;
-      inMemoryStateMap['state/metadata'] = updatedMeta;
-      inMemoryNodeTimestamps['state/metadata'] = dbTs;
-      lastKnownDatabaseUpdatedAt = dbTs;
       return true;
     } catch (err: any) {
       console.warn(`[OR Transfer Claim] Exception claiming ${cleanKeys[0]}:`, err?.message || err);
@@ -10812,24 +10849,20 @@ function createSupabaseOrTransferClaimHooks() {
     orTransferNotifiedAt = localMap;
     if (!supabaseAdmin) return;
     try {
-      const { data: metaRow } = await supabaseAdmin
-        .from('rtdb_nodes')
-        .select('data')
-        .eq('path', 'state/metadata')
-        .maybeSingle();
-      const metaData: Record<string, any> =
-        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
-      const existingMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+      const monitorData = await ensureOrTransferMonitorLoaded();
+      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
       if (!cleanKeys.some((k) => k in existingMap)) return;
       for (const k of cleanKeys) delete existingMap[k];
       const nowIso = new Date().toISOString();
-      const updatedMeta = { ...metaData, orTransferNotifiedAt: existingMap };
+      const updatedMonitor = {
+        ...monitorData,
+        dayKey: getCairoDateTime().dateStr,
+        orTransferNotifiedAt: existingMap,
+      };
       await supabaseAdmin
         .from('rtdb_nodes')
-        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso });
+        .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
       orTransferNotifiedAt = existingMap;
-      inMemoryStateMap['state/metadata'] = updatedMeta;
-      inMemoryNodeTimestamps['state/metadata'] = nowIso;
     } catch (err: any) {
       console.warn(`[OR Transfer Claim] Non-fatal error releasing ${cleanKeys[0]}:`, err?.message || err);
     }
@@ -10911,11 +10944,19 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
   if (!hospitalData || !Array.isArray(hospitalData) || hospitalData.length === 0) return;
 
   const nowMs = Date.now();
-  const prevSightings = pruneOrSightings(orRecentSightings, nowMs);
-  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(hospitalData, prevSightings, nowMs);
+  const monitorData = await ensureOrTransferMonitorLoaded();
+  const prevSightings = pruneOrSightings(monitorData.orRecentSightings ?? orRecentSightings, nowMs);
+  const prevRowsArr = Array.isArray(previousHospitalData) ? previousHospitalData : [];
+  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(
+    hospitalData,
+    prevSightings,
+    nowMs,
+    undefined,
+    prevRowsArr,
+  );
   const sightingsChanged = !arePayloadsEqual(prevSightings, updatedSightings);
 
-  const activeNotifiedMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+  const activeNotifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt ?? orTransferNotifiedAt, undefined, nowMs);
   const unnotifiedTransfers = transfers.filter((t) => {
     const keys = buildOrTransferDedupKeys(t);
     return keys.length > 0 && !keys.some((k) => k in activeNotifiedMap);
@@ -10954,31 +10995,26 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
 
   if (supabaseAdmin && (res.processedTransfers.length > 0 || sightingsChanged)) {
     try {
-      const { data: metaRow } = await supabaseAdmin
-        .from('rtdb_nodes')
-        .select('data')
-        .eq('path', 'state/metadata')
-        .maybeSingle();
-      const metaData: Record<string, any> =
-        metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
+      const latestMonitor = await ensureOrTransferMonitorLoaded();
       const nowIso = new Date().toISOString();
-      const updatedMeta = {
-        ...metaData,
+      const latestItem = cumulativeOrToRoomTransfers[0] || null;
+      const updatedMonitor = {
+        ...latestMonitor,
+        dayKey: cairoToday,
         orRecentSightings: updatedSightings,
-        orTransferNotifiedAt: pruneRollingDedupMap(metaData.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs),
+        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs),
         orToRoomTransfers: cumulativeOrToRoomTransfers,
+        orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
+        lastTransferAt: latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
+        lastTransferRoute: latestItem ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}` : (latestMonitor.lastTransferRoute || null),
+        lastTransferRoomType: latestItem ? latestItem.roomType : (latestMonitor.lastTransferRoomType || null),
       };
-      const { data: upData } = await supabaseAdmin
+      await supabaseAdmin
         .from('rtdb_nodes')
-        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
-        .select('updated_at');
-      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
-      inMemoryStateMap['state/metadata'] = updatedMeta;
-      inMemoryNodeTimestamps['state/metadata'] = dbTs;
-      lastKnownDatabaseUpdatedAt = dbTs;
+        .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
       invalidateOccupancyResponseCache();
     } catch (err: any) {
-      console.warn('[OR Transfer WhatsApp] Non-fatal metadata persist warning:', err?.message || err);
+      console.warn('[OR Transfer WhatsApp] Non-fatal monitor persist warning:', err?.message || err);
     }
   }
 }
@@ -13100,6 +13136,7 @@ app.get('/api/reports/transfers_formatted', async (req, res) => {
 app.get('/api/reports/or_to_room_formatted', async (req, res) => {
   try {
     await loadData();
+    await ensureOrTransferMonitorLoaded();
     const cairoDate = getCairoDateTime().dateStr;
     const workbook = await generateFormattedOrToRoomExcel(cumulativeOrToRoomTransfers || []);
     const filename = `OR_to_Room_Transfers_${cairoDate}.xlsx`;
@@ -20088,18 +20125,11 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
 
     const enabled = isOrTransferWhatsappEnabled();
     const nowMs = Date.now();
+    const monitorData = await ensureOrTransferMonitorLoaded();
 
-    const { data: metaRow } = await supabaseAdmin
-      .from('rtdb_nodes')
-      .select('data')
-      .eq('path', 'state/metadata')
-      .maybeSingle();
-    const metaData: Record<string, any> =
-      metaRow?.data && typeof metaRow.data === 'object' ? { ...(metaRow.data as any) } : {};
-
-    const paused = Boolean(metaData.orTransferAutomationPaused);
+    const paused = Boolean(monitorData.orTransferAutomationPaused);
     orTransferAutomationPaused = paused;
-    const prevMap = pruneRollingDedupMap(metaData.orTransferNotifiedAt, undefined, nowMs);
+    const prevMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
     const prevKeys = Object.keys(prevMap);
     const hooks = createSupabaseOrTransferClaimHooks();
 
@@ -20113,8 +20143,8 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
     });
 
     if (result.processedTransfers.length > 0) {
-      if (Array.isArray(metaData.orToRoomTransfers)) {
-        cumulativeOrToRoomTransfers = metaData.orToRoomTransfers;
+      if (Array.isArray(monitorData.orToRoomTransfers)) {
+        cumulativeOrToRoomTransfers = monitorData.orToRoomTransfers;
       }
       appendOrToRoomTransferLogs(result.processedTransfers, 'bridge');
     }
@@ -20122,23 +20152,26 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
     const nextMap = pruneRollingDedupMap(prevMap, result.notifiedKeys, nowMs);
     const changed = !arePayloadsEqual(prevKeys, Object.keys(nextMap)) || result.processedTransfers.length > 0;
     let metadataUpdatedAt: string | null = null;
-    if (changed) {
+    if (changed && supabaseAdmin) {
       const nowIso = new Date().toISOString();
-      const updatedMeta = {
-        ...metaData,
+      const latestItem = cumulativeOrToRoomTransfers[0] || null;
+      const updatedMonitor = {
+        ...monitorData,
+        dayKey: getCairoDateTime().dateStr,
         orTransferNotifiedAt: nextMap,
         orToRoomTransfers: cumulativeOrToRoomTransfers,
+        orTransferAutomationPaused: paused,
+        lastTransferAt: latestItem ? nowIso : (monitorData.lastTransferAt || null),
+        lastTransferRoute: latestItem ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}` : (monitorData.lastTransferRoute || null),
+        lastTransferRoomType: latestItem ? latestItem.roomType : (monitorData.lastTransferRoomType || null),
       };
       orTransferNotifiedAt = nextMap;
       const { data: upData } = await supabaseAdmin
         .from('rtdb_nodes')
-        .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
+        .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso })
         .select('updated_at');
       const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       metadataUpdatedAt = dbTs;
-      inMemoryStateMap['state/metadata'] = updatedMeta;
-      inMemoryNodeTimestamps['state/metadata'] = dbTs;
-      lastKnownDatabaseUpdatedAt = dbTs;
       invalidateOccupancyResponseCache();
     }
 
@@ -20156,50 +20189,31 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
   }
 });
 
-// Pause/Resume OR -> Room/ICU WhatsApp dispatch from the "OR to Room" UI tab
+// Pause/Resume OR -> Room/ICU WhatsApp dispatch from the "OR to Room" UI tab (stored in dedicated state/or_transfer_monitor)
 app.post('/api/whatsapp/or-transfer-automation-pause', async (req, res) => {
   try {
     const nextPaused = Boolean(req.body?.paused);
     const nowIso = new Date().toISOString();
-    let baseMeta: Record<string, any> =
-      inMemoryStateMap['state/metadata'] && typeof inMemoryStateMap['state/metadata'] === 'object'
-        ? { ...inMemoryStateMap['state/metadata'] }
-        : {};
-
-    if (supabaseAdmin && (!baseMeta || Object.keys(baseMeta).length === 0)) {
-      const { data: metaRow } = await supabaseAdmin
-        .from('rtdb_nodes')
-        .select('data')
-        .eq('path', 'state/metadata')
-        .maybeSingle();
-      if (metaRow?.data && typeof metaRow.data === 'object') {
-        baseMeta = { ...metaRow.data };
-      }
-    }
+    const monitorData = await ensureOrTransferMonitorLoaded();
 
     orTransferAutomationPaused = nextPaused;
-    const updatedMeta = {
-      ...baseMeta,
+    const updatedMonitor = {
+      ...monitorData,
+      dayKey: monitorData.dayKey || getCairoDateTime().dateStr,
       orTransferAutomationPaused: nextPaused,
     };
 
     if (supabaseAdmin) {
-      const { data: upData, error: upErr } = await supabaseAdmin
+      const { error: upErr } = await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({
-          path: 'state/metadata',
-          data: updatedMeta,
+          path: OR_TRANSFER_MONITOR_PATH,
+          data: updatedMonitor,
           updated_at: nowIso,
-        })
-        .select('updated_at');
-
+        });
       if (upErr) {
         return res.status(500).json({ success: false, error: upErr.message });
       }
-      const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
-      inMemoryStateMap['state/metadata'] = updatedMeta;
-      inMemoryNodeTimestamps['state/metadata'] = dbTs;
-      lastKnownDatabaseUpdatedAt = dbTs;
     }
 
     invalidateOccupancyResponseCache();
@@ -22916,6 +22930,123 @@ app.get('/api/maintenance/sync-status', async (req, res) => {
     res.json(status);
   } catch (err: any) {
     res.status(500).json({ error: err?.message || String(err) });
+  }
+});
+
+// Remote OTA Bridge Script Release (Admin-only: mohanad.md07@gmail.com)
+app.get('/api/admin/bridge-release', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Bridge release management restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    if (!supabaseAdmin) {
+      return res.json({ success: true, release: null });
+    }
+    const { data: row } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data, updated_at')
+      .eq('path', 'settings/bridge_release')
+      .maybeSingle();
+    const d = row?.data && typeof row.data === 'object' ? (row.data as Record<string, any>) : null;
+    if (!d) {
+      return res.json({ success: true, release: null });
+    }
+    return res.json({
+      success: true,
+      release: {
+        releaseId: Number(d.releaseId || 0),
+        sha256: String(d.sha256 || ''),
+        sizeBytes: Number(d.sizeBytes || 0),
+        notes: String(d.notes || ''),
+        publishedAt: String(d.publishedAt || row?.updated_at || ''),
+        publishedBy: String(d.publishedBy || ''),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+app.post('/api/admin/bridge-release', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Bridge release push restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    const scriptContent = typeof req.body?.scriptContent === 'string' ? req.body.scriptContent : '';
+    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 300) : '';
+    const email = String(req.headers['x-user-email'] || req.body?.email || 'mohanad.md07@gmail.com').trim();
+
+    if (!scriptContent || scriptContent.length < 1000) {
+      return res.status(400).json({ success: false, error: 'Script content is empty or too short.' });
+    }
+    if (Buffer.byteLength(scriptContent, 'utf8') > 1024 * 1024) {
+      return res.status(400).json({ success: false, error: 'Script exceeds 1 MB safety limit.' });
+    }
+    if (!scriptContent.includes('def fetch_powerbi_and_sync') || !scriptContent.includes('def poll_standalone_control')) {
+      return res.status(400).json({
+        success: false,
+        error: 'Validation failed: file does not appear to be a valid sync_powerbi_relational.py bridge script.',
+      });
+    }
+
+    const sha256 = nodeCrypto.createHash('sha256').update(scriptContent, 'utf8').digest('hex');
+    const sizeBytes = Buffer.byteLength(scriptContent, 'utf8');
+    const releaseId = Date.now();
+    const publishedAt = new Date(releaseId).toISOString();
+
+    if (!supabaseAdmin) {
+      return res.status(500).json({ success: false, error: 'Supabase admin client is not configured.' });
+    }
+
+    const releasePayload = {
+      releaseId,
+      sha256,
+      sizeBytes,
+      notes,
+      publishedAt,
+      publishedBy: email,
+      scriptContent,
+    };
+
+    const { error: relErr } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .upsert({
+        path: 'settings/bridge_release',
+        data: releasePayload,
+        updated_at: publishedAt,
+      });
+    if (relErr) {
+      return res.status(500).json({ success: false, error: relErr.message });
+    }
+
+    // Signal runners via existing settings/sync_control node (0 extra idle queries on Android!)
+    const { data: ctrlRow } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', 'settings/sync_control')
+      .maybeSingle();
+    const prevCtrl = ctrlRow?.data && typeof ctrlRow.data === 'object' ? (ctrlRow.data as Record<string, any>) : {};
+    await supabaseAdmin
+      .from('rtdb_nodes')
+      .upsert({
+        path: 'settings/sync_control',
+        data: {
+          ...prevCtrl,
+          bridgeReleaseId: releaseId,
+          bridgeReleaseSha256: sha256,
+          updatedBy: email,
+        },
+        updated_at: publishedAt,
+      });
+
+    console.log(`[Bridge OTA] Published release #${releaseId} (sha256=${sha256.slice(0, 12)}, ${sizeBytes} bytes) by ${email}`);
+    return res.json({
+      success: true,
+      release: { releaseId, sha256, sizeBytes, notes, publishedAt, publishedBy: email },
+    });
+  } catch (err: any) {
+    console.error('[Bridge OTA] Error publishing bridge release:', err);
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
   }
 });
 
