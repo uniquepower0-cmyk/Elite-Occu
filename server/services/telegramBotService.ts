@@ -336,10 +336,14 @@ export class TelegramBotService {
     const url = this.getApiUrl('sendPhoto');
     const formData = new FormData();
     formData.append('chat_id', String(options.chatId));
+    const fileName = options.fileName || 'kpi_dashboard.png';
+    const isJpeg =
+      /\.jpe?g$/i.test(fileName) ||
+      (options.photoBuffer.length >= 2 && options.photoBuffer[0] === 0xff && options.photoBuffer[1] === 0xd8);
     formData.append(
       'photo',
-      new Blob([new Uint8Array(options.photoBuffer)], { type: 'image/png' }),
-      options.fileName || 'kpi_dashboard.png'
+      new Blob([new Uint8Array(options.photoBuffer)], { type: isJpeg ? 'image/jpeg' : 'image/png' }),
+      fileName
     );
     if (options.caption) {
       formData.append('caption', options.caption.slice(0, 1000));

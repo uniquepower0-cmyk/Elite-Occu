@@ -141,7 +141,7 @@ function getGroupColors(groupName: string): { badge: string; row: string } {
  * Creates the signature Mohanad Excel header banner:
  * Header background image with centered frosted glass text box overlay.
  */
-async function createExcelHeaderBuffer(title: string, width: number, height = 180): Promise<Buffer> {
+export async function createExcelHeaderBuffer(title: string, width: number, height = 180): Promise<Buffer> {
   const safeTitle = escapeXml(title);
   const bgPath = getHeaderBgPath();
   const cacheKey = `${safeTitle}__${bgPath || 'fallback'}__${width}x${height}`;
@@ -192,7 +192,7 @@ async function createExcelHeaderBuffer(title: string, width: number, height = 18
  * Composite header banner above the table directly into a single high-res JPEG
  * (skips redundant intermediate lossless PNG encode/decode to cut Active CPU by ~30%)
  */
-async function assembleSheetImage(headerBuf: Buffer, tableSvg: string, width: number, headerHeight: number, tableHeight: number): Promise<Buffer> {
+export async function assembleSheetImage(headerBuf: Buffer, tableSvg: string, width: number, headerHeight: number, tableHeight: number): Promise<Buffer> {
   const totalHeight = headerHeight + tableHeight;
 
   return sharp({

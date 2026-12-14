@@ -22,6 +22,7 @@ import {
   resetHealthAlertState,
 } from './services/telegramCommandCenter';
 import {
+  fitTelegramPhotoDimensions,
   listWorkbookSheetNames,
   renderAllWorkbookWorksheetsToPngs,
   renderExcelWorksheetToSinglePng,
@@ -364,12 +365,12 @@ describe('Telegram Hospital Command Center', () => {
     }
   });
 
-  it('renders any Excel sheet or individual sub-sheet (Arabic + English) into 1 single crisp PNG', async () => {
+  it('renders any Excel sheet or individual sub-sheet (Arabic + English) into WhatsApp-style JPEG', async () => {
     const wb = new ExcelJS.Workbook();
     const ws1 = wb.addWorksheet('Occupancy');
-    ws1.addRow(['Room', 'MRN', 'Patient Name', 'LOS']);
-    ws1.addRow(['ICU Bed 1', '215584', 'عبدالله محمد السعيد عبدالله', 4]);
-    ws1.addRow(['Bed 402 A', '215600', 'فريد كريم محمد سميح', 1]);
+    ws1.addRow(['Room', 'MRN', 'Patient Name', 'LOS', 'VIP']);
+    ws1.addRow(['ICU Bed 1', '215584', 'عبدالله محمد السعيد عبدالله', 4, 'VIP']);
+    ws1.addRow(['Bed 402 A', '215600', 'فريد كريم محمد سميح', 1, '']);
 
     const ws2 = wb.addWorksheet('Discharges');
     ws2.addRow(['Room', 'Patient Name', 'Status']);
@@ -380,20 +381,26 @@ describe('Telegram Hospital Command Center', () => {
     const sheets = await listWorkbookSheetNames(excelBuf);
     expect(sheets.map((s) => s.name)).toEqual(['Occupancy', 'Discharges']);
 
-    // Render single sub-sheet #1 ("Discharges")
+    // Render single sub-sheet #1 ("Discharges") -> JPEG q=92 matching WhatsApp cron aesthetic
     const subImg = await renderExcelWorksheetToSinglePng(excelBuf, {
       sheetIndex: 1,
       title: 'Refined Combined',
+      dateLabel: '2026-12-14',
     });
     expect(subImg).not.toBeNull();
     expect(subImg!.sheetName).toBe('Discharges');
-    expect(subImg!.buffer[0]).toBe(0x89);
-    expect(subImg!.buffer[1]).toBe(0x50);
-    expect(subImg!.buffer[2]).toBe(0x4e);
-    expect(subImg!.buffer[3]).toBe(0x47);
+    expect(subImg!.fileName).toBe('Discharges.jpg');
+    expect(subImg!.buffer[0]).toBe(0xff);
+    expect(subImg!.buffer[1]).toBe(0xd8);
+    expect(subImg!.buffer[2]).toBe(0xff);
+
+    // Ensure Telegram dimension guard returns valid JPEG
+    const fitted = await fitTelegramPhotoDimensions(subImg!.buffer);
+    expect(fitted[0]).toBe(0xff);
+    expect(fitted[1]).toBe(0xd8);
 
     // Render all tabs in Combined workbook
-    const allImgs = await renderAllWorkbookWorksheetsToPngs(excelBuf, 'Refined Combined');
+    const allImgs = await renderAllWorkbookWorksheetsToPngs(excelBuf, 'Refined Combined', '2026-12-14');
     expect(allImgs).toHaveLength(2);
     expect(allImgs[0].sheetName).toBe('Occupancy');
     expect(allImgs[1].sheetName).toBe('Discharges');

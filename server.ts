@@ -61,6 +61,7 @@ import {
   type SheetCategoryKey,
 } from './server/services/telegramCommandCenter.js';
 import {
+  fitTelegramPhotoDimensions,
   listWorkbookSheetNames,
   renderAllWorkbookWorksheetsToPngs,
   renderExcelWorksheetToSinglePng,
@@ -20762,6 +20763,272 @@ async function evaluateTelegramSystemHealthAlerts(): Promise<void> {
   }
 }
 
+function resolveCronImageKeyFromSubSheetName(subSheetName?: string | null): string | null {
+  if (!subSheetName) return null;
+  const s = subSheetName.trim();
+  const low = s.toLowerCase();
+  if (/colored structured grid|formatted occupancy/.test(low)) return 'occupancy_refined';
+  if (/formatted entry/.test(low)) return 'entries';
+  if (/^dialysis$/.test(low)) return 'dialysis';
+  if (/formatted exit/.test(low)) return 'exits';
+  if (/^debts$/.test(low)) return 'debts';
+  if (/patient transfers/.test(low)) return 'transfers';
+  if (/insured non-cash/.test(low)) return 'insured_non_cash';
+  if (/simple or list|لستة العمليات/.test(low)) return 'or_list_simple_refined';
+  if (/الغرف الشاغرة بترتيب الأرقام|vacant.*ascending/.test(low)) return 'vacant_rooms_ascending';
+  if (/cath\s*lab/.test(low)) return 'cathlab_refined';
+  if (/endoscopy/.test(low)) return 'endoscopy_refined';
+  if (/opd schedule|جدول العيادات/.test(low)) return 'opd_refined';
+  return null;
+}
+
+/**
+ * Generates pixel-identical WhatsApp cron JPEGs + exact Arabic cron captions for the 11
+ * sheets/sub-sheets supported by `sheetImageGenerator.ts`. Returns `null` if the report/tab
+ * should use the restyled generic Excel-to-JPEG renderer instead.
+ */
+async function generateCronMatchedTelegramSheetImages(
+  reportId: string,
+  subSheetName?: string | null
+): Promise<Array<{ buffer: Buffer; fileName: string; caption: string }> | null> {
+  const effectiveKey = subSheetName
+    ? resolveCronImageKeyFromSubSheetName(subSheetName)
+    : reportId;
+  if (!effectiveKey) return null;
+
+  const cronKeys = new Set([
+    'refined_combined',
+    'occupancy_refined',
+    'occupancy_standard',
+    'entries',
+    'dialysis',
+    'exits',
+    'debts',
+    'transfers',
+    'insured_non_cash',
+    'or_list_simple_refined',
+    'cathlab_refined',
+    'endoscopy_refined',
+    'vacant_rooms_ascending',
+    'opd_refined',
+  ]);
+  if (!cronKeys.has(effectiveKey)) return null;
+
+  const cairo = getCairoDateTime();
+  const cairoToday = cairo.dateStr;
+  const sheetGen = await getSheetGen();
+
+  const wrapPhoto = async (buffer: Buffer, fileName: string, caption: string) => ({
+    buffer: await fitTelegramPhotoDimensions(buffer),
+    fileName,
+    caption,
+  });
+
+  // 1-6. Combined / Occupancy / Admissions / Dialysis / Discharges / Debts / Transfers
+  if (
+    effectiveKey === 'refined_combined' ||
+    effectiveKey === 'occupancy_refined' ||
+    effectiveKey === 'occupancy_standard' ||
+    effectiveKey === 'entries' ||
+    effectiveKey === 'dialysis' ||
+    effectiveKey === 'exits' ||
+    effectiveKey === 'debts' ||
+    effectiveKey === 'transfers'
+  ) {
+    const ds = await resolveOccupancyDataset(null);
+    if (!ds.hospitalData || ds.hospitalData.length === 0) return [];
+    const activePatients = extractRawPatientsFromRows(ds.hospitalData);
+    const dateLabel = ds.dateLabel || cairoToday;
+
+    const cleanDischarged = (ds.cumulativeDischarged || []).filter((discPt: any) => {
+      if (isCompanionDischargedEntry(discPt)) return false;
+      const isStillPresent = activePatients.some(
+        (activePt: any) => isPatientMatch(discPt, activePt) || isNameMatch(discPt.name, activePt.name)
+      );
+      if (isStillPresent) return false;
+      const dischargeDateVal = discPt.dischargeDate || discPt.date;
+      if (dischargeDateVal && !isToday(dischargeDateVal, cairoToday)) return false;
+      return true;
+    });
+    const uniqueCleanDischarged: any[] = [];
+    cleanDischarged.forEach((p: any) => {
+      if (!uniqueCleanDischarged.some((e) => isPatientMatch(e, p) || isNameMatch(e.name, p.name))) {
+        uniqueCleanDischarged.push(p);
+      }
+    });
+
+    const todayEntries = (ds.cumulativeEntries || []).filter(
+      (entryPt: any) => isToday(entryPt.date) || isToday((entryPt.date || '').split(' ')[0])
+    );
+    const uniqueTodayEntries: any[] = [];
+    todayEntries.forEach((p: any) => {
+      if (!uniqueTodayEntries.some((e) => isPatientMatch(e, p))) {
+        uniqueTodayEntries.push(p);
+      }
+    });
+
+    const occupancyRows = getOccupancyRows(ds.hospitalData);
+    const mrnLookups = sheetGen.buildMrnLookup(ds.hospitalData, [
+      uniqueTodayEntries,
+      uniqueCleanDischarged,
+      ds.cumulativeDialysis || [],
+      ds.cumulativeTransfers || [],
+      Object.values(patientRoomRegistry || {}),
+    ]);
+
+    const wantAll = effectiveKey === 'refined_combined';
+    const out: Array<{ buffer: Buffer; fileName: string; caption: string }> = [];
+
+    if ((wantAll || effectiveKey === 'occupancy_refined' || effectiveKey === 'occupancy_standard') && occupancyRows.length > 0) {
+      const occRes = await sheetGen.generateOccupancyJpeg(
+        occupancyRows,
+        dateLabel,
+        isPatientVip,
+        ds.cumulativeDialysis || [],
+        mrnLookups
+      );
+      if (occRes.count > 0) {
+        const occWeekday = getArabicWeekday(dateLabel);
+        const occTitle = occWeekday ? `إشغال المستشفى ليوم ${occWeekday} (${dateLabel})` : `إشغال المستشفى (${dateLabel})`;
+        out.push(await wrapPhoto(occRes.buffer, '01_Occupancy.jpg', `${occTitle}\nإجمالي الحالات: ${occRes.count}`));
+      }
+    }
+
+    if ((wantAll || effectiveKey === 'entries') && uniqueTodayEntries.length > 0) {
+      const entriesRes = await sheetGen.generateEntriesJpeg(
+        uniqueTodayEntries,
+        dateLabel,
+        mrnLookups,
+        ds.cumulativeDialysis || []
+      );
+      if (entriesRes.count > 0) {
+        out.push(await wrapPhoto(entriesRes.buffer, '02_Admissions.jpg', `حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`));
+      }
+    }
+
+    if ((wantAll || effectiveKey === 'dialysis') && ds.cumulativeDialysis && ds.cumulativeDialysis.length > 0) {
+      const diaRes = await sheetGen.generateDialysisJpeg(ds.cumulativeDialysis, dateLabel, mrnLookups);
+      if (diaRes.count > 0) {
+        out.push(await wrapPhoto(diaRes.buffer, '03_Dialysis.jpg', `مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`));
+      }
+    }
+
+    if ((wantAll || effectiveKey === 'exits') && uniqueCleanDischarged.length > 0) {
+      await ensureDamaStateLoaded();
+      const dischargedWithDama = uniqueCleanDischarged.map((p: any) => ({
+        ...p,
+        damaType: resolveDamaTypeForDischargedPatient(p),
+      }));
+      const exitRes = await sheetGen.generateExitJpeg(
+        dischargedWithDama,
+        dateLabel,
+        mrnLookups,
+        ds.cumulativeDialysis || [],
+        isPatientVip
+      );
+      if (exitRes.count > 0) {
+        out.push(await wrapPhoto(exitRes.buffer, '04_Discharges.jpg', `حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`));
+      }
+    }
+
+    if ((wantAll || effectiveKey === 'debts') && ds.cumulativeDebts && ds.cumulativeDebts.length > 0) {
+      const debtsRes = await sheetGen.generateDebtsJpeg(ds.cumulativeDebts, dateLabel, mrnLookups, isPatientVip);
+      if (debtsRes.count > 0) {
+        const formattedPosRem = debtsRes.positiveRemaining.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        out.push(
+          await wrapPhoto(
+            debtsRes.buffer,
+            '05_Debts.jpg',
+            `تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`
+          )
+        );
+      }
+    }
+
+    if (wantAll || effectiveKey === 'transfers') {
+      const todayOnlyTransfers = (ds.cumulativeTransfers || []).filter((t: any) => {
+        const rawDate = t.lastTransferDate || t.date || (t.history && t.history.length > 0 ? t.history[t.history.length - 1].date : '') || '';
+        if (!rawDate) return false;
+        return isToday(rawDate, cairoToday) || isToday(rawDate) || isToday(String(rawDate).split(' ')[0], cairoToday);
+      });
+      if (todayOnlyTransfers.length > 0) {
+        const transRes = await sheetGen.generateTransfersJpeg(todayOnlyTransfers, dateLabel, mrnLookups);
+        if (transRes.count > 0) {
+          out.push(await wrapPhoto(transRes.buffer, '06_Transfers.jpg', `سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`));
+        }
+      }
+    }
+
+    return out;
+  }
+
+  // 7. Insured Non-Cash
+  if (effectiveKey === 'insured_non_cash') {
+    const ds = await resolveOccupancyDataset(null);
+    if (!ds.hospitalData || ds.hospitalData.length === 0) return [];
+    const insuredList = getInsuredNonCashOccupancy(ds.hospitalData);
+    if (!insuredList || insuredList.length === 0) return [];
+    const dateLabel = ds.dateLabel || cairoToday;
+    const insRes = await sheetGen.generateInsuredNonCashJpeg(insuredList, dateLabel, isPatientVip);
+    return insRes.count > 0
+      ? [await wrapPhoto(insRes.buffer, `Insured_Non_Cash_Patients_${dateLabel}.jpg`, `مرضى التعاقدات والتأمين الطبي (${dateLabel})\nإجمالي الحالات: ${insRes.count}`)]
+      : [];
+  }
+
+  // 8. Simple OR List
+  if (effectiveKey === 'or_list_simple_refined') {
+    const todayDs = await resolveORDataset(null);
+    const orListData = todayDs.orList || [];
+    const resolvedDateLabel = todayDs.dateLabel || cairoToday;
+    if (orListData.length === 0) return [];
+    const { occRows, dischargedOverride } = await resolveOccupancyContextForORDate(null);
+    const enrichedList = getEnrichedOrListForStats(orListData, occRows, dischargedOverride);
+    const orRes = await sheetGen.generateSimpleOrListJpeg(enrichedList, resolvedDateLabel, getORCaseType);
+    return orRes.count > 0
+      ? [await wrapPhoto(orRes.buffer, `OR_Simple_List_${resolvedDateLabel}.jpg`, `لستة العمليات الجراحية (${resolvedDateLabel})\nإجمالي الحالات: ${orRes.count}`)]
+      : [];
+  }
+
+  // 9. Cath Lab & Endoscopy Lists
+  if (effectiveKey === 'cathlab_refined' || effectiveKey === 'endoscopy_refined') {
+    const unit: 'endoscopy' | 'cathlab' = effectiveKey === 'endoscopy_refined' ? 'endoscopy' : 'cathlab';
+    const feedPath: 'feeds/endoscopy_list' | 'feeds/cathlab_list' =
+      unit === 'endoscopy' ? 'feeds/endoscopy_list' : 'feeds/cathlab_list';
+    const activeRefDate = getActiveProcedureTargetDate(cairo);
+    const { data } = await rolloverProcedureFeedNode(feedPath, activeRefDate, false);
+    const allItems = dedupeProcedureCases(data?.items || [], unit);
+    const dayItems = allItems.filter((c) => c.procedureDate === cairoToday);
+    if (dayItems.length === 0) return [];
+    const procRes = await sheetGen.generateProcedureListJpeg(unit, dayItems, cairoToday, isPatientVip);
+    const filePrefix = unit === 'endoscopy' ? 'Endoscopy_List' : 'CathLab_List';
+    return procRes.count > 0
+      ? [await wrapPhoto(procRes.buffer, `${filePrefix}_${cairoToday}.jpg`, `${procRes.headerTitle}\nإجمالي الحالات: ${procRes.count}`)]
+      : [];
+  }
+
+  // 10. Vacant Rooms Ascending
+  if (effectiveKey === 'vacant_rooms_ascending') {
+    const ds = await resolveOccupancyDataset(null);
+    if (!ds.hospitalData || ds.hospitalData.length === 0) return [];
+    const occRows = getOccupancyRows(ds.hospitalData);
+    const vacRes = await sheetGen.generateVacantRoomsAscendingJpeg(occRows, cairoToday, getAccommodationCategory);
+    return vacRes.count > 0
+      ? [await wrapPhoto(vacRes.buffer, `Empty_Rooms_Ascending_${cairoToday}.jpg`, `الغرف الشاغرة بترتيب الأدوار والأرقام (${cairoToday})\nإجمالي الغرف الشاغرة: ${vacRes.count}`)]
+      : [];
+  }
+
+  // 11. OPD Schedule
+  if (effectiveKey === 'opd_refined') {
+    if (!Array.isArray(cumulativeOPDList) || cumulativeOPDList.length === 0) return [];
+    const opdRes = await sheetGen.generateOpdScheduleJpeg(cumulativeOPDList, cairoToday);
+    return opdRes.count > 0
+      ? [await wrapPhoto(opdRes.buffer, `OPD_Schedule_${cairoToday}.jpg`, `${opdRes.titleText}\nإجمالي العيادات: ${opdRes.count}`)]
+      : [];
+  }
+
+  return null;
+}
+
 const telegramBotHandlers: TelegramBotHandlers = {
   onRefined: async () => {
     const { buffer, fileName, dateLabel } = await generateCombinedReportBuffer(null, true);
@@ -20943,7 +21210,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const promptText =
         subSheets.length > 1
           ? `${item?.label || reportId} (${subSheets.length} sub-sheets)\nChoose All Images, Excel (.xlsx), Both, or tap any single sub-sheet below:`
-          : `${item?.label || reportId}\nChoose Image (1 single PNG), Excel (.xlsx), or Both:`;
+          : `${item?.label || reportId}\nChoose Image, Excel (.xlsx), or Both:`;
       return {
         replyText: promptText,
         replyMarkup: buildSheetFormatPickerKeyboard(reportId, catKey, subSheets),
@@ -20953,9 +21220,19 @@ const telegramBotHandlers: TelegramBotHandlers = {
     if (data.startsWith('cc:simg:')) {
       const reportId = data.slice('cc:simg:'.length);
       const item = findSheetCatalogItem(reportId);
+      const dateLabel = getCairoDateTime().dateStr;
+      const cronPhotos = await generateCronMatchedTelegramSheetImages(reportId, null);
+      if (cronPhotos !== null) {
+        if (cronPhotos.length === 0) {
+          return { replyText: `No data rows found to render for ${item?.label || reportId}.`, callbackToast: 'Empty sheet' };
+        }
+        return cronPhotos.length === 1
+          ? { photo: cronPhotos[0], callbackToast: 'Sending image' }
+          : { photos: cronPhotos, callbackToast: `Sending ${cronPhotos.length} image(s)` };
+      }
       const doc = await fetchReportBufferById(app, reportId, null);
       if (item?.isMultiTab) {
-        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label);
+        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label, dateLabel);
         if (imgs.length === 0) {
           return { replyText: `No data rows found to render for ${item.label}.`, callbackToast: 'Empty sheet' };
         }
@@ -20967,6 +21244,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
         sheetIndex: 0,
         title: item?.label || doc.label,
+        dateLabel,
       });
       if (!img) {
         return { replyText: `No data rows found to render for ${item?.label || reportId}.`, callbackToast: 'Empty sheet' };
@@ -20982,10 +21260,26 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const reportId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
       const tabIdx = lastColon > 0 ? Number(rest.slice(lastColon + 1)) : 0;
       const item = findSheetCatalogItem(reportId);
+      const dateLabel = getCairoDateTime().dateStr;
       const doc = await fetchReportBufferById(app, reportId, null);
+      const tabs = await listWorkbookSheetNames(doc.buffer);
+      const targetTab = tabs.find((t) => t.index === (Number.isFinite(tabIdx) ? tabIdx : 0));
+      if (targetTab) {
+        const cronPhotos = await generateCronMatchedTelegramSheetImages(reportId, targetTab.name);
+        if (cronPhotos !== null) {
+          if (cronPhotos.length === 0) {
+            return { replyText: `Sub-sheet "${targetTab.name}" is empty in ${item?.label || reportId}.`, callbackToast: 'Empty sub-sheet' };
+          }
+          return {
+            photo: cronPhotos[0],
+            callbackToast: `Sending ${targetTab.name}`,
+          };
+        }
+      }
       const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
         sheetIndex: Number.isFinite(tabIdx) ? tabIdx : 0,
         title: item?.label || doc.label,
+        dateLabel,
       });
       if (!img) {
         return { replyText: `Sub-sheet is empty in ${item?.label || reportId}.`, callbackToast: 'Empty sub-sheet' };
@@ -20998,10 +21292,19 @@ const telegramBotHandlers: TelegramBotHandlers = {
     if (data.startsWith('cc:sboth:')) {
       const reportId = data.slice('cc:sboth:'.length);
       const item = findSheetCatalogItem(reportId);
+      const dateLabel = getCairoDateTime().dateStr;
       const doc = await fetchReportBufferById(app, reportId, null);
       const docs = [{ buffer: doc.buffer, fileName: doc.fileName, caption: doc.label }];
+      const cronPhotos = await generateCronMatchedTelegramSheetImages(reportId, null);
+      if (cronPhotos !== null) {
+        return {
+          ...(cronPhotos.length === 1 ? { photo: cronPhotos[0] } : cronPhotos.length > 1 ? { photos: cronPhotos } : {}),
+          documents: docs,
+          callbackToast: `Sending ${cronPhotos.length} image(s) + Excel`,
+        };
+      }
       if (item?.isMultiTab) {
-        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label);
+        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label, dateLabel);
         return {
           photos: imgs.map((im) => ({ buffer: im.buffer, fileName: im.fileName, caption: im.caption })),
           documents: docs,
@@ -21011,6 +21314,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
         sheetIndex: 0,
         title: item?.label || doc.label,
+        dateLabel,
       });
       return {
         ...(img ? { photo: { buffer: img.buffer, fileName: img.fileName, caption: img.caption } } : {}),
