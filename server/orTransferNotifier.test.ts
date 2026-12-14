@@ -2,12 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   buildOrTransferDedupKey,
   buildOrTransferDedupKeys,
+  buildOrTransferEtagPart,
   classifyOrDestinationRoom,
   detectOrToRoomTransfersFromRows,
   formatOrTransferMessage,
   getOrTransferTargetGroups,
   isOrTransferWhatsappDryRun,
   isOrTransferWhatsappEnabled,
+  mergeOrToRoomTransferLogs,
+  normalizeOrTransferSource,
   notifyOrToRoomTransfers,
   shouldNodeRunBackgroundOrTransferAutomation,
 } from './orTransferNotifier.js';
@@ -291,5 +294,64 @@ describe('OR to Room Transfer Notifier', () => {
     expect(sheet!.getRow(headerRowNum + 1).getCell(5).value).toBe('Ahmed Ali');
     expect(sheet!.getRow(headerRowNum + 2).getCell(5).value).toBe('Mona Hassan');
     expect(sheet!.rowCount).toBe(headerRowNum + 2);
+  });
+
+  it('merges newly processed transfers onto persisted logs without wiping or duplicating', () => {
+    const persisted = [
+      {
+        id: 'or-tr-1',
+        name: 'Ahmed Ali',
+        mrn: '1001',
+        fromRoom: 'OR-1',
+        toRoom: 'ICU 4',
+        roomType: 'ICU' as const,
+        physician: 'Dr. Khaled',
+        contractor: 'Misr Insurance',
+        transferTime: '2026-12-14 10:00',
+        source: 'cloudflare' as const,
+        status: 'sent' as const,
+      },
+    ];
+
+    const merged = mergeOrToRoomTransferLogs(
+      persisted,
+      [
+        // Duplicate of existing (should be skipped)
+        { name: 'Ahmed Ali', mrn: '1001', fromRoom: 'OR-1', toRoom: 'ICU 4', roomType: 'ICU', status: 'sent' },
+        // Brand new transfer (should be prepended)
+        { name: 'Mona Hassan', mrn: '2002', fromRoom: 'OR-2', toRoom: '313', roomType: 'Ordinary Room', status: 'sent' },
+      ],
+      'cloudflare',
+      '2026-12-14 14:27',
+    );
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({
+      name: 'Mona Hassan',
+      toRoom: '313',
+      source: 'cloudflare',
+      status: 'sent',
+    });
+    expect(merged[1].id).toBe('or-tr-1');
+    expect(persisted).toHaveLength(1); // Does not mutate input
+  });
+
+  it('normalizes transfer log source and invalidates ETag part on count/pause changes', () => {
+    expect(normalizeOrTransferSource('cloudflare')).toBe('cloudflare');
+    expect(normalizeOrTransferSource('vercel')).toBe('vercel');
+    expect(normalizeOrTransferSource('bridge')).toBe('bridge');
+    expect(normalizeOrTransferSource(undefined)).toBe('bridge');
+
+    const emptyActive = buildOrTransferEtagPart(false, []);
+    const emptyPaused = buildOrTransferEtagPart(true, []);
+    const oneActive = buildOrTransferEtagPart(false, [{ id: 'or-tr-1', transferTime: '2026-12-14 14:27' }]);
+    const twoActive = buildOrTransferEtagPart(false, [
+      { id: 'or-tr-2', transferTime: '2026-12-14 14:30' },
+      { id: 'or-tr-1', transferTime: '2026-12-14 14:27' },
+    ]);
+
+    expect(emptyActive).not.toBe(emptyPaused);
+    expect(emptyActive).not.toBe(oneActive);
+    expect(oneActive).not.toBe(twoActive);
   });
 });

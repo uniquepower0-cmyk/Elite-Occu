@@ -28,6 +28,8 @@ export interface OrTransferCandidate {
   contractor?: string | null;
 }
 
+export type OrTransferLogSource = 'bridge' | 'vercel' | 'cloudflare';
+
 export interface OrTransferLogEntry {
   id: string;
   name: string;
@@ -38,7 +40,7 @@ export interface OrTransferLogEntry {
   physician: string;
   contractor: string;
   transferTime: string;
-  source: 'bridge' | 'vercel';
+  source: OrTransferLogSource;
   status: 'sent' | 'paused' | 'dry_run';
 }
 
@@ -496,6 +498,83 @@ export function detectOrToRoomTransfersFromRows(
   }
 
   return { transfers, updatedSightings: sightings };
+}
+
+export function normalizeOrTransferSource(raw?: unknown): OrTransferLogSource {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'cloudflare') return 'cloudflare';
+  if (s === 'vercel') return 'vercel';
+  return 'bridge';
+}
+
+/**
+ * Pure read-merge helper for OR-to-Room transfer logs.
+ * Merges newly processed transfers onto the latest persisted log array without
+ * clobbering existing entries or duplicating by dual (MRN + normalized name) keys.
+ */
+export function mergeOrToRoomTransferLogs(
+  existingLogs: OrTransferLogEntry[] | unknown,
+  entries: Array<{
+    name?: string | null;
+    mrn?: string | null;
+    fromRoom?: string | null;
+    toRoom?: string | null;
+    roomType: OrTransferRoomType;
+    physician?: string | null;
+    contractor?: string | null;
+    status: 'sent' | 'paused' | 'dry_run';
+  }>,
+  source: OrTransferLogSource,
+  cairoTime: string,
+  maxItems: number = 200,
+): OrTransferLogEntry[] {
+  const next: OrTransferLogEntry[] = Array.isArray(existingLogs) ? [...existingLogs] : [];
+  if (!entries || entries.length === 0) return next.slice(0, maxItems);
+
+  for (const e of entries) {
+    const name = String(e.name || '').trim();
+    const toRoom = String(e.toRoom || '').trim();
+    if (!name || !toRoom) continue;
+    const keys = buildOrTransferDedupKeys({ name, mrn: e.mrn, toRoom });
+    const alreadyLogged = next.some((existing) => {
+      const exKeys = buildOrTransferDedupKeys({
+        name: existing.name,
+        mrn: existing.mrn,
+        toRoom: existing.toRoom,
+      });
+      return exKeys.some((ek) => keys.includes(ek));
+    });
+    if (alreadyLogged) continue;
+
+    next.unshift({
+      id: `or-tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name,
+      mrn: String(e.mrn || '').trim(),
+      fromRoom: String(e.fromRoom || 'OR').trim(),
+      toRoom,
+      roomType: e.roomType,
+      physician: String(e.physician || '').trim(),
+      contractor: String(e.contractor || '').trim(),
+      transferTime: cairoTime,
+      source,
+      status: e.status,
+    });
+  }
+
+  return next.slice(0, maxItems);
+}
+
+/**
+ * Builds an ETag segment reflecting OR-to-Room transfer log and pause state so
+ * GET /api/occupancy/data never returns 304 Not Modified after monitor updates.
+ */
+export function buildOrTransferEtagPart(
+  paused: boolean,
+  transfers: Array<{ id?: string; transferTime?: string }> | unknown,
+): string {
+  const list = Array.isArray(transfers) ? transfers : [];
+  const latestId = list[0]?.id || list[0]?.transferTime || 'none';
+  return `${paused ? 1 : 0}:${list.length}:${latestId}`;
 }
 
 /**

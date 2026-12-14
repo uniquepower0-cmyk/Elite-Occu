@@ -127,10 +127,14 @@ import {
   notifyOrToRoomTransfers,
   isOrTransferWhatsappEnabled,
   buildOrTransferDedupKeys,
+  buildOrTransferEtagPart,
   detectOrToRoomTransfersFromRows,
+  mergeOrToRoomTransferLogs,
+  normalizeOrTransferSource,
   shouldNodeRunBackgroundOrTransferAutomation,
   pruneOrSightings,
   type OrTransferLogEntry,
+  type OrTransferLogSource,
 } from './server/orTransferNotifier.js';
 import { generateFormattedOrToRoomExcel } from './server/excelGenerators.js';
 import {
@@ -903,6 +907,7 @@ let orTransferNotifiedAt: Record<string, number> = {};
 let orRecentSightings: Record<string, any> = {};
 let orTransferAutomationPaused: boolean = false;
 let cumulativeOrToRoomTransfers: OrTransferLogEntry[] = [];
+let orTransferMonitorHydrated: boolean = false;
 let lastOrTransferReconciledSig = "";
 let vipDischargeAutomationPaused: boolean = false;
 
@@ -3670,17 +3675,20 @@ async function executeLoadData(force = false) {
           vipAdmissionNotifiedAt = pruneRollingDedupMap(meta.vipAdmissionNotifiedAt, meta.vipAdmissionNotified);
           vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
         }
-        if (meta.orTransferNotifiedAt && typeof meta.orTransferNotifiedAt === 'object') {
-          orTransferNotifiedAt = pruneRollingDedupMap(meta.orTransferNotifiedAt);
-        }
-        if (meta.orRecentSightings && typeof meta.orRecentSightings === 'object') {
-          orRecentSightings = meta.orRecentSightings;
-        }
-        if (typeof meta.orTransferAutomationPaused === 'boolean') {
-          orTransferAutomationPaused = meta.orTransferAutomationPaused;
-        }
-        if (Array.isArray(meta.orToRoomTransfers)) {
-          cumulativeOrToRoomTransfers = meta.orToRoomTransfers;
+        // Legacy fallback only: dedicated state/or_transfer_monitor is authoritative once hydrated
+        if (!orTransferMonitorHydrated) {
+          if (meta.orTransferNotifiedAt && typeof meta.orTransferNotifiedAt === 'object' && Object.keys(orTransferNotifiedAt).length === 0) {
+            orTransferNotifiedAt = pruneRollingDedupMap(meta.orTransferNotifiedAt);
+          }
+          if (meta.orRecentSightings && typeof meta.orRecentSightings === 'object' && Object.keys(orRecentSightings).length === 0) {
+            orRecentSightings = meta.orRecentSightings;
+          }
+          if (typeof meta.orTransferAutomationPaused === 'boolean') {
+            orTransferAutomationPaused = meta.orTransferAutomationPaused;
+          }
+          if (Array.isArray(meta.orToRoomTransfers) && cumulativeOrToRoomTransfers.length === 0) {
+            cumulativeOrToRoomTransfers = meta.orToRoomTransfers;
+          }
         }
         if (typeof meta.vipDischargeAutomationPaused === 'boolean') vipDischargeAutomationPaused = meta.vipDischargeAutomationPaused;
       }
@@ -9360,13 +9368,14 @@ app.get('/api/occupancy/data', async (req, res) => {
 
   const currentEtagTs = lastKnownDatabaseUpdatedAt || (uploadedAt ? new Date(uploadedAt).toISOString() : 'empty');
   const vipEtagPart = `${currentAutoVip.lastMessageTimestamp || 'none'}:${currentAutoVip.autoAddedToday.length}`;
-  const currentEtag = `"${currentEtagTs}|${vipEtagPart}"`;
+  const orTransferEtagPart = buildOrTransferEtagPart(orTransferAutomationPaused, cumulativeOrToRoomTransfers);
+  const currentEtag = `"${currentEtagTs}|${vipEtagPart}|${orTransferEtagPart}"`;
   res.setHeader('ETag', currentEtag);
 
   const clientEtagRaw = typeof req.headers['if-none-match'] === 'string'
     ? req.headers['if-none-match'].replace(/^"|"$/g, '')
     : '';
-  if (!force && !isDataMissing && (req.headers['if-none-match'] === currentEtag || clientEtagRaw === `${currentEtagTs}|${vipEtagPart}`)) {
+  if (!force && !isDataMissing && (req.headers['if-none-match'] === currentEtag || clientEtagRaw === `${currentEtagTs}|${vipEtagPart}|${orTransferEtagPart}`)) {
     return res.status(304).end();
   }
 
@@ -10765,17 +10774,8 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
   return { claimKeyFn, releaseKeyFn };
 }
 
-async function ensureOrTransferMonitorLoaded(): Promise<Record<string, any>> {
-  const nowMs = Date.now();
-  if (!supabaseAdmin) {
-    return {
-      dayKey: getCairoDateTime().dateStr,
-      orRecentSightings: pruneOrSightings(orRecentSightings, nowMs),
-      orTransferNotifiedAt: pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs),
-      orToRoomTransfers: cumulativeOrToRoomTransfers || [],
-      orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
-    };
-  }
+async function readOrTransferMonitorFromSupabase(): Promise<Record<string, any> | null> {
+  if (!supabaseAdmin) return null;
   try {
     const { data: row } = await supabaseAdmin
       .from('rtdb_nodes')
@@ -10783,19 +10783,28 @@ async function ensureOrTransferMonitorLoaded(): Promise<Record<string, any>> {
       .eq('path', OR_TRANSFER_MONITOR_PATH)
       .maybeSingle();
     if (row?.data && typeof row.data === 'object') {
-      const d = row.data as Record<string, any>;
-      orRecentSightings = pruneOrSightings(d.orRecentSightings, nowMs);
-      orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs);
-      if (typeof d.orTransferAutomationPaused === 'boolean') {
-        orTransferAutomationPaused = d.orTransferAutomationPaused;
-      }
-      if (Array.isArray(d.orToRoomTransfers)) {
-        cumulativeOrToRoomTransfers = d.orToRoomTransfers;
-      }
-      return d;
+      return row.data as Record<string, any>;
     }
   } catch (err: any) {
     console.warn('[OR Transfer Monitor] Non-fatal read warning:', err?.message || err);
+  }
+  return null;
+}
+
+async function ensureOrTransferMonitorLoaded(): Promise<Record<string, any>> {
+  const nowMs = Date.now();
+  const d = await readOrTransferMonitorFromSupabase();
+  if (d) {
+    orTransferMonitorHydrated = true;
+    orRecentSightings = pruneOrSightings(d.orRecentSightings, nowMs);
+    orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs);
+    if (typeof d.orTransferAutomationPaused === 'boolean') {
+      orTransferAutomationPaused = d.orTransferAutomationPaused;
+    }
+    if (Array.isArray(d.orToRoomTransfers)) {
+      cumulativeOrToRoomTransfers = d.orToRoomTransfers;
+    }
+    return d;
   }
   return {
     dayKey: getCairoDateTime().dateStr,
@@ -10893,42 +10902,12 @@ function appendOrToRoomTransferLogs(
     contractor?: string | null;
     status: 'sent' | 'paused' | 'dry_run';
   }>,
-  source: 'bridge' | 'vercel',
+  source: OrTransferLogSource,
+  baseLogs?: OrTransferLogEntry[],
 ): OrTransferLogEntry[] {
-  if (!entries || entries.length === 0) return cumulativeOrToRoomTransfers;
+  const seed = Array.isArray(baseLogs) ? baseLogs : cumulativeOrToRoomTransfers;
   const cairoTime = getCairoDateTime().fullStr;
-  const next = Array.isArray(cumulativeOrToRoomTransfers) ? [...cumulativeOrToRoomTransfers] : [];
-
-  for (const e of entries) {
-    const name = String(e.name || '').trim();
-    const toRoom = String(e.toRoom || '').trim();
-    if (!name || !toRoom) continue;
-    const keys = buildOrTransferDedupKeys({ name, mrn: e.mrn, toRoom });
-    const alreadyLogged = next.some((existing) => {
-      const exKeys = buildOrTransferDedupKeys({
-        name: existing.name,
-        mrn: existing.mrn,
-        toRoom: existing.toRoom,
-      });
-      return exKeys.some((ek) => keys.includes(ek));
-    });
-    if (alreadyLogged) continue;
-
-    next.unshift({
-      id: `or-tr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      name,
-      mrn: String(e.mrn || '').trim(),
-      fromRoom: String(e.fromRoom || 'OR').trim(),
-      toRoom,
-      roomType: e.roomType,
-      physician: String(e.physician || '').trim(),
-      contractor: String(e.contractor || '').trim(),
-      transferTime: cairoTime,
-      source,
-      status: e.status,
-    });
-  }
-  cumulativeOrToRoomTransfers = next.slice(0, 200);
+  cumulativeOrToRoomTransfers = mergeOrToRoomTransferLogs(seed, entries, source, cairoTime, 200);
   return cumulativeOrToRoomTransfers;
 }
 
@@ -11000,25 +10979,37 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
   orRecentSightings = updatedSightings;
   const nextNotifiedMap = pruneRollingDedupMap(activeNotifiedMap, res.notifiedKeys, nowMs);
   orTransferNotifiedAt = nextNotifiedMap;
-  if (res.processedTransfers.length > 0) {
-    appendOrToRoomTransferLogs(res.processedTransfers, 'vercel');
-  }
 
   if (supabaseAdmin && (res.processedTransfers.length > 0 || sightingsChanged)) {
     try {
-      const latestMonitor = await ensureOrTransferMonitorLoaded();
+      // Pure read (without overwriting globals) so newly appended transfers are merged onto latest DB state
+      const latestMonitor = (await readOrTransferMonitorFromSupabase()) || monitorData || {};
+      const persistedLogs = Array.isArray(latestMonitor.orToRoomTransfers)
+        ? latestMonitor.orToRoomTransfers
+        : cumulativeOrToRoomTransfers;
+      const mergedLogs =
+        res.processedTransfers.length > 0
+          ? appendOrToRoomTransferLogs(res.processedTransfers, 'vercel', persistedLogs)
+          : persistedLogs;
+      cumulativeOrToRoomTransfers = mergedLogs;
+
       const nowIso = new Date().toISOString();
-      const latestItem = cumulativeOrToRoomTransfers[0] || null;
+      const latestItem = mergedLogs[0] || null;
+      const hasNewTransfer = res.processedTransfers.length > 0;
       const updatedMonitor = {
         ...latestMonitor,
         dayKey: cairoToday,
         orRecentSightings: updatedSightings,
         orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs),
-        orToRoomTransfers: cumulativeOrToRoomTransfers,
+        orToRoomTransfers: mergedLogs,
         orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
-        lastTransferAt: latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
-        lastTransferRoute: latestItem ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}` : (latestMonitor.lastTransferRoute || null),
-        lastTransferRoomType: latestItem ? latestItem.roomType : (latestMonitor.lastTransferRoomType || null),
+        lastTransferAt: hasNewTransfer && latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
+        lastTransferRoute: hasNewTransfer && latestItem
+          ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}`
+          : (latestMonitor.lastTransferRoute || null),
+        lastTransferRoomType: hasNewTransfer && latestItem
+          ? latestItem.roomType
+          : (latestMonitor.lastTransferRoomType || null),
       };
       await supabaseAdmin
         .from('rtdb_nodes')
@@ -11027,6 +11018,8 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
     } catch (err: any) {
       console.warn('[OR Transfer WhatsApp] Non-fatal monitor persist warning:', err?.message || err);
     }
+  } else if (res.processedTransfers.length > 0) {
+    appendOrToRoomTransferLogs(res.processedTransfers, 'vercel');
   }
 }
 
@@ -20144,6 +20137,7 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
     const prevKeys = Object.keys(prevMap);
     const hooks = createSupabaseOrTransferClaimHooks();
 
+    const eventSource = normalizeOrTransferSource(req.body?.source);
     const result = await notifyOrToRoomTransfers({
       transfers,
       notifiedKeys: prevKeys,
@@ -20153,30 +20147,38 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
       releaseKeyFn: hooks.releaseKeyFn,
     });
 
-    if (result.processedTransfers.length > 0) {
-      if (Array.isArray(monitorData.orToRoomTransfers)) {
-        cumulativeOrToRoomTransfers = monitorData.orToRoomTransfers;
-      }
-      appendOrToRoomTransferLogs(result.processedTransfers, 'bridge');
-    }
-
     const nextMap = pruneRollingDedupMap(prevMap, result.notifiedKeys, nowMs);
     const changed = !arePayloadsEqual(prevKeys, Object.keys(nextMap)) || result.processedTransfers.length > 0;
     let metadataUpdatedAt: string | null = null;
     if (changed && supabaseAdmin) {
+      const latestMonitor = (await readOrTransferMonitorFromSupabase()) || monitorData || {};
+      const persistedLogs = Array.isArray(latestMonitor.orToRoomTransfers)
+        ? latestMonitor.orToRoomTransfers
+        : cumulativeOrToRoomTransfers;
+      const mergedLogs =
+        result.processedTransfers.length > 0
+          ? appendOrToRoomTransferLogs(result.processedTransfers, eventSource, persistedLogs)
+          : persistedLogs;
+      cumulativeOrToRoomTransfers = mergedLogs;
+
       const nowIso = new Date().toISOString();
-      const latestItem = cumulativeOrToRoomTransfers[0] || null;
+      const latestItem = mergedLogs[0] || null;
+      const hasNewTransfer = result.processedTransfers.length > 0;
       const updatedMonitor = {
-        ...monitorData,
+        ...latestMonitor,
         dayKey: getCairoDateTime().dateStr,
-        orTransferNotifiedAt: nextMap,
-        orToRoomTransfers: cumulativeOrToRoomTransfers,
+        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextMap), nowMs),
+        orToRoomTransfers: mergedLogs,
         orTransferAutomationPaused: paused,
-        lastTransferAt: latestItem ? nowIso : (monitorData.lastTransferAt || null),
-        lastTransferRoute: latestItem ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}` : (monitorData.lastTransferRoute || null),
-        lastTransferRoomType: latestItem ? latestItem.roomType : (monitorData.lastTransferRoomType || null),
+        lastTransferAt: hasNewTransfer && latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
+        lastTransferRoute: hasNewTransfer && latestItem
+          ? `${latestItem.fromRoom || 'OR'} → ${latestItem.toRoom}`
+          : (latestMonitor.lastTransferRoute || null),
+        lastTransferRoomType: hasNewTransfer && latestItem
+          ? latestItem.roomType
+          : (latestMonitor.lastTransferRoomType || null),
       };
-      orTransferNotifiedAt = nextMap;
+      orTransferNotifiedAt = updatedMonitor.orTransferNotifiedAt;
       const { data: upData } = await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso })
@@ -20184,6 +20186,8 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
       const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       metadataUpdatedAt = dbTs;
       invalidateOccupancyResponseCache();
+    } else if (result.processedTransfers.length > 0) {
+      appendOrToRoomTransferLogs(result.processedTransfers, eventSource);
     }
 
     return res.json({

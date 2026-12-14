@@ -19,7 +19,7 @@ export interface OrToRoomTransferItem {
   physician?: string;
   contractor?: string;
   transferTime: string;
-  source?: 'bridge' | 'vercel';
+  source?: 'bridge' | 'vercel' | 'cloudflare';
   status?: 'sent' | 'paused' | 'dry_run';
 }
 
