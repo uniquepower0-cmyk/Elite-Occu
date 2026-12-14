@@ -42,10 +42,13 @@ import {
   buildConfirmWhatsAppKeyboard,
   buildPatient360InlineKeyboard,
   buildReportsInlineKeyboard,
+  buildSheetCategoryItemsKeyboard,
+  buildSheetFormatPickerKeyboard,
   buildSummaryInlineKeyboard,
   buildUnitsInlineKeyboard,
   buildVacantInlineKeyboard,
   checkHealthAlertRecovery,
+  findSheetCatalogItem,
   formatPatient360Card,
   formatShiftHandoverBrief,
   formatUnitsSectionBrief,
@@ -53,8 +56,15 @@ import {
   formatVipsBrief,
   getTelegramOwnerChatIds,
   renderKpiDashboardPng,
+  SHEET_CATEGORIES,
   shouldSendHealthAlert,
+  type SheetCategoryKey,
 } from './server/services/telegramCommandCenter.js';
+import {
+  listWorkbookSheetNames,
+  renderAllWorkbookWorksheetsToPngs,
+  renderExcelWorksheetToSinglePng,
+} from './server/services/telegramSheetImageRenderer.js';
 import {
   fetchReportBufferById,
   queryHospitalData,
@@ -20898,6 +20908,114 @@ const telegramBotHandlers: TelegramBotHandlers = {
         replyText: formatUnitsSectionBrief(unit, unitData),
         replyMarkup: buildUnitsInlineKeyboard(),
         callbackToast: 'Loaded',
+      };
+    }
+    if (data === 'cc:sback') {
+      return {
+        replyText: 'Select a Shift Handover brief or choose a Sheet Category (Image or Excel):',
+        replyMarkup: buildReportsInlineKeyboard(),
+        callbackToast: 'Categories',
+      };
+    }
+    if (data.startsWith('cc:scat:')) {
+      const catKey = data.slice('cc:scat:'.length) as SheetCategoryKey;
+      const catInfo = SHEET_CATEGORIES.find((c) => c.key === catKey);
+      return {
+        replyText: `${catInfo?.title || 'Sheets'} — tap any sheet to choose Image or Excel:`,
+        replyMarkup: buildSheetCategoryItemsKeyboard(catKey),
+        callbackToast: catInfo?.title || 'Sheets',
+      };
+    }
+    if (data.startsWith('cc:sitem:')) {
+      const reportId = data.slice('cc:sitem:'.length);
+      const item = findSheetCatalogItem(reportId);
+      const catKey: SheetCategoryKey = item?.category || 'combined';
+      let subSheets: Array<{ index: number; name: string }> = [];
+      if (item?.isMultiTab) {
+        try {
+          const doc = await fetchReportBufferById(app, reportId, null);
+          const tabs = await listWorkbookSheetNames(doc.buffer);
+          subSheets = tabs.map((t) => ({ index: t.index, name: t.name }));
+        } catch (err: any) {
+          console.warn('[TelegramSheetBrowser] Could not inspect sub-sheets:', err?.message || err);
+        }
+      }
+      const promptText =
+        subSheets.length > 1
+          ? `${item?.label || reportId} (${subSheets.length} sub-sheets)\nChoose All Images, Excel (.xlsx), Both, or tap any single sub-sheet below:`
+          : `${item?.label || reportId}\nChoose Image (1 single PNG), Excel (.xlsx), or Both:`;
+      return {
+        replyText: promptText,
+        replyMarkup: buildSheetFormatPickerKeyboard(reportId, catKey, subSheets),
+        callbackToast: item?.label || reportId,
+      };
+    }
+    if (data.startsWith('cc:simg:')) {
+      const reportId = data.slice('cc:simg:'.length);
+      const item = findSheetCatalogItem(reportId);
+      const doc = await fetchReportBufferById(app, reportId, null);
+      if (item?.isMultiTab) {
+        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label);
+        if (imgs.length === 0) {
+          return { replyText: `No data rows found to render for ${item.label}.`, callbackToast: 'Empty sheet' };
+        }
+        return {
+          photos: imgs.map((im) => ({ buffer: im.buffer, fileName: im.fileName, caption: im.caption })),
+          callbackToast: `Sending ${imgs.length} image(s)`,
+        };
+      }
+      const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
+        sheetIndex: 0,
+        title: item?.label || doc.label,
+      });
+      if (!img) {
+        return { replyText: `No data rows found to render for ${item?.label || reportId}.`, callbackToast: 'Empty sheet' };
+      }
+      return {
+        photo: { buffer: img.buffer, fileName: img.fileName, caption: img.caption },
+        callbackToast: 'Sending image',
+      };
+    }
+    if (data.startsWith('cc:stab:')) {
+      const rest = data.slice('cc:stab:'.length);
+      const lastColon = rest.lastIndexOf(':');
+      const reportId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
+      const tabIdx = lastColon > 0 ? Number(rest.slice(lastColon + 1)) : 0;
+      const item = findSheetCatalogItem(reportId);
+      const doc = await fetchReportBufferById(app, reportId, null);
+      const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
+        sheetIndex: Number.isFinite(tabIdx) ? tabIdx : 0,
+        title: item?.label || doc.label,
+      });
+      if (!img) {
+        return { replyText: `Sub-sheet is empty in ${item?.label || reportId}.`, callbackToast: 'Empty sub-sheet' };
+      }
+      return {
+        photo: { buffer: img.buffer, fileName: img.fileName, caption: img.caption },
+        callbackToast: `Sending ${img.sheetName}`,
+      };
+    }
+    if (data.startsWith('cc:sboth:')) {
+      const reportId = data.slice('cc:sboth:'.length);
+      const item = findSheetCatalogItem(reportId);
+      const doc = await fetchReportBufferById(app, reportId, null);
+      const docs = [{ buffer: doc.buffer, fileName: doc.fileName, caption: doc.label }];
+      if (item?.isMultiTab) {
+        const imgs = await renderAllWorkbookWorksheetsToPngs(doc.buffer, item.label);
+        return {
+          photos: imgs.map((im) => ({ buffer: im.buffer, fileName: im.fileName, caption: im.caption })),
+          documents: docs,
+          callbackToast: `Sending ${imgs.length} image(s) + Excel`,
+        };
+      }
+      const img = await renderExcelWorksheetToSinglePng(doc.buffer, {
+        sheetIndex: 0,
+        title: item?.label || doc.label,
+      });
+      return {
+        ...(img ? { photo: { buffer: img.buffer, fileName: img.fileName, caption: img.caption } } : {}),
+        documents: docs,
+        callbackToast: 'Sending Image + Excel',
       };
     }
     if (data.startsWith('cc:report:')) {

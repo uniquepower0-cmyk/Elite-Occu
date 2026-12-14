@@ -49,7 +49,7 @@ export const MENU_BUTTON_LABELS = {
   VIPS: 'VIPs',
   VACANT: 'Vacant',
   OR_UNITS: 'OR & Units',
-  REPORTS: 'Reports',
+  REPORTS: 'Sheets & Reports',
   ADMIN: 'Admin',
 } as const;
 
@@ -109,29 +109,134 @@ export function buildUnitsInlineKeyboard(): TelegramInlineKeyboardMarkup {
   };
 }
 
+export type SheetCategoryKey = 'combined' | 'occupancy' | 'flow' | 'or_proc' | 'opd';
+
+export interface SheetCatalogItem {
+  id: string;
+  label: string;
+  category: SheetCategoryKey;
+  isMultiTab?: boolean;
+}
+
+export const SHEET_CATEGORIES: Array<{ key: SheetCategoryKey; title: string }> = [
+  { key: 'combined', title: 'Combined Packs (Multi-Sheet)' },
+  { key: 'occupancy', title: 'Occupancy, Vacant & LOS' },
+  { key: 'flow', title: 'Admissions, Discharges & Debts' },
+  { key: 'or_proc', title: 'OR, Cath Lab & Endoscopy' },
+  { key: 'opd', title: 'OPD Clinics' },
+];
+
+export const SHEET_BROWSER_ITEMS: SheetCatalogItem[] = [
+  // Combined Multi-Sheet Packs
+  { id: 'refined_combined', label: 'Refined Combined', category: 'combined', isMultiTab: true },
+  { id: 'duty_combined', label: 'Duty Manager Combined', category: 'combined', isMultiTab: true },
+  { id: 'medical_director_combined', label: 'Medical Director Combined', category: 'combined', isMultiTab: true },
+  { id: 'unified', label: 'Unified Master', category: 'combined', isMultiTab: true },
+  // Occupancy, Vacant & LOS
+  { id: 'occupancy_refined', label: 'Occupancy Refined', category: 'occupancy' },
+  { id: 'occupancy_standard', label: 'Occupancy Standard', category: 'occupancy' },
+  { id: 'occupancy_charts_dashboard', label: 'Charts Dashboard', category: 'occupancy', isMultiTab: true },
+  { id: 'inpatient_by_floor_accommodation', label: 'Floor & Accommodation', category: 'occupancy' },
+  { id: 'vacant_by_category', label: 'Vacant by Category', category: 'occupancy' },
+  { id: 'vacant_rooms_ascending', label: 'Vacant Ascending', category: 'occupancy' },
+  { id: 'closed_units_summary', label: 'Closed Units Summary', category: 'occupancy' },
+  { id: 'inpatient_summary', label: 'Inpatient Summary', category: 'occupancy' },
+  { id: 'los_sheet', label: 'LOS Sheet', category: 'occupancy' },
+  { id: 'specialty_occupancy', label: 'Specialty Occupancy', category: 'occupancy' },
+  // Flow, Debts & Clinical
+  { id: 'entries', label: 'Today Admissions', category: 'flow' },
+  { id: 'exits', label: 'Today Discharges', category: 'flow' },
+  { id: 'dialysis', label: 'Dialysis Sessions', category: 'flow' },
+  { id: 'debts', label: 'Cash Debts', category: 'flow' },
+  { id: 'insured_debts', label: 'Insured Debts', category: 'flow' },
+  { id: 'insured_non_cash', label: 'Insured Non-Cash', category: 'flow' },
+  { id: 'transfers', label: 'Patient Transfers', category: 'flow' },
+  { id: 'early_discharge', label: 'Early Discharge', category: 'flow' },
+  { id: 'exceeding_alos', label: 'Exceeding ALOS', category: 'flow' },
+  { id: 'companion_refined', label: 'Companion Refined', category: 'flow' },
+  { id: 'companion_standard', label: 'Companion Standard', category: 'flow' },
+  // OR & Procedures
+  { id: 'or_combined', label: 'OR Combined Pack', category: 'or_proc', isMultiTab: true },
+  { id: 'or_list_refined', label: 'OR List Refined', category: 'or_proc' },
+  { id: 'or_list_simple_refined', label: 'OR Simple List', category: 'or_proc' },
+  { id: 'or_timeline_refined', label: 'OR Timeline', category: 'or_proc' },
+  { id: 'or_reconciliation_refined', label: 'OR Reconciliation', category: 'or_proc' },
+  { id: 'or_over_list_refined', label: 'OR Over List', category: 'or_proc' },
+  { id: 'or_admissions', label: 'OR Admissions', category: 'or_proc' },
+  { id: 'cathlab_refined', label: 'Cath Lab', category: 'or_proc' },
+  { id: 'endoscopy_refined', label: 'Endoscopy', category: 'or_proc' },
+  // OPD Clinics
+  { id: 'opd_refined', label: 'OPD Schedule', category: 'opd' },
+  { id: 'opd_timeline', label: 'OPD Timeline', category: 'opd' },
+  { id: 'opd_housing', label: 'OPD Housing', category: 'opd' },
+];
+
+export function findSheetCatalogItem(reportId: string): SheetCatalogItem | undefined {
+  return SHEET_BROWSER_ITEMS.find((s) => s.id === reportId);
+}
+
 export function buildReportsInlineKeyboard(): TelegramInlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [{ text: 'Duty Manager Shift Handover', callback_data: 'cc:handover' }],
+      [{ text: 'Combined Packs (Multi-Sheet)', callback_data: 'cc:scat:combined' }],
       [
-        { text: 'Refined Combined', callback_data: 'cc:report:refined_combined' },
-        { text: 'Duty Combined', callback_data: 'cc:report:duty_combined' },
+        { text: 'Occupancy & Vacant', callback_data: 'cc:scat:occupancy' },
+        { text: 'Flow & Debts', callback_data: 'cc:scat:flow' },
       ],
       [
-        { text: 'Medical Director', callback_data: 'cc:report:medical_director_combined' },
-        { text: 'Vacant Rooms', callback_data: 'cc:report:vacant_by_category' },
-      ],
-      [
-        { text: 'OR Combined', callback_data: 'cc:report:or_combined' },
-        { text: 'Cath Lab', callback_data: 'cc:report:cathlab_refined' },
-        { text: 'Endoscopy', callback_data: 'cc:report:endoscopy_refined' },
-      ],
-      [
-        { text: 'Dialysis', callback_data: 'cc:report:dialysis' },
-        { text: 'OPD Clinics', callback_data: 'cc:report:opd_refined' },
+        { text: 'OR & Procedures', callback_data: 'cc:scat:or_proc' },
+        { text: 'OPD Clinics', callback_data: 'cc:scat:opd' },
       ],
     ],
   };
+}
+
+export function buildSheetCategoryItemsKeyboard(
+  categoryKey: SheetCategoryKey
+): TelegramInlineKeyboardMarkup {
+  const items = SHEET_BROWSER_ITEMS.filter((s) => s.category === categoryKey);
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < items.length; i += 2) {
+    const pair = items.slice(i, i + 2).map((item) => ({
+      text: item.label,
+      callback_data: `cc:sitem:${item.id}`,
+    }));
+    rows.push(pair);
+  }
+  rows.push([{ text: '« Back to Categories', callback_data: 'cc:sback' }]);
+  return { inline_keyboard: rows };
+}
+
+export function buildSheetFormatPickerKeyboard(
+  reportId: string,
+  categoryKey: SheetCategoryKey,
+  subSheets: Array<{ index: number; name: string }> = []
+): TelegramInlineKeyboardMarkup {
+  const isMulti = subSheets.length > 1;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: isMulti ? 'All Images' : 'Image (PNG)', callback_data: `cc:simg:${reportId}` },
+      { text: 'Excel (.xlsx)', callback_data: `cc:report:${reportId}` },
+      { text: 'Both', callback_data: `cc:sboth:${reportId}` },
+    ],
+  ];
+
+  // For multi-tab workbooks, expose 1-tap individual sub-sheet image buttons underneath!
+  if (isMulti) {
+    const limited = subSheets.slice(0, 12);
+    for (let i = 0; i < limited.length; i += 2) {
+      rows.push(
+        limited.slice(i, i + 2).map((tab) => ({
+          text: `Sub: ${tab.name.slice(0, 22)}`,
+          callback_data: `cc:stab:${reportId}:${tab.index}`,
+        }))
+      );
+    }
+  }
+
+  rows.push([{ text: '« Back', callback_data: `cc:scat:${categoryKey}` }]);
+  return { inline_keyboard: rows };
 }
 
 export function buildAdminInlineKeyboard(): TelegramInlineKeyboardMarkup {
@@ -242,7 +347,14 @@ export function matchZeroTokenMenuAction(rawText: string): ZeroTokenMenuAction |
   if (low === 'or & units' || low === 'or' || low === 'units' || norm === 'العمليات والوحدات') {
     return 'or_units';
   }
-  if (low === 'reports' || low === 'sheets' || norm === 'التقارير' || norm === 'الشيتات') {
+  if (
+    low === 'reports' ||
+    low === 'sheets' ||
+    low === 'sheets & reports' ||
+    low === 'sheets and reports' ||
+    norm === 'التقارير' ||
+    norm === 'الشيتات'
+  ) {
     return 'reports';
   }
   if (low === 'admin' || low === 'sync' || norm === 'الادمن') {

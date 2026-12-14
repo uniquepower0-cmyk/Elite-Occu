@@ -74,6 +74,11 @@ export interface TelegramRichReply {
     fileName: string;
     caption?: string;
   };
+  photos?: Array<{
+    buffer: Buffer;
+    fileName: string;
+    caption?: string;
+  }>;
   documents?: Array<{
     buffer: Buffer;
     fileName: string;
@@ -401,6 +406,23 @@ export class TelegramBotService {
         replyMarkup: !reply.replyText || reply.replyText.length <= 950 ? reply.replyMarkup : undefined,
       });
       if (reply.replyText && reply.replyText.length > 950) {
+        await this.sendChunkedText(chatId, reply.replyText, undefined, reply.replyMarkup);
+      }
+    } else if (Array.isArray(reply.photos) && reply.photos.length > 0) {
+      await this.sendChatAction(chatId, 'upload_photo');
+      for (let i = 0; i < reply.photos.length; i++) {
+        const p = reply.photos[i];
+        const isLast = i === reply.photos.length - 1;
+        await this.sendPhoto({
+          chatId,
+          photoBuffer: p.buffer,
+          fileName: p.fileName,
+          caption: p.caption,
+          replyToMessageId: i === 0 ? replyToMessageId : undefined,
+          replyMarkup: isLast && !reply.replyText ? reply.replyMarkup : undefined,
+        });
+      }
+      if (reply.replyText) {
         await this.sendChunkedText(chatId, reply.replyText, undefined, reply.replyMarkup);
       }
     } else if (reply.replyText) {

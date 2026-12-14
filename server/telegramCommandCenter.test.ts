@@ -1,7 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import ExcelJS from 'exceljs';
 import {
   buildMainReplyKeyboard,
   buildAutoVipAlertKeyboard,
+  buildReportsInlineKeyboard,
+  buildSheetCategoryItemsKeyboard,
+  buildSheetFormatPickerKeyboard,
   extractDirectPatient360Query,
   formatPatient360Card,
   formatShiftHandoverBrief,
@@ -11,10 +15,17 @@ import {
   isTelegramOwner,
   matchZeroTokenMenuAction,
   renderKpiDashboardPng,
+  SHEET_BROWSER_ITEMS,
+  SHEET_CATEGORIES,
   shouldSendHealthAlert,
   checkHealthAlertRecovery,
   resetHealthAlertState,
 } from './services/telegramCommandCenter';
+import {
+  listWorkbookSheetNames,
+  renderAllWorkbookWorksheetsToPngs,
+  renderExcelWorksheetToSinglePng,
+} from './services/telegramSheetImageRenderer';
 import { TelegramBotService } from './services/telegramBotService';
 import { TelegramAiRouter } from './services/telegramAiRouter';
 import { lookupPatientAcrossApp } from './services/telegramDataBridge';
@@ -322,5 +333,69 @@ describe('Telegram Hospital Command Center', () => {
     expect(card.text).toContain('عبدالله محمد السعيد عبدالله');
     expect(card.text).toContain('ICU Bed 1');
     expect(card.text).not.toContain('مديحه');
+  });
+
+  it('builds 5-category Sheet Browser covering all 37 sheets within Telegram 64-byte callback_data limit', () => {
+    expect(matchZeroTokenMenuAction('Sheets & Reports')).toBe('reports');
+    expect(SHEET_BROWSER_ITEMS.length).toBe(37);
+
+    const rootKb = buildReportsInlineKeyboard();
+    expect(rootKb.inline_keyboard.length).toBeGreaterThanOrEqual(4);
+
+    for (const cat of SHEET_CATEGORIES) {
+      const catKb = buildSheetCategoryItemsKeyboard(cat.key);
+      for (const row of catKb.inline_keyboard) {
+        for (const btn of row) {
+          expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+        }
+      }
+    }
+
+    for (const item of SHEET_BROWSER_ITEMS) {
+      const picker = buildSheetFormatPickerKeyboard(item.id, item.category, [
+        { index: 0, name: 'Occupancy' },
+        { index: 1, name: 'Admissions' },
+      ]);
+      for (const row of picker.inline_keyboard) {
+        for (const btn of row) {
+          expect(Buffer.byteLength(btn.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+        }
+      }
+    }
+  });
+
+  it('renders any Excel sheet or individual sub-sheet (Arabic + English) into 1 single crisp PNG', async () => {
+    const wb = new ExcelJS.Workbook();
+    const ws1 = wb.addWorksheet('Occupancy');
+    ws1.addRow(['Room', 'MRN', 'Patient Name', 'LOS']);
+    ws1.addRow(['ICU Bed 1', '215584', 'عبدالله محمد السعيد عبدالله', 4]);
+    ws1.addRow(['Bed 402 A', '215600', 'فريد كريم محمد سميح', 1]);
+
+    const ws2 = wb.addWorksheet('Discharges');
+    ws2.addRow(['Room', 'Patient Name', 'Status']);
+    ws2.addRow(['Bed 305', 'أحمد سالم عبدالحليم', 'Discharged']);
+
+    const excelBuf = Buffer.from(await wb.xlsx.writeBuffer());
+
+    const sheets = await listWorkbookSheetNames(excelBuf);
+    expect(sheets.map((s) => s.name)).toEqual(['Occupancy', 'Discharges']);
+
+    // Render single sub-sheet #1 ("Discharges")
+    const subImg = await renderExcelWorksheetToSinglePng(excelBuf, {
+      sheetIndex: 1,
+      title: 'Refined Combined',
+    });
+    expect(subImg).not.toBeNull();
+    expect(subImg!.sheetName).toBe('Discharges');
+    expect(subImg!.buffer[0]).toBe(0x89);
+    expect(subImg!.buffer[1]).toBe(0x50);
+    expect(subImg!.buffer[2]).toBe(0x4e);
+    expect(subImg!.buffer[3]).toBe(0x47);
+
+    // Render all tabs in Combined workbook
+    const allImgs = await renderAllWorkbookWorksheetsToPngs(excelBuf, 'Refined Combined');
+    expect(allImgs).toHaveLength(2);
+    expect(allImgs[0].sheetName).toBe('Occupancy');
+    expect(allImgs[1].sheetName).toBe('Discharges');
   });
 });
