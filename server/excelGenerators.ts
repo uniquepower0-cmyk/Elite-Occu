@@ -86,7 +86,11 @@ export async function applyRefinedHeader(workbook: ExcelJS.Workbook, sheet: Exce
   const safeTitle = escapeXml(title);
   const customBg = getCustomHeaderBgInfo();
   const bgKey = customBg?.path || 'fallback';
-  const cacheKey = `${safeTitle}__${bgKey}`;
+  const isLongTitle = title.length > 34;
+  const fontSize = isLongTitle ? 31 : 40;
+  const pillX = isLongTitle ? 130 : 420;
+  const pillWidth = isLongTitle ? 940 : 360;
+  const cacheKey = `${safeTitle}__${bgKey}__${fontSize}`;
 
   let bgBuffer = headerBufferCache.get(cacheKey) || null;
   
@@ -95,8 +99,8 @@ export async function applyRefinedHeader(workbook: ExcelJS.Workbook, sheet: Exce
       try {
         const svgText = `
           <svg width="1200" height="180" viewBox="0 0 1200 180">
-            <rect x="420" y="45" width="360" height="90" rx="16" ry="16" fill="#FFFFFF" fill-opacity="0.12" />
-            <text x="600" y="105" font-family="'Calibri', 'Carlito', 'Cairo', 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="bold" fill="#000000" text-anchor="middle">${safeTitle}</text>
+            <rect x="${pillX}" y="45" width="${pillWidth}" height="90" rx="16" ry="16" fill="#FFFFFF" fill-opacity="0.12" />
+            <text x="600" y="105" font-family="'Calibri', 'Carlito', 'Cairo', 'Segoe UI', Roboto, sans-serif" font-size="${fontSize}" font-weight="bold" fill="#000000" text-anchor="middle">${safeTitle}</text>
           </svg>
         `;
         bgBuffer = await sharp(customBg.path)
@@ -118,8 +122,8 @@ export async function applyRefinedHeader(workbook: ExcelJS.Workbook, sheet: Exce
         const svgText = `
           <svg width="1200" height="180" viewBox="0 0 1200 180">
             <rect width="1200" height="180" fill="#EBF3F5" />
-            <rect x="420" y="45" width="360" height="90" rx="16" ry="16" fill="#FFFFFF" fill-opacity="0.18" />
-            <text x="600" y="105" font-family="'Calibri', 'Carlito', 'Cairo', 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="bold" fill="#000000" text-anchor="middle">${safeTitle}</text>
+            <rect x="${pillX}" y="45" width="${pillWidth}" height="90" rx="16" ry="16" fill="#FFFFFF" fill-opacity="0.18" />
+            <text x="600" y="105" font-family="'Calibri', 'Carlito', 'Cairo', 'Segoe UI', Roboto, sans-serif" font-size="${fontSize}" font-weight="bold" fill="#000000" text-anchor="middle">${safeTitle}</text>
           </svg>
         `;
         bgBuffer = await sharp(Buffer.from(svgText))
@@ -1060,10 +1064,48 @@ export async function addRefinedORReconciliationSheet(
   sheet.getColumn(11).width = 30;
 }
 
+export function formatOrToRoomExcelHeaderTitle(cairoDateStr?: string): string {
+  const raw = String(cairoDateStr || '').trim();
+  const match = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let dt: Date;
+  if (match) {
+    dt = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]), 12, 0, 0));
+  } else {
+    dt = new Date();
+  }
+  try {
+    const weekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Cairo',
+      weekday: 'long',
+    }).format(dt);
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Africa/Cairo',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).formatToParts(dt);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    return `OR to Room Transfers as of ${weekday}, ${get('day')}/${get('month')}/${get('year')}`;
+  } catch {
+    return raw ? `OR to Room Transfers as of ${raw}` : 'OR to Room Transfers';
+  }
+}
+
+export interface OrToRoomExcelOptions {
+  cairoDateStr?: string;
+  applyRefinedHeaderFn?: (
+    workbook: ExcelJS.Workbook,
+    sheet: ExcelJS.Worksheet,
+    title: string,
+    numCols: number,
+  ) => Promise<void>;
+}
+
 /**
- * Generates a downloadable "OR to Room Transfers" Excel sheet using the exact
- * Refined Occupancy Sheet theme and colours (#DDEBF7 header, #B2B2B2 borders,
- * hospital banner & logos) with continuous clean rows and NO separator rows.
+ * Generates a downloadable "OR to Room Transfers" Excel sheet matching Mohanad's
+ * Refined Sheets template (Entry / Exit / DAMA): 90pt hospital banner on Row 1,
+ * #37474F dark slate bilingual header with white bold Calibri 11pt, zebra rows,
+ * color-coded ICU vs Ordinary Room cell, and continuous rows with NO separator rows.
  */
 export async function generateFormattedOrToRoomExcel(
   transfers: Array<{
@@ -1076,6 +1118,7 @@ export async function generateFormattedOrToRoomExcel(
     contractor?: string;
     transferTime?: string;
   }>,
+  options: OrToRoomExcelOptions = {},
 ): Promise<ExcelJS.Workbook> {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('OR to Room', {
@@ -1083,29 +1126,32 @@ export async function generateFormattedOrToRoomExcel(
   });
 
   const numCols = 9;
-  await applyRefinedHeader(
-    workbook,
-    sheet,
-    'OR to Room Transfers / تحويلات العمليات للغرف والعناية',
-    numCols,
-  );
+  sheet.mergeCells('A1:I1');
+  const titleCell = sheet.getCell('A1');
+  titleCell.value = '';
+  titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
+  sheet.getRow(1).height = 90;
+
+  const headerTitle = formatOrToRoomExcelHeaderTitle(options.cairoDateStr);
+  const headerFn = options.applyRefinedHeaderFn || applyRefinedHeader;
+  await headerFn(workbook, sheet, headerTitle, numCols);
 
   const headerLabels = [
-    '#',
-    'From OR',
-    'To Room',
-    'Destination Type',
-    'Patient Name',
-    'MRN',
-    'Physician',
-    'Contractor',
-    'Transfer Time',
+    '# / الرقم',
+    'From OR / من العمليات',
+    'To Room / إلى الغرفة',
+    'Destination / الوجهة',
+    'Patient / اسم المريض',
+    'MRN / الرقم الطبي',
+    'Physician / الطبيب المعالج',
+    'Contract / التعاقد',
+    'Transfer Time / وقت التحويل',
   ];
   const headerRow = sheet.addRow(headerLabels);
-  headerRow.height = 24;
+  headerRow.height = 25;
   headerRow.eachCell((cell) => {
-    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDDEBF7' } };
-    cell.font = { bold: true, size: 11, name: 'Arial', color: { argb: 'FF000000' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF37474F' } };
+    cell.font = { bold: true, size: 11, name: 'Calibri', color: { argb: 'FFFFFFFF' } };
     cell.alignment = { horizontal: 'center', vertical: 'middle' };
     cell.border = {
       top: { style: 'thin', color: { argb: 'FFB2B2B2' } },
@@ -1117,41 +1163,59 @@ export async function generateFormattedOrToRoomExcel(
 
   // Continuous clean data rows — intentionally NO section separator rows
   (transfers || []).forEach((t, idx) => {
+    const rowBg = idx % 2 === 0 ? 'FFFFFFFF' : 'FFF5F7F8';
     const cleanedContractor = cleanContractorForDisplay(t.contractor || '') || 'Cash / Self-Pay';
+    const roomTypeLabel = String(t.roomType || 'Ordinary Room');
+    const isIcu = roomTypeLabel.toUpperCase() === 'ICU';
     const row = sheet.addRow([
       idx + 1,
       formatRoomForSheet(t.fromRoom || 'OR') || 'OR',
       formatRoomForSheet(t.toRoom || '') || String(t.toRoom || '—'),
-      String(t.roomType || 'Ordinary Room'),
+      roomTypeLabel,
       String(t.name || '—'),
       formatMrnForSheet(t.mrn || '') || '—',
       String(t.physician || '—'),
       cleanedContractor,
       String(t.transferTime || '—'),
     ]);
-    row.height = 21;
+    row.height = 24;
     row.eachCell((cell, colNumber) => {
       cell.border = {
-        top: { style: 'thin', color: { argb: 'FFB2B2B2' } },
-        bottom: { style: 'thin', color: { argb: 'FFB2B2B2' } },
-        left: { style: 'thin', color: { argb: 'FFB2B2B2' } },
-        right: { style: 'thin', color: { argb: 'FFB2B2B2' } },
+        top: { style: 'thin', color: { argb: 'FFD2D7D9' } },
+        bottom: { style: 'thin', color: { argb: 'FFD2D7D9' } },
+        left: { style: 'thin', color: { argb: 'FFD2D7D9' } },
+        right: { style: 'thin', color: { argb: 'FFD2D7D9' } },
       };
       cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      const isBold = colNumber === 2 || colNumber === 3 || colNumber === 5;
-      cell.font = { name: 'Arial', size: 10, bold: isBold, color: { argb: 'FF000000' } };
+      if (colNumber === 4) {
+        cell.fill = {
+          type: 'pattern',
+          pattern: 'solid',
+          fgColor: { argb: isIcu ? 'FFFFE4E6' : 'FFF1F5F9' },
+        };
+        cell.font = {
+          name: 'Calibri',
+          size: 11,
+          bold: true,
+          color: { argb: isIcu ? 'FF9F1239' : 'FF334155' },
+        };
+      } else {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowBg } };
+        const isBold = colNumber === 2 || colNumber === 3 || colNumber === 5 || colNumber === 6;
+        cell.font = { name: 'Calibri', size: 11, bold: isBold, color: { argb: 'FF000000' } };
+      }
     });
   });
 
-  sheet.getColumn(1).width = 6;
-  sheet.getColumn(2).width = 14;
-  sheet.getColumn(3).width = 16;
-  sheet.getColumn(4).width = 18;
-  sheet.getColumn(5).width = 30;
-  sheet.getColumn(6).width = 14;
-  sheet.getColumn(7).width = 24;
-  sheet.getColumn(8).width = 24;
-  sheet.getColumn(9).width = 20;
+  sheet.getColumn(1).width = 10;
+  sheet.getColumn(2).width = 20;
+  sheet.getColumn(3).width = 20;
+  sheet.getColumn(4).width = 20;
+  sheet.getColumn(5).width = 32;
+  sheet.getColumn(6).width = 16;
+  sheet.getColumn(7).width = 26;
+  sheet.getColumn(8).width = 26;
+  sheet.getColumn(9).width = 22;
 
   return workbook;
 }

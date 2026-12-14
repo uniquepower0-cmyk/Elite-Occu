@@ -253,47 +253,65 @@ describe('OR to Room Transfer Notifier', () => {
     expect(c2.transfers.find((t) => t.mrn === '4005')).toBeUndefined();
   });
 
-  it('generates a refined OR to Room Excel sheet with #DDEBF7 header and zero separator rows', async () => {
-    const wb = await generateFormattedOrToRoomExcel([
+  it('generates a refined OR to Room Excel sheet matching Entry/Exit/DAMA template with 90pt banner, #37474F bilingual header, zebra rows, and ICU badge', async () => {
+    let capturedBannerTitle = '';
+    const wb = await generateFormattedOrToRoomExcel(
+      [
+        {
+          name: 'Ahmed Ali',
+          mrn: '1001',
+          fromRoom: 'OR-1',
+          toRoom: 'ICU 4',
+          roomType: 'ICU',
+          physician: 'Dr. Khaled',
+          contractor: 'Misr Insurance',
+          transferTime: '2026-12-14 14:35',
+        },
+        {
+          name: 'Mona Hassan',
+          mrn: '2002',
+          fromRoom: 'OR-2',
+          toRoom: '305',
+          roomType: 'Ordinary Room',
+          physician: 'Dr. Tarek',
+          contractor: '',
+          transferTime: '2026-12-14 15:10',
+        },
+      ],
       {
-        name: 'Ahmed Ali',
-        mrn: '1001',
-        fromRoom: 'OR-1',
-        toRoom: 'ICU 4',
-        roomType: 'ICU',
-        physician: 'Dr. Khaled',
-        contractor: 'Misr Insurance',
-        transferTime: '2026-12-13 14:35',
+        cairoDateStr: '2026-12-14',
+        applyRefinedHeaderFn: async (_wb, _sh, title) => {
+          capturedBannerTitle = title;
+        },
       },
-      {
-        name: 'Mona Hassan',
-        mrn: '2002',
-        fromRoom: 'OR-2',
-        toRoom: '305',
-        roomType: 'Ordinary Room',
-        physician: 'Dr. Tarek',
-        contractor: '',
-        transferTime: '2026-12-13 15:10',
-      },
-    ]);
+    );
+
+    expect(capturedBannerTitle).toBe('OR to Room Transfers as of Monday, 14/12/2026');
 
     const sheet = wb.getWorksheet('OR to Room');
     expect(sheet).toBeDefined();
-    // Find header row
-    let headerRowNum = -1;
-    sheet!.eachRow((row, rowNumber) => {
-      if (row.getCell(2).value === 'From OR') {
-        headerRowNum = rowNumber;
-      }
-    });
-    expect(headerRowNum).toBeGreaterThan(0);
-    const headerFill = sheet!.getRow(headerRowNum).getCell(2).fill as any;
-    expect(headerFill?.fgColor?.argb).toBe('FFDDEBF7');
 
-    // Continuous data rows immediately following header with NO separator rows
-    expect(sheet!.getRow(headerRowNum + 1).getCell(5).value).toBe('Ahmed Ali');
-    expect(sheet!.getRow(headerRowNum + 2).getCell(5).value).toBe('Mona Hassan');
-    expect(sheet!.rowCount).toBe(headerRowNum + 2);
+    // Row 1 is reserved for the 90pt hospital banner
+    expect(sheet!.getRow(1).height).toBe(90);
+
+    // Row 2 is the #37474F dark slate bilingual header bar
+    const headerRow = sheet!.getRow(2);
+    expect(headerRow.getCell(1).value).toBe('# / الرقم');
+    expect(headerRow.getCell(2).value).toBe('From OR / من العمليات');
+    expect(headerRow.getCell(5).value).toBe('Patient / اسم المريض');
+    const headerFill = headerRow.getCell(2).fill as any;
+    expect(headerFill?.fgColor?.argb).toBe('FF37474F');
+    expect(headerRow.getCell(2).font?.name).toBe('Calibri');
+    expect(headerRow.getCell(2).font?.color?.argb).toBe('FFFFFFFF');
+
+    // Continuous data rows immediately following Row 2 with NO separator rows
+    expect(sheet!.getRow(3).getCell(5).value).toBe('Ahmed Ali');
+    expect(sheet!.getRow(4).getCell(5).value).toBe('Mona Hassan');
+    expect((sheet!.getRow(3).getCell(4).fill as any)?.fgColor?.argb).toBe('FFFFE4E6'); // ICU highlight
+    expect((sheet!.getRow(4).getCell(4).fill as any)?.fgColor?.argb).toBe('FFF1F5F9'); // Ordinary Room highlight
+    expect((sheet!.getRow(3).getCell(5).fill as any)?.fgColor?.argb).toBe('FFFFFFFF'); // Zebra even
+    expect((sheet!.getRow(4).getCell(5).fill as any)?.fgColor?.argb).toBe('FFF5F7F8'); // Zebra odd
+    expect(sheet!.rowCount).toBe(4);
   });
 
   it('merges newly processed transfers onto persisted logs without wiping or duplicating', () => {

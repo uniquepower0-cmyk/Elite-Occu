@@ -13142,7 +13142,10 @@ app.get('/api/reports/or_to_room_formatted', async (req, res) => {
     await loadData();
     await ensureOrTransferMonitorLoaded();
     const cairoDate = getCairoDateTime().dateStr;
-    const workbook = await generateFormattedOrToRoomExcel(cumulativeOrToRoomTransfers || []);
+    const workbook = await generateFormattedOrToRoomExcel(cumulativeOrToRoomTransfers || [], {
+      cairoDateStr: cairoDate,
+      applyRefinedHeaderFn: applyRefinedHeader,
+    });
     const filename = `OR_to_Room_Transfers_${cairoDate}.xlsx`;
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
