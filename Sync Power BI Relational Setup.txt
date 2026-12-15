@@ -1,0 +1,40 @@
+2. Open Termux and stop the old runner
+
+bash
+tmux kill-session -t bridge 2>/dev/null || true
+pkill -f sync_powerbi_relational.py 2>/dev/null || true
+
+3. Back up the current bridge folder (safety net)
+
+bash
+cp -r ~/bridge ~/bridge.backup.$(date +%Y%m%d)
+
+4. Unzip and replace the files in ~/bridge
+
+bash
+rm -rf ~/bridge-pkg && mkdir -p ~/bridge-pkg
+unzip -o ~/storage/downloads/android-bridge-package.zip -d ~/bridge-pkg
+cp ~/bridge-pkg/sync_powerbi_relational.py ~/bridge/
+cp ~/bridge-pkg/run_bridge.sh ~/bridge/
+cp ~/bridge-pkg/.env ~/bridge/.env
+chmod +x ~/bridge/run_bridge.sh
+
+(Skip the .env copy line if you edited .env directly on the phone and want to keep the phone's version.)
+
+5. Run one test sync in the foreground
+
+bash
+cd ~/bridge && ./run_bridge.sh --once
+
+Wait for it to finish and confirm there are no import or connection errors.
+
+6. Start the new 24/7 runner in tmux
+
+bash
+tmux new-session -d -s bridge "$HOME/bridge/run_bridge.sh"
+
+7. Verify it is running
+
+bash
+tmux ls
+tail -f ~/bridge.log

@@ -116,6 +116,9 @@ export class SyncSupervisor {
   private lastPublishedLogSeq = 0;
   private cachedOtherRunners: RunnerInfo[] = [];
   private cachedOtherLogs: SyncLogEntry[] = [];
+  private cachedRunnersList: RunnerInfo[] = [];
+  private lastControlUpdatedAt: string | null = null;
+  private lastRunnersUpdatedAt: string | null = null;
   private lastRunnersFetchMs = 0;
   private child: ChildProcess | null = null;
   private forceOneOffChild: ChildProcess | null = null;
@@ -363,14 +366,27 @@ export class SyncSupervisor {
     }
   }
 
-  public async loadControlState(): Promise<SyncControlState> {
+  public async loadControlState(force = false): Promise<SyncControlState> {
     if (!this.supabaseAdmin) return this.controlState;
     try {
+      if (!force && this.lastControlUpdatedAt) {
+        const { data: meta } = await this.supabaseAdmin
+          .from('rtdb_nodes')
+          .select('updated_at')
+          .eq('path', 'settings/sync_control')
+          .maybeSingle();
+        if (meta?.updated_at && String(meta.updated_at) === this.lastControlUpdatedAt) {
+          return this.controlState;
+        }
+      }
       const { data } = await this.supabaseAdmin
         .from('rtdb_nodes')
-        .select('data')
+        .select('data, updated_at')
         .eq('path', 'settings/sync_control')
         .maybeSingle();
+      if (data?.updated_at) {
+        this.lastControlUpdatedAt = String(data.updated_at);
+      }
       if (data?.data && typeof data.data === 'object') {
         this.controlState = {
           ...this.controlState,
@@ -383,19 +399,24 @@ export class SyncSupervisor {
   }
 
   public async saveControlState(partial: Partial<SyncControlState>): Promise<SyncControlState> {
-    await this.loadControlState();
+    await this.loadControlState(true);
+    const nowIso = new Date().toISOString();
     this.controlState = {
       ...this.controlState,
       ...partial,
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
     };
     if (this.supabaseAdmin) {
       try {
-        await this.supabaseAdmin.from('rtdb_nodes').upsert({
-          path: 'settings/sync_control',
-          data: this.controlState,
-          updated_at: new Date().toISOString(),
-        });
+        const { data: upData } = await this.supabaseAdmin
+          .from('rtdb_nodes')
+          .upsert({
+            path: 'settings/sync_control',
+            data: this.controlState,
+            updated_at: nowIso,
+          })
+          .select('updated_at');
+        this.lastControlUpdatedAt = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       } catch (_) {}
     }
     return this.controlState;
@@ -458,16 +479,33 @@ export class SyncSupervisor {
     await this.publishHeartbeat();
   }
 
-  public async getActiveRunnersFromSupabase(): Promise<RunnerInfo[]> {
+  public async getActiveRunnersFromSupabase(force = false): Promise<RunnerInfo[]> {
     if (!this.supabaseAdmin) return process.env.VERCEL ? [] : [this.runnerInfo];
     try {
+      const now = Date.now();
+      if (!force && this.lastRunnersUpdatedAt) {
+        const { data: meta } = await this.supabaseAdmin
+          .from('rtdb_nodes')
+          .select('updated_at')
+          .eq('path', 'settings/sync_runners')
+          .maybeSingle();
+        if (meta?.updated_at && String(meta.updated_at) === this.lastRunnersUpdatedAt) {
+          return this.cachedRunnersList.filter((r) => {
+            const hb = new Date(r.lastHeartbeatAt || 0).getTime();
+            return !isNaN(hb) && now - hb < STALE_RUNNER_MS;
+          });
+        }
+      }
       const { data } = await this.supabaseAdmin
         .from('rtdb_nodes')
-        .select('data')
+        .select('data, updated_at')
         .eq('path', 'settings/sync_runners')
         .maybeSingle();
+      if (data?.updated_at) {
+        this.lastRunnersUpdatedAt = String(data.updated_at);
+      }
       const rawRunners: RunnerInfo[] = Array.isArray(data?.data?.runners) ? data.data.runners : [];
-      const now = Date.now();
+      this.cachedRunnersList = rawRunners;
       return rawRunners.filter((r) => {
         const hb = new Date(r.lastHeartbeatAt || 0).getTime();
         return !isNaN(hb) && now - hb < STALE_RUNNER_MS;
@@ -475,6 +513,14 @@ export class SyncSupervisor {
     } catch (_) {
       return process.env.VERCEL ? [] : [this.runnerInfo];
     }
+  }
+
+  public async getRunnerHealthSummary(force = false): Promise<{ control: SyncControlState; runners: RunnerInfo[] }> {
+    const [control, runners] = await Promise.all([
+      this.loadControlState(force),
+      this.getActiveRunnersFromSupabase(force),
+    ]);
+    return { control, runners };
   }
 
   public async publishHeartbeat() {
@@ -511,15 +557,21 @@ export class SyncSupervisor {
         .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
         .slice(-MAX_LOG_LINES);
 
-      await this.supabaseAdmin.from('rtdb_nodes').upsert({
-        path: 'settings/sync_runners',
-        data: {
-          runners: mergedRunners,
-          logs: mergedLogs,
-          updatedAt: new Date().toISOString(),
-        },
-        updated_at: new Date().toISOString(),
-      });
+      const nowIso = new Date().toISOString();
+      const { data: upData } = await this.supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert({
+          path: 'settings/sync_runners',
+          data: {
+            runners: mergedRunners,
+            logs: mergedLogs,
+            updatedAt: nowIso,
+          },
+          updated_at: nowIso,
+        })
+        .select('updated_at');
+      this.lastRunnersUpdatedAt = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
+      this.cachedRunnersList = mergedRunners;
       this.lastPublishedLogSeq = this.logSeq;
     } catch (_) {}
   }

@@ -908,7 +908,13 @@ let orRecentSightings: Record<string, any> = {};
 let orTransferAutomationPaused: boolean = false;
 let cumulativeOrToRoomTransfers: OrTransferLogEntry[] = [];
 let orTransferMonitorHydrated: boolean = false;
+let orTransferMonitorLoadedAt: number = 0;
+let orTransferMonitorCache: Record<string, any> | null = null;
+const OR_TRANSFER_MONITOR_TTL_MS = 30_000;
 let lastOrTransferReconciledSig = "";
+const TELEGRAM_HEALTH_CHECK_INTERVAL_MS = 5 * 60_000;
+let lastTelegramHealthCheckAt = 0;
+let activeTelegramHealthCheckPromise: Promise<void> | null = null;
 let vipDischargeAutomationPaused: boolean = false;
 
 /**
@@ -3691,6 +3697,23 @@ async function executeLoadData(force = false) {
           }
         }
         if (typeof meta.vipDischargeAutomationPaused === 'boolean') vipDischargeAutomationPaused = meta.vipDischargeAutomationPaused;
+      }
+
+      // Dedicated OR -> Room/ICU transfer monitor node (hydrated via 2-stage loadData diffing)
+      if (stateMap[OR_TRANSFER_MONITOR_PATH] && typeof stateMap[OR_TRANSFER_MONITOR_PATH] === 'object') {
+        const m = stateMap[OR_TRANSFER_MONITOR_PATH];
+        const nowMs = Date.now();
+        orTransferMonitorCache = m;
+        orTransferMonitorHydrated = true;
+        orTransferMonitorLoadedAt = nowMs;
+        orRecentSightings = pruneOrSightings(m.orRecentSightings, nowMs);
+        orTransferNotifiedAt = pruneRollingDedupMap(m.orTransferNotifiedAt, undefined, nowMs);
+        if (typeof m.orTransferAutomationPaused === 'boolean') {
+          orTransferAutomationPaused = m.orTransferAutomationPaused;
+        }
+        if (Array.isArray(m.orToRoomTransfers)) {
+          cumulativeOrToRoomTransfers = m.orToRoomTransfers;
+        }
       }
     } else if (stateMap['state/dataset']) {
       // Fallback for legacy state/dataset single row if present
@@ -10791,11 +10814,25 @@ async function readOrTransferMonitorFromSupabase(): Promise<Record<string, any> 
   return null;
 }
 
-async function ensureOrTransferMonitorLoaded(): Promise<Record<string, any>> {
+function cacheOrTransferMonitorState(data: Record<string, any>, updatedAt?: string | null): void {
   const nowMs = Date.now();
+  orTransferMonitorCache = data;
+  orTransferMonitorHydrated = true;
+  orTransferMonitorLoadedAt = nowMs;
+  inMemoryStateMap[OR_TRANSFER_MONITOR_PATH] = data;
+  if (updatedAt) {
+    inMemoryNodeTimestamps[OR_TRANSFER_MONITOR_PATH] = String(updatedAt);
+  }
+}
+
+async function ensureOrTransferMonitorLoaded(force = false): Promise<Record<string, any>> {
+  const nowMs = Date.now();
+  if (!force && orTransferMonitorHydrated && orTransferMonitorCache && nowMs - orTransferMonitorLoadedAt < OR_TRANSFER_MONITOR_TTL_MS) {
+    return orTransferMonitorCache;
+  }
   const d = await readOrTransferMonitorFromSupabase();
   if (d) {
-    orTransferMonitorHydrated = true;
+    cacheOrTransferMonitorState(d);
     orRecentSightings = pruneOrSightings(d.orRecentSightings, nowMs);
     orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs);
     if (typeof d.orTransferAutomationPaused === 'boolean') {
@@ -10831,7 +10868,7 @@ function createSupabaseOrTransferClaimHooks() {
       return true;
     }
     try {
-      const monitorData = await ensureOrTransferMonitorLoaded();
+      const monitorData = await ensureOrTransferMonitorLoaded(true);
       const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
       if (cleanKeys.some((k) => k in existingMap)) {
         orTransferNotifiedAt = existingMap;
@@ -10853,6 +10890,7 @@ function createSupabaseOrTransferClaimHooks() {
         return false;
       }
       orTransferNotifiedAt = nextMap;
+      cacheOrTransferMonitorState(updatedMonitor, nowIso);
       return true;
     } catch (err: any) {
       console.warn(`[OR Transfer Claim] Exception claiming ${cleanKeys[0]}:`, err?.message || err);
@@ -10869,7 +10907,7 @@ function createSupabaseOrTransferClaimHooks() {
     orTransferNotifiedAt = localMap;
     if (!supabaseAdmin) return;
     try {
-      const monitorData = await ensureOrTransferMonitorLoaded();
+      const monitorData = await ensureOrTransferMonitorLoaded(true);
       const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
       if (!cleanKeys.some((k) => k in existingMap)) return;
       for (const k of cleanKeys) delete existingMap[k];
@@ -10883,6 +10921,7 @@ function createSupabaseOrTransferClaimHooks() {
         .from('rtdb_nodes')
         .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
       orTransferNotifiedAt = existingMap;
+      cacheOrTransferMonitorState(updatedMonitor, nowIso);
     } catch (err: any) {
       console.warn(`[OR Transfer Claim] Non-fatal error releasing ${cleanKeys[0]}:`, err?.message || err);
     }
@@ -11014,6 +11053,7 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
       await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
+      cacheOrTransferMonitorState(updatedMonitor, nowIso);
       invalidateOccupancyResponseCache();
     } catch (err: any) {
       console.warn('[OR Transfer WhatsApp] Non-fatal monitor persist warning:', err?.message || err);
@@ -20132,7 +20172,7 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
 
     const enabled = isOrTransferWhatsappEnabled();
     const nowMs = Date.now();
-    const monitorData = await ensureOrTransferMonitorLoaded();
+    const monitorData = await ensureOrTransferMonitorLoaded(true);
 
     const paused = Boolean(monitorData.orTransferAutomationPaused);
     orTransferAutomationPaused = paused;
@@ -20188,6 +20228,7 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
         .select('updated_at');
       const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       metadataUpdatedAt = dbTs;
+      cacheOrTransferMonitorState(updatedMonitor, dbTs);
       invalidateOccupancyResponseCache();
     } else if (result.processedTransfers.length > 0) {
       appendOrToRoomTransferLogs(result.processedTransfers, eventSource);
@@ -20212,7 +20253,7 @@ app.post('/api/whatsapp/or-transfer-automation-pause', async (req, res) => {
   try {
     const nextPaused = Boolean(req.body?.paused);
     const nowIso = new Date().toISOString();
-    const monitorData = await ensureOrTransferMonitorLoaded();
+    const monitorData = await ensureOrTransferMonitorLoaded(true);
 
     orTransferAutomationPaused = nextPaused;
     const updatedMonitor = {
@@ -20234,6 +20275,7 @@ app.post('/api/whatsapp/or-transfer-automation-pause', async (req, res) => {
       }
     }
 
+    cacheOrTransferMonitorState(updatedMonitor, nowIso);
     invalidateOccupancyResponseCache();
     console.log(`[OR Transfer WhatsApp] Automation ${nextPaused ? 'PAUSED' : 'RESUMED'} via OR to Room tab.`);
     return res.json({ success: true, paused: nextPaused });
@@ -20587,6 +20629,8 @@ const telegramToolExecutors = {
 };
 
 async function buildTelegramSummaryRichReply(title = 'Hospital Occupancy Snapshot') {
+  // Pre-warm shared state once so parallel internal queries never stampede cold starts
+  await loadData(false).catch(() => {});
   const [summary, vacant, vips, orData] = await Promise.all([
     queryHospitalData(app, 'summary'),
     queryHospitalData(app, 'vacant_rooms'),
@@ -20707,67 +20751,84 @@ async function notifyTelegramOwnersExecutiveBriefing(label: string): Promise<voi
   }
 }
 
-async function evaluateTelegramSystemHealthAlerts(): Promise<void> {
+async function evaluateTelegramSystemHealthAlerts(force = false): Promise<void> {
   if (!telegramBotService.isConfigured()) return;
   const owners = getTelegramOwnerChatIds();
   if (owners.length === 0) return;
-  try {
-    const fullSync = await syncSupervisor.getFullStatus();
-    const runners = Array.isArray(fullSync?.runners) ? fullSync.runners : [];
-    const nowMs = Date.now();
-    const OFFLINE_MS = 15 * 60 * 1000;
-    const STALE_HIS_MS = 2 * 60 * 60 * 1000;
 
-    if (runners.length > 0) {
-      const anyOnline = runners.some((r) => {
-        const ts = Date.parse(String(r.lastHeartbeatAt || ''));
-        return Number.isFinite(ts) && nowMs - ts <= OFFLINE_MS;
-      });
-      if (!anyOnline) {
-        if (shouldSendHealthAlert('sync_runners_offline')) {
-          const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• All Python sync runners have been offline for >15 minutes.`;
-          for (const chatId of owners) {
-            await telegramBotService
-              .sendMessage(chatId, msg, undefined, {
-                inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
-              })
-              .catch(() => {});
-          }
-        }
-      } else if (checkHealthAlertRecovery('sync_runners_offline')) {
-        for (const chatId of owners) {
-          await telegramBotService
-            .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): Python sync bridge is back online.`)
-            .catch(() => {});
-        }
-      }
-    }
-
-    const lastDbTs = lastKnownDatabaseUpdatedAt ? Date.parse(lastKnownDatabaseUpdatedAt) : NaN;
-    if (Number.isFinite(lastDbTs)) {
-      if (nowMs - lastDbTs > STALE_HIS_MS) {
-        if (shouldSendHealthAlert('his_sync_stale')) {
-          const minsAgo = Math.round((nowMs - lastDbTs) / 60000);
-          const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• HIS occupancy data has not updated for ${minsAgo} minutes (>2h).`;
-          for (const chatId of owners) {
-            await telegramBotService
-              .sendMessage(chatId, msg, undefined, {
-                inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
-              })
-              .catch(() => {});
-          }
-        }
-      } else if (checkHealthAlertRecovery('his_sync_stale')) {
-        for (const chatId of owners) {
-          await telegramBotService
-            .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): HIS occupancy sync is fresh again.`)
-            .catch(() => {});
-        }
-      }
-    }
-  } catch (err: any) {
-    console.warn('[TelegramHealthAlert] Non-fatal warning:', err?.message || err);
+  const nowCheckMs = Date.now();
+  if (!force && lastTelegramHealthCheckAt > 0 && nowCheckMs - lastTelegramHealthCheckAt < TELEGRAM_HEALTH_CHECK_INTERVAL_MS) {
+    return;
   }
+  if (activeTelegramHealthCheckPromise) {
+    return activeTelegramHealthCheckPromise;
+  }
+
+  lastTelegramHealthCheckAt = nowCheckMs;
+  const task = (async () => {
+    try {
+      const healthSummary = await syncSupervisor.getRunnerHealthSummary(force);
+      const runners = Array.isArray(healthSummary?.runners) ? healthSummary.runners : [];
+      const nowMs = Date.now();
+      const OFFLINE_MS = 15 * 60 * 1000;
+      const STALE_HIS_MS = 2 * 60 * 60 * 1000;
+
+      if (runners.length > 0) {
+        const anyOnline = runners.some((r) => {
+          const ts = Date.parse(String(r.lastHeartbeatAt || ''));
+          return Number.isFinite(ts) && nowMs - ts <= OFFLINE_MS;
+        });
+        if (!anyOnline) {
+          if (shouldSendHealthAlert('sync_runners_offline')) {
+            const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• All Python sync runners have been offline for >15 minutes.`;
+            for (const chatId of owners) {
+              await telegramBotService
+                .sendMessage(chatId, msg, undefined, {
+                  inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
+                })
+                .catch(() => {});
+            }
+          }
+        } else if (checkHealthAlertRecovery('sync_runners_offline')) {
+          for (const chatId of owners) {
+            await telegramBotService
+              .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): Python sync bridge is back online.`)
+              .catch(() => {});
+          }
+        }
+      }
+
+      const lastDbTs = lastKnownDatabaseUpdatedAt ? Date.parse(lastKnownDatabaseUpdatedAt) : NaN;
+      if (Number.isFinite(lastDbTs)) {
+        if (nowMs - lastDbTs > STALE_HIS_MS) {
+          if (shouldSendHealthAlert('his_sync_stale')) {
+            const minsAgo = Math.round((nowMs - lastDbTs) / 60000);
+            const msg = `System Health Alert (${getCairoDateTime().fullStr})\n• HIS occupancy data has not updated for ${minsAgo} minutes (>2h).`;
+            for (const chatId of owners) {
+              await telegramBotService
+                .sendMessage(chatId, msg, undefined, {
+                  inline_keyboard: [[{ text: 'Run Sync Now', callback_data: 'cc:sync:run-now' }]],
+                })
+                .catch(() => {});
+            }
+          }
+        } else if (checkHealthAlertRecovery('his_sync_stale')) {
+          for (const chatId of owners) {
+            await telegramBotService
+              .sendMessage(chatId, `Recovered (${getCairoDateTime().fullStr}): HIS occupancy sync is fresh again.`)
+              .catch(() => {});
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[TelegramHealthAlert] Non-fatal warning:', err?.message || err);
+    } finally {
+      activeTelegramHealthCheckPromise = null;
+    }
+  })();
+
+  activeTelegramHealthCheckPromise = task;
+  return task;
 }
 
 function resolveCronImageKeyFromSubSheetName(subSheetName?: string | null): string | null {
@@ -21091,6 +21152,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       };
     }
     if (action === 'handover') {
+      await loadData(false).catch(() => {});
       const [summary, vips, vacant, orSchedule, exceedingAlos, cashDebts] = await Promise.all([
         queryHospitalData(app, 'summary'),
         queryHospitalData(app, 'vip'),
@@ -21374,9 +21436,9 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       const action = data.slice('cc:sync:'.length);
       if (action === 'status') {
-        const fullSync = await syncSupervisor.getFullStatus();
-        const control = fullSync?.control || { paused: false };
-        const runners = Array.isArray(fullSync?.runners) ? fullSync.runners : [];
+        const healthSummary = await syncSupervisor.getRunnerHealthSummary();
+        const control = healthSummary?.control || { paused: false };
+        const runners = Array.isArray(healthSummary?.runners) ? healthSummary.runners : [];
         const lines = [
           `Sync Bridge Status`,
           `• Desired State: ${control.paused ? 'PAUSED' : 'RUNNING'}`,
@@ -23371,11 +23433,21 @@ app.get('/api/admin/bridge-release', async (req, res) => {
     if (!supabaseAdmin) {
       return res.json({ success: true, release: null });
     }
-    const { data: row } = await supabaseAdmin
+    // Read lightweight ~200B metadata node first (avoids downloading 306 KB scriptContent on every Maintenance tab open)
+    let { data: row } = await supabaseAdmin
       .from('rtdb_nodes')
       .select('data, updated_at')
-      .eq('path', 'settings/bridge_release')
+      .eq('path', 'settings/bridge_release_meta')
       .maybeSingle();
+    if (!row?.data) {
+      // Backward-compatible fallback for releases published before settings/bridge_release_meta existed
+      const legacy = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data, updated_at')
+        .eq('path', 'settings/bridge_release')
+        .maybeSingle();
+      row = legacy.data;
+    }
     const d = row?.data && typeof row.data === 'object' ? (row.data as Record<string, any>) : null;
     if (!d) {
       return res.json({ success: true, release: null });
@@ -23427,23 +23499,33 @@ app.post('/api/admin/bridge-release', async (req, res) => {
       return res.status(500).json({ success: false, error: 'Supabase admin client is not configured.' });
     }
 
-    const releasePayload = {
+    const releaseMeta = {
       releaseId,
       sha256,
       sizeBytes,
       notes,
       publishedAt,
       publishedBy: email,
+    };
+    const releasePayload = {
+      ...releaseMeta,
       scriptContent,
     };
 
     const { error: relErr } = await supabaseAdmin
       .from('rtdb_nodes')
-      .upsert({
-        path: 'settings/bridge_release',
-        data: releasePayload,
-        updated_at: publishedAt,
-      });
+      .upsert([
+        {
+          path: 'settings/bridge_release',
+          data: releasePayload,
+          updated_at: publishedAt,
+        },
+        {
+          path: 'settings/bridge_release_meta',
+          data: releaseMeta,
+          updated_at: publishedAt,
+        },
+      ]);
     if (relErr) {
       return res.status(500).json({ success: false, error: relErr.message });
     }

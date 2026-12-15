@@ -30,6 +30,7 @@ export const STATE_AND_APP_SETTINGS_PATHS: readonly string[] = [
   'state/or_list',
   'state/opd_list',
   'state/registry',
+  'state/or_transfer_monitor',
   'settings/vip_cases',
   'settings/early_discharge_rooms',
   'settings/pending_discharges',

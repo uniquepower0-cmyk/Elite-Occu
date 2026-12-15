@@ -1515,15 +1515,37 @@ def fortinet_reconnect(
 
 # --- SUPABASE STATE FETCHING ---
 
+_supabase_state_cache: dict[str, Any] = {
+    "cairo_date": "",
+    "data": {},
+    "updated_at": {},
+}
+_last_control_updated_at: str = ""
+
+
+def invalidate_supabase_state_cache(paths: Optional[list[str]] = None) -> None:
+    """Clears cached Supabase state nodes (all or specific paths) so next fetch pulls fresh payloads."""
+    if not paths:
+        _supabase_state_cache["cairo_date"] = ""
+        _supabase_state_cache["data"] = {}
+        _supabase_state_cache["updated_at"] = {}
+        return
+    for p in paths:
+        _supabase_state_cache["data"].pop(p, None)
+        _supabase_state_cache["updated_at"].pop(p, None)
+
+
 def fetch_existing_supabase_state(
     cairo_date_str: Optional[str] = None,
     session_override: Optional[Any] = None,
     max_retries: int = 3,
     retry_delay_sec: float = 1.5,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Fetches and partitions existing state nodes from Supabase in two mobile-resilient batches.
+    """Fetches and partitions existing state nodes from Supabase in two mobile-resilient batches,
+    with 2-stage updated_at diffing on warm cycles to minimize Supabase egress.
 
-    FAIL-CLOSED: Returns `fetch_ok: False` if either batch fails after retries so callers
+    FAIL-CLOSED: Returns `fetch_ok: False` if any stage/batch fails after retries so callers
     MUST abort the sync cycle rather than overwriting live discharges/dialysis/entries with empty state.
     """
     if not cairo_date_str:
@@ -1533,13 +1555,86 @@ def fetch_existing_supabase_state(
         "state/metadata,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index",
         "state/occupancy,state/registry",
     )
+    all_paths_csv = ",".join(node_batches)
+    all_paths_list = [p.strip() for p in all_paths_csv.split(",") if p.strip()]
     state_map: dict[str, Any] = {}
     time_map: dict[str, Any] = {}
     fetch_ok = True
     fetch_error = ""
 
     session = session_override or get_supabase_session()
-    for batch_idx, batch_paths in enumerate(node_batches, start=1):
+
+    # Warm-cache 2-stage diffing: when cache already exists for today's Cairo date,
+    # check only path,updated_at (~300B) first and fetch full data ONLY for changed paths.
+    cache_warm = (
+        use_cache
+        and _supabase_state_cache.get("cairo_date") == cairo_date_str
+        and bool(_supabase_state_cache.get("updated_at"))
+    )
+    batches_to_fetch: list[str] = list(node_batches)
+
+    if cache_warm:
+        meta_url = f"{SUPABASE_REST_URL}?path=in.({all_paths_csv})&select=path,updated_at"
+        meta_ok = False
+        last_meta_err = ""
+        remote_ts_map: dict[str, Any] = {}
+        for attempt in range(1, max(1, max_retries) + 1):
+            try:
+                res = session.get(meta_url, timeout=20, verify=SUPABASE_SSL_VERIFY)
+                status = getattr(res, "status_code", 0)
+                if status == 200:
+                    rows = res.json()
+                    if isinstance(rows, list):
+                        for record in rows:
+                            if isinstance(record, dict) and record.get("path"):
+                                remote_ts_map[str(record["path"])] = record.get("updated_at")
+                        meta_ok = True
+                        break
+                    last_meta_err = f"Unexpected JSON response type ({type(rows).__name__})"
+                else:
+                    last_meta_err = f"HTTP {status}: {str(getattr(res, 'text', ''))[:160]}"
+            except Exception as e:
+                last_meta_err = f"{type(e).__name__}: {e}"
+
+            if attempt < max_retries:
+                log(
+                    f"[State Fetch] Metadata stage attempt {attempt}/{max_retries} failed ({last_meta_err}); retrying...",
+                    level="warning",
+                )
+                if retry_delay_sec > 0:
+                    time.sleep(retry_delay_sec * attempt)
+
+        if not meta_ok:
+            fetch_ok = False
+            fetch_error = f"metadata stage failed after {max_retries} attempt(s): {last_meta_err}"
+            log(f"Notice: Failed to fetch existing state metadata from Supabase ({fetch_error})", level="error")
+            batches_to_fetch = []
+        else:
+            cached_data: dict[str, Any] = _supabase_state_cache["data"]
+            cached_ts: dict[str, Any] = _supabase_state_cache["updated_at"]
+            changed_paths: list[str] = []
+            for p in all_paths_list:
+                if p not in remote_ts_map:
+                    # Path no longer exists in Supabase; do not reuse stale cache
+                    continue
+                if p in cached_data and cached_ts.get(p) == remote_ts_map.get(p) and remote_ts_map.get(p):
+                    state_map[p] = cached_data[p]
+                    time_map[p] = cached_ts[p]
+                else:
+                    changed_paths.append(p)
+            batches_to_fetch = []
+            if changed_paths:
+                # Partition changed paths preserving the heavy batch separation for mobile resilience
+                heavy_set = {"state/occupancy", "state/registry"}
+                light_changed = [p for p in changed_paths if p not in heavy_set]
+                heavy_changed = [p for p in changed_paths if p in heavy_set]
+                if light_changed:
+                    batches_to_fetch.append(",".join(light_changed))
+                if heavy_changed:
+                    batches_to_fetch.append(",".join(heavy_changed))
+
+    total_batches = max(1, len(batches_to_fetch))
+    for batch_idx, batch_paths in enumerate(batches_to_fetch, start=1):
         get_url = f"{SUPABASE_REST_URL}?path=in.({batch_paths})&select=path,data,updated_at"
         batch_ok = False
         last_err = ""
@@ -1566,7 +1661,7 @@ def fetch_existing_supabase_state(
 
             if attempt < max_retries:
                 log(
-                    f"[State Fetch] Batch {batch_idx}/2 attempt {attempt}/{max_retries} failed ({last_err}); retrying...",
+                    f"[State Fetch] Batch {batch_idx}/{total_batches} attempt {attempt}/{max_retries} failed ({last_err}); retrying...",
                     level="warning",
                 )
                 if retry_delay_sec > 0:
@@ -1574,9 +1669,14 @@ def fetch_existing_supabase_state(
 
         if not batch_ok:
             fetch_ok = False
-            fetch_error = f"batch {batch_idx}/2 failed after {max_retries} attempt(s): {last_err}"
+            fetch_error = f"batch {batch_idx}/{total_batches} failed after {max_retries} attempt(s): {last_err}"
             log(f"Notice: Failed to fetch existing state from Supabase ({fetch_error})", level="error")
             break
+
+    if fetch_ok and use_cache:
+        _supabase_state_cache["cairo_date"] = cairo_date_str
+        _supabase_state_cache["data"] = dict(state_map)
+        _supabase_state_cache["updated_at"] = dict(time_map)
 
     if not fetch_ok:
         return {
@@ -6457,21 +6557,36 @@ def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
 
 
 def poll_standalone_control(init_only: bool = False) -> None:
-    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart / OTA Update commands."""
-    global _last_seen_run_now_id, _last_seen_restart_id, _is_paused
+    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart / OTA Update commands.
+    Uses a 2-stage ~40B updated_at check before downloading the JSON data payload.
+    """
+    global _last_seen_run_now_id, _last_seen_restart_id, _is_paused, _last_control_updated_at
     if not SUPABASE_KEY:
         return
     try:
         _runner_state["scriptSha256"] = _LOCAL_SCRIPT_SHA256
         session = get_supabase_session()
+        if not init_only and _last_control_updated_at:
+            meta_res = session.get(
+                f"{SUPABASE_REST_URL}?path=eq.settings/sync_control&select=updated_at",
+                timeout=10,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+            if meta_res.status_code == 200 and meta_res.json():
+                remote_ts = str(meta_res.json()[0].get("updated_at") or "")
+                if remote_ts and remote_ts == _last_control_updated_at:
+                    return
         res = session.get(
-            f"{SUPABASE_REST_URL}?path=eq.settings/sync_control&select=data",
+            f"{SUPABASE_REST_URL}?path=eq.settings/sync_control&select=data,updated_at",
             timeout=10,
             verify=SUPABASE_SSL_VERIFY,
         )
         if res.status_code != 200 or not res.json():
             return
-        ctrl = res.json()[0].get("data") or {}
+        row0 = res.json()[0]
+        if row0.get("updated_at"):
+            _last_control_updated_at = str(row0.get("updated_at"))
+        ctrl = row0.get("data") or {}
         run_now_id = int(ctrl.get("runNowRequestId") or 0)
         restart_id = int(ctrl.get("restartRequestId") or 0)
         paused_flag = bool(ctrl.get("paused"))
@@ -6600,7 +6715,7 @@ if __name__ == "__main__":
             schedule.run_pending()
 
         now_ts = time.time()
-        if now_ts - _last_ctrl_ts >= 20.0:
+        if now_ts - _last_ctrl_ts >= 30.0:
             _last_ctrl_ts = now_ts
             poll_standalone_control(init_only=False)
         if now_ts - _last_hb_ts >= 60.0:
