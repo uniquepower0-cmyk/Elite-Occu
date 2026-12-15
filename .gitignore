@@ -19,3 +19,7 @@ __pycache__/
 
 # Local Android bridge deployment bundle (contains .env secrets)
 android-bridge-package.zip
+
+# Antigravity workspace MCP secrets (per-project account tokens)
+.agents/plugins/project-services/mcp_config.json
+.env.mcp
