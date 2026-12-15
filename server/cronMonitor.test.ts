@@ -51,12 +51,12 @@ describe('cronMonitorService', () => {
     );
   });
 
-  it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule', () => {
+  it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule and recipient routing', () => {
     const morning = buildMorning9amItems();
     expect(morning).toEqual([
-      { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
-      { key: 'simple_or_list', dayMode: 'today' },
-      { key: 'vip_sbar_text', dayMode: 'today' },
+      { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'], targets: ['deputy'] },
+      { key: 'simple_or_list', dayMode: 'today', targets: ['deputy'] },
+      { key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] },
     ]);
 
     const night = buildNight1150pmItems();
@@ -72,8 +72,23 @@ describe('cronMonitorService', () => {
       vip_cases_text: 'today',
     });
 
+    const targetsByKey = Object.fromEntries(night.map((i) => [i.key, i.targets]));
+    expect(targetsByKey).toEqual({
+      combined_sheets: ['deputy'],
+      insured_non_cash: ['elite_buzz'],
+      simple_or_list: ['deputy', 'elite_buzz', 'doctor_call'],
+      endoscopy_list: ['deputy'],
+      cathlab_list: ['deputy'],
+      opd_schedule: ['deputy'],
+      empty_rooms_ascending: ['elite_buzz'],
+      vip_cases_text: ['deputy'],
+    });
+    expect(night.find((i) => i.key === 'combined_sheets')?.partTargets).toEqual({
+      occupancy: ['deputy', 'doctor_call'],
+    });
+
     const midnight = buildMidnight1230amVipSbarItems();
-    expect(midnight).toEqual([{ key: 'vip_sbar_text', dayMode: 'today' }]);
+    expect(midnight).toEqual([{ key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] }]);
   });
 
   it('extracts SBAR author and date+time from colAI/notes and falls back to colAG', () => {

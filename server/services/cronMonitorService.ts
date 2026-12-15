@@ -1,4 +1,5 @@
 import { formatArabicWeekdayAndDate } from '../procedureExcelGenerator.js';
+import type { WhatsAppRecipientChannel } from './greenApiService.js';
 
 export type CronJobKey =
   | 'whatsapp_morning'
@@ -33,6 +34,8 @@ export interface SelectedReportItem {
   key: CronReportItemKey;
   dayMode?: ReportDayMode;
   combinedSubset?: CombinedSheetPart[];
+  targets?: WhatsAppRecipientChannel[];
+  partTargets?: Partial<Record<CombinedSheetPart, WhatsAppRecipientChannel[]>>;
 }
 
 export interface CronRunItemOutcome {
@@ -40,6 +43,7 @@ export interface CronRunItemOutcome {
   label: string;
   dayMode?: ReportDayMode;
   targetDate?: string;
+  targets?: WhatsAppRecipientChannel[];
   status: 'sent' | 'sent_empty_notice' | 'skipped' | 'error';
   sentCount: number;
   note?: string;
@@ -59,6 +63,7 @@ export interface CronRunRecord {
   sentTexts: number;
   skippedCount: number;
   summary: string;
+  deliveredChannels?: WhatsAppRecipientChannel[];
   items?: CronRunItemOutcome[];
   errors?: string[];
 }
@@ -87,27 +92,32 @@ export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
 
 export function buildMorning9amItems(): SelectedReportItem[] {
   return [
-    { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'] },
-    { key: 'simple_or_list', dayMode: 'today' },
-    { key: 'vip_sbar_text', dayMode: 'today' },
+    { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'], targets: ['deputy'] },
+    { key: 'simple_or_list', dayMode: 'today', targets: ['deputy'] },
+    { key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] },
   ];
 }
 
 export function buildNight1150pmItems(): SelectedReportItem[] {
   return [
-    { key: 'combined_sheets', dayMode: 'today' },
-    { key: 'insured_non_cash', dayMode: 'today' },
-    { key: 'simple_or_list', dayMode: 'tomorrow' },
-    { key: 'endoscopy_list', dayMode: 'tomorrow' },
-    { key: 'cathlab_list', dayMode: 'tomorrow' },
-    { key: 'opd_schedule', dayMode: 'tomorrow' },
-    { key: 'empty_rooms_ascending', dayMode: 'today' },
-    { key: 'vip_cases_text', dayMode: 'today' },
+    {
+      key: 'combined_sheets',
+      dayMode: 'today',
+      targets: ['deputy'],
+      partTargets: { occupancy: ['deputy', 'doctor_call'] },
+    },
+    { key: 'insured_non_cash', dayMode: 'today', targets: ['elite_buzz'] },
+    { key: 'simple_or_list', dayMode: 'tomorrow', targets: ['deputy', 'elite_buzz', 'doctor_call'] },
+    { key: 'endoscopy_list', dayMode: 'tomorrow', targets: ['deputy'] },
+    { key: 'cathlab_list', dayMode: 'tomorrow', targets: ['deputy'] },
+    { key: 'opd_schedule', dayMode: 'tomorrow', targets: ['deputy'] },
+    { key: 'empty_rooms_ascending', dayMode: 'today', targets: ['elite_buzz'] },
+    { key: 'vip_cases_text', dayMode: 'today', targets: ['deputy'] },
   ];
 }
 
 export function buildMidnight1230amVipSbarItems(): SelectedReportItem[] {
-  return [{ key: 'vip_sbar_text', dayMode: 'today' }];
+  return [{ key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] }];
 }
 
 export interface VipSbarEntryInput {
@@ -402,12 +412,16 @@ export class CronMonitorHistoryStore {
       errors: Array.isArray(record.errors) && record.errors.length > 0
         ? record.errors.slice(0, 6).map((e) => String(e).slice(0, 200))
         : undefined,
+      deliveredChannels: Array.isArray(record.deliveredChannels) && record.deliveredChannels.length > 0
+        ? record.deliveredChannels
+        : undefined,
       items: Array.isArray(record.items) && record.items.length > 0
         ? record.items.map((it) => ({
             key: it.key,
             label: it.label,
             dayMode: it.dayMode,
             targetDate: it.targetDate,
+            targets: Array.isArray(it.targets) && it.targets.length > 0 ? it.targets : undefined,
             status: it.status,
             sentCount: it.sentCount,
             note: it.note ? String(it.note).slice(0, 120) : undefined,

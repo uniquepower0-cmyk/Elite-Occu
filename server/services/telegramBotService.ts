@@ -710,7 +710,7 @@ export class TelegramBotService {
           }
           await this.sendMessage(
             chatId,
-            'Confirm sending Refined Combined Excel (.xlsx) to WhatsApp Mazingers?',
+            'Confirm sending Refined Combined Excel (.xlsx) to Elite Buzz Group?',
             messageId,
             buildConfirmWhatsAppKeyboard('combined_excel')
           );
@@ -719,7 +719,7 @@ export class TelegramBotService {
         await this.sendChatAction(chatId, 'typing');
         const result = await handlers.onWhatsapp();
         if (result.success) {
-          await this.sendMessage(chatId, 'Sent to Mazingers', messageId);
+          await this.sendMessage(chatId, 'Sent to Elite Buzz Group', messageId);
         } else {
           await this.sendMessage(
             chatId,
@@ -743,7 +743,7 @@ export class TelegramBotService {
           }
           await this.sendMessage(
             chatId,
-            'Confirm sending Refined Combined Sheet Images to WhatsApp Mazingers?',
+            'Confirm sending Refined Combined Sheet Images to Elite Buzz Group?',
             messageId,
             buildConfirmWhatsAppKeyboard('refined_images')
           );
@@ -754,7 +754,7 @@ export class TelegramBotService {
         if (result.success) {
           await this.sendMessage(
             chatId,
-            'Combined Images sent to Mazingers',
+            'Combined Images sent to Elite Buzz Group',
             messageId
           );
         } else {

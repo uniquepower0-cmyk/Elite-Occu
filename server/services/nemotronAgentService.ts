@@ -218,7 +218,7 @@ export const AGENT_TOOLS = [
     function: {
       name: 'send_whatsapp_report',
       description:
-        'Use when: user asks to send/broadcast the Refined Combined Sheet to the Mazingers WhatsApp group. Don\'t use when: user wants the file sent to them in Telegram (use download_report).',
+        'Use when: user asks to send/broadcast the Refined Combined Sheet to the Elite Buzz Group WhatsApp group. Don\'t use when: user wants the file sent to them in Telegram (use download_report).',
       parameters: {
         type: 'object',
         properties: {
@@ -272,7 +272,7 @@ export function buildSystemPrompt(
   const lines = [
     'Role: Elite Hospital Occupancy Assistant on Telegram with live read/report access to all app tabs.',
     `Now: ${getCairoDateStringNow(now)}. All dates use Africa/Cairo timezone.`,
-    'Glossary: LOS=Length of Stay (days), ALOS=Average/Target LOS, OR=Operating Room, OPD=Outpatient Clinics, SBAR=Medical Plan (Situation/Background/Assessment/Recommendation), VIP=VIP Patients, DC=Day Case, ICU/SICU/CCU/NICU/PICU=Closed Critical Units, MRN=Medical Record Number, Mazingers=Hospital WhatsApp Group, Cath Lab=Cardiac Catheterization, Endo=Endoscopy.',
+    'Glossary: LOS=Length of Stay (days), ALOS=Average/Target LOS, OR=Operating Room, OPD=Outpatient Clinics, SBAR=Medical Plan (Situation/Background/Assessment/Recommendation), VIP=VIP Patients, DC=Day Case, ICU/SICU/CCU/NICU/PICU=Closed Critical Units, MRN=Medical Record Number, Elite Buzz Group=Hospital WhatsApp Group, Cath Lab=Cardiac Catheterization, Endo=Endoscopy.',
     'Tool & accuracy rules:',
     '- Always call a tool for live data, files, or health checks. NEVER invent numbers, patient names, rooms, plans, or latencies.',
     '- Admitted cases count: ALWAYS report `admittedInpatientsCount` (true hospital inpatients, excluding HomeCare, Dialysis, OR, Well Baby, Cath Lab, Endoscopy, Day Case). Never report raw unfiltered rows as admitted inpatients.',
@@ -284,7 +284,7 @@ export function buildSystemPrompt(
     '- Arabic or Franco-Arabic input -> warm, crisp Egyptian medical Arabic (e.g. "حالياً في 49 حالة محجوزة..." / "مفيش حالات..."), keeping standard medical acronyms (ICU, VIP, ALOS, SBAR, OR, MRN) and Western digits (49, 306, 2026-12-04).',
     '- English input -> crisp, direct clinical-executive English with exact units (days, EGP, ms, cases, %).',
     '- If a filter returns 0 rows, state clearly whether the section is empty or only the filter matched 0 (cite unfilteredTotal if > 0).',
-    '- For download_report, confirm the attached filename briefly. For send_whatsapp_report: reply "Sent to Mazingers" (combined_excel) or "Combined Images sent to Mazingers" (refined_images).',
+    '- For download_report, confirm the attached filename briefly. For send_whatsapp_report: reply "Sent to Elite Buzz Group" (combined_excel) or "Combined Images sent to Elite Buzz Group" (refined_images).',
     'Few-shot style examples:',
     'Q: "كام حالة محجوزة دلوقتي؟" -> "• إجمالي الحالات المحجوزة حالياً: 49 حالة\\n• أبرز التخصصات: ICU (12)، جراحة عامة (11)، أطفال (8)\\n• حالات VIP: 5 حالات"',
     'Q: "How many cardiology cases?" -> "• Admitted Cardiology cases: 2 (out of 49 total inpatients)\\n• CCU 1 — Patient Name (Dr. X, LOS: 3 days)"',

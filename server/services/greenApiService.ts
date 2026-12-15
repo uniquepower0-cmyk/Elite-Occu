@@ -2,6 +2,95 @@ import dotenv from 'dotenv';
 
 dotenv.config({ quiet: true });
 
+export type WhatsAppRecipientChannel = 'elite_buzz' | 'deputy' | 'doctor_call';
+
+export const ALL_WHATSAPP_RECIPIENT_CHANNELS: WhatsAppRecipientChannel[] = [
+  'deputy',
+  'elite_buzz',
+  'doctor_call',
+];
+
+export const WHATSAPP_CHANNEL_LABELS: Record<WhatsAppRecipientChannel, string> = {
+  elite_buzz: 'Elite Buzz Group',
+  deputy: 'Deputy',
+  doctor_call: 'Doctor Call',
+};
+
+export const WHATSAPP_CHANNEL_ENV_KEYS: Record<WhatsAppRecipientChannel, string> = {
+  elite_buzz: 'GREEN_API_ELITE_BUZZ_GROUP_ID',
+  deputy: 'GREEN_API_DEPUTY_CHAT_ID',
+  doctor_call: 'GREEN_API_DOCTOR_CALL_CHAT_ID',
+};
+
+export function parseChatIdList(raw?: string | null): string[] {
+  const cleaned = String(raw || '').trim();
+  if (!cleaned) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of cleaned.split(',')) {
+    const id = part.trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(id);
+  }
+  return result;
+}
+
+export function getRecipientChatIds(
+  channel: WhatsAppRecipientChannel,
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const envKey = WHATSAPP_CHANNEL_ENV_KEYS[channel];
+  return parseChatIdList(env[envKey]);
+}
+
+export function resolveRecipientChatIds(
+  channels: WhatsAppRecipientChannel[],
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const ch of channels) {
+    for (const id of getRecipientChatIds(ch, env)) {
+      const key = id.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
+export interface RecipientChannelStatus {
+  channel: WhatsAppRecipientChannel;
+  label: string;
+  envKey: string;
+  configured: boolean;
+  count: number;
+}
+
+export function getConfiguredRecipientChannels(
+  env: Record<string, string | undefined> = process.env
+): Record<WhatsAppRecipientChannel, RecipientChannelStatus> {
+  const build = (channel: WhatsAppRecipientChannel): RecipientChannelStatus => {
+    const ids = getRecipientChatIds(channel, env);
+    return {
+      channel,
+      label: WHATSAPP_CHANNEL_LABELS[channel],
+      envKey: WHATSAPP_CHANNEL_ENV_KEYS[channel],
+      configured: ids.length > 0,
+      count: ids.length,
+    };
+  };
+  return {
+    elite_buzz: build('elite_buzz'),
+    deputy: build('deputy'),
+    doctor_call: build('doctor_call'),
+  };
+}
+
 export interface SendImageOptions {
   chatId: string;
   fileBuffer: Buffer;
@@ -26,6 +115,23 @@ export interface SendBatchResult {
   errors: string[];
 }
 
+export type MixedBatchEntry =
+  | {
+      kind: 'image';
+      itemKey: string;
+      fileBuffer: Buffer;
+      fileName: string;
+      caption?: string;
+      mimeType?: string;
+      targetChannels?: WhatsAppRecipientChannel[];
+    }
+  | {
+      kind: 'text';
+      itemKey: string;
+      message: string;
+      targetChannels?: WhatsAppRecipientChannel[];
+    };
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -46,36 +152,74 @@ export interface GreenApiChatHistoryMessage {
   [key: string]: any;
 }
 
+export interface GreenApiServiceOptions {
+  instanceIdEnvKey?: string;
+  tokenEnvKey?: string;
+  role?: 'listener' | 'sender';
+  defaultChannels?: WhatsAppRecipientChannel[];
+  env?: Record<string, string | undefined>;
+}
+
 export class GreenApiService {
-  private instanceId: string;
-  private apiToken: string;
-  private defaultGroupIds: string[];
+  private instanceIdEnvKey: string;
+  private tokenEnvKey: string;
+  private role: 'listener' | 'sender';
+  private defaultChannels: WhatsAppRecipientChannel[];
+  private customEnv?: Record<string, string | undefined>;
 
-  constructor() {
-    this.instanceId = (process.env.GREEN_API_INSTANCE_ID || '').trim();
-    this.apiToken = (process.env.GREEN_API_TOKEN || '').trim();
-    const rawGroups = (process.env.GREEN_API_GROUP_IDS || '').trim();
-    this.defaultGroupIds = rawGroups
-      ? rawGroups.split(',').map((id) => id.trim()).filter(Boolean)
-      : [];
+  constructor(options: GreenApiServiceOptions = {}) {
+    this.instanceIdEnvKey = options.instanceIdEnvKey || 'GREEN_API_INSTANCE_ID';
+    this.tokenEnvKey = options.tokenEnvKey || 'GREEN_API_TOKEN';
+    this.role = options.role || 'listener';
+    this.defaultChannels = options.defaultChannels || ALL_WHATSAPP_RECIPIENT_CHANNELS;
+    this.customEnv = options.env;
   }
 
-  public isConfigured(): boolean {
-    return Boolean(this.instanceId && this.apiToken && this.defaultGroupIds.length > 0);
+  private getEnv(): Record<string, string | undefined> {
+    return this.customEnv || process.env;
   }
 
-  public getTargetGroups(): string[] {
-    return this.defaultGroupIds;
+  private getInstanceId(): string {
+    return String(this.getEnv()[this.instanceIdEnvKey] || '').trim();
+  }
+
+  private getApiToken(): string {
+    return String(this.getEnv()[this.tokenEnvKey] || '').trim();
+  }
+
+  private missingCredsError(): string {
+    return `Green API (${this.role}) is not configured: Missing ${this.instanceIdEnvKey} or ${this.tokenEnvKey} in server environment.`;
+  }
+
+  public hasCredentials(): boolean {
+    return Boolean(this.getInstanceId() && this.getApiToken());
+  }
+
+  public isConfigured(customGroupIds?: string[]): boolean {
+    if (!this.hasCredentials()) return false;
+    if (this.role === 'listener') return true;
+    const groups = customGroupIds && customGroupIds.length > 0 ? customGroupIds : this.getTargetGroups();
+    return groups.length > 0;
+  }
+
+  public getTargetGroups(channels?: WhatsAppRecipientChannel[]): string[] {
+    return resolveRecipientChatIds(channels || this.defaultChannels, this.getEnv());
+  }
+
+  public getRecipientStatus(): Record<WhatsAppRecipientChannel, RecipientChannelStatus> {
+    return getConfiguredRecipientChannels(this.getEnv());
   }
 
   /**
    * Checks whether the Green API WhatsApp instance is currently authorized and connected.
    */
   public async getStateInstance(): Promise<string> {
-    if (!this.instanceId || !this.apiToken) {
+    const instanceId = this.getInstanceId();
+    const apiToken = this.getApiToken();
+    if (!instanceId || !apiToken) {
       return 'notConfigured';
     }
-    const url = `https://api.green-api.com/waInstance${this.instanceId}/getStateInstance/${this.apiToken}`;
+    const url = `https://api.green-api.com/waInstance${instanceId}/getStateInstance/${apiToken}`;
     const response = await fetch(url, { method: 'GET' });
     if (!response.ok) {
       const errorText = await response.text().catch(() => '');
@@ -89,13 +233,15 @@ export class GreenApiService {
    * Fetches recent message history for a specific WhatsApp chat/group via Green API getChatHistory.
    */
   public async getChatHistory(chatId: string, count = 100): Promise<GreenApiChatHistoryMessage[]> {
-    if (!this.instanceId || !this.apiToken) {
-      throw new Error('Green API is not configured: Missing GREEN_API_INSTANCE_ID or GREEN_API_TOKEN in server environment.');
+    const instanceId = this.getInstanceId();
+    const apiToken = this.getApiToken();
+    if (!instanceId || !apiToken) {
+      throw new Error(this.missingCredsError());
     }
     const cleanChatId = String(chatId || '').trim();
     if (!cleanChatId) return [];
 
-    const url = `https://api.green-api.com/waInstance${this.instanceId}/getChatHistory/${this.apiToken}`;
+    const url = `https://api.green-api.com/waInstance${instanceId}/getChatHistory/${apiToken}`;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -116,11 +262,13 @@ export class GreenApiService {
    * Upload and send a single file/image to a WhatsApp chat/group.
    */
   public async sendFileByUpload(options: SendImageOptions, retries = 2): Promise<{ idMessage: string }> {
-    if (!this.instanceId || !this.apiToken) {
-      throw new Error('Green API is not configured: Missing GREEN_API_INSTANCE_ID or GREEN_API_TOKEN in server environment.');
+    const instanceId = this.getInstanceId();
+    const apiToken = this.getApiToken();
+    if (!instanceId || !apiToken) {
+      throw new Error(this.missingCredsError());
     }
 
-    const url = `https://api.green-api.com/waInstance${this.instanceId}/sendFileByUpload/${this.apiToken}`;
+    const url = `https://api.green-api.com/waInstance${instanceId}/sendFileByUpload/${apiToken}`;
 
     const mimeType = options.mimeType || (
       options.fileName.endsWith('.xlsx') ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' :
@@ -159,7 +307,7 @@ export class GreenApiService {
         return { idMessage: data.idMessage };
       } catch (err: any) {
         if (attempt <= retries) {
-          console.warn(`[GreenApiService] Upload attempt ${attempt} failed for ${options.fileName}: ${err.message}. Retrying in 1s...`);
+          console.warn(`[GreenApiService:${this.role}] Upload attempt ${attempt} failed for ${options.fileName}: ${err.message}. Retrying in 1s...`);
           await sleep(1000 * attempt);
         } else {
           throw err;
@@ -198,10 +346,9 @@ export class GreenApiService {
       } catch (err: any) {
         result.success = false;
         result.errors.push(`Failed to send ${item.fileName}: ${err.message}`);
-        console.error(`[GreenApiService] Error sending ${item.fileName} to ${chatId}:`, err);
+        console.error(`[GreenApiService:${this.role}] Error sending ${item.fileName} to ${chatId}:`, err);
       }
 
-      // Add pacing between images so WhatsApp receives and renders them sequentially
       if (i < items.length - 1) {
         await sleep(delayBetweenMs);
       }
@@ -211,18 +358,20 @@ export class GreenApiService {
   }
 
   /**
-   * Broadcast a batch of images to all configured target groups.
+   * Broadcast a batch of images to customGroupIds or configured default recipient groups.
    */
-  public async broadcastBatch(items: SendBatchItem[]): Promise<SendBatchResult[]> {
-    const groups = this.getTargetGroups();
+  public async broadcastBatch(items: SendBatchItem[], customGroupIds?: string[]): Promise<SendBatchResult[]> {
+    const groups = (customGroupIds && customGroupIds.length > 0)
+      ? customGroupIds
+      : this.getTargetGroups();
     if (groups.length === 0) {
-      throw new Error('No target WhatsApp group IDs configured in GREEN_API_GROUP_IDS.');
+      throw new Error('No target WhatsApp recipient IDs configured.');
     }
 
     const state = await this.getStateInstance();
     if (state !== 'authorized') {
       throw new Error(
-        `WhatsApp instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
+        `WhatsApp ${this.role} instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
       );
     }
 
@@ -239,11 +388,13 @@ export class GreenApiService {
    * Send a plain/markdown WhatsApp text message to a single chat/group via Green API.
    */
   public async sendTextMessage(chatId: string, message: string, retries = 2): Promise<{ idMessage: string }> {
-    if (!this.instanceId || !this.apiToken) {
-      throw new Error('Green API is not configured: Missing GREEN_API_INSTANCE_ID or GREEN_API_TOKEN in server environment.');
+    const instanceId = this.getInstanceId();
+    const apiToken = this.getApiToken();
+    if (!instanceId || !apiToken) {
+      throw new Error(this.missingCredsError());
     }
 
-    const url = `https://api.green-api.com/waInstance${this.instanceId}/sendMessage/${this.apiToken}`;
+    const url = `https://api.green-api.com/waInstance${instanceId}/sendMessage/${apiToken}`;
 
     for (let attempt = 1; attempt <= retries + 1; attempt++) {
       try {
@@ -266,7 +417,7 @@ export class GreenApiService {
         return { idMessage: data.idMessage };
       } catch (err: any) {
         if (attempt <= retries) {
-          console.warn(`[GreenApiService] sendTextMessage attempt ${attempt} failed for ${chatId}: ${err.message}. Retrying in ${attempt}s...`);
+          console.warn(`[GreenApiService:${this.role}] sendTextMessage attempt ${attempt} failed for ${chatId}: ${err.message}. Retrying in ${attempt}s...`);
           await sleep(1000 * attempt);
         } else {
           throw err;
@@ -278,7 +429,7 @@ export class GreenApiService {
   }
 
   /**
-   * Broadcast a WhatsApp text message to customGroupIds or default GREEN_API_GROUP_IDS.
+   * Broadcast a WhatsApp text message to customGroupIds or default recipient groups.
    */
   public async broadcastTextMessage(
     message: string,
@@ -288,13 +439,13 @@ export class GreenApiService {
       ? customGroupIds
       : this.getTargetGroups();
     if (groups.length === 0) {
-      throw new Error('No target WhatsApp group IDs configured.');
+      throw new Error('No target WhatsApp recipient IDs configured.');
     }
 
     const state = await this.getStateInstance();
     if (state !== 'authorized') {
       throw new Error(
-        `WhatsApp instance is not connected (Green API state: "${state}").`
+        `WhatsApp ${this.role} instance is not connected (Green API state: "${state}").`
       );
     }
 
@@ -316,16 +467,13 @@ export class GreenApiService {
   }
 
   /**
-   * Broadcast a sequential list of mixed items (images and/or text messages) to all
-   * configured target groups using a SINGLE getStateInstance() check to minimize latency
-   * and Vercel Fluid Compute duration.
+   * Broadcast a sequential list of mixed items (images and/or text messages) to
+   * customGroupIds or configured recipient groups using a SINGLE getStateInstance() check.
    */
   public async broadcastMixedBatch(
-    entries: Array<
-      | { kind: 'image'; itemKey: string; fileBuffer: Buffer; fileName: string; caption?: string; mimeType?: string }
-      | { kind: 'text'; itemKey: string; message: string }
-    >,
-    delayBetweenMs = 450
+    entries: MixedBatchEntry[],
+    delayBetweenMs = 450,
+    customGroupIds?: string[]
   ): Promise<{
     groups: string[];
     sentImages: number;
@@ -333,15 +481,17 @@ export class GreenApiService {
     perKeySent: Record<string, number>;
     errors: string[];
   }> {
-    const groups = this.getTargetGroups();
+    const groups = (customGroupIds && customGroupIds.length > 0)
+      ? customGroupIds
+      : this.getTargetGroups();
     if (groups.length === 0) {
-      throw new Error('No target WhatsApp group IDs configured in GREEN_API_GROUP_IDS.');
+      throw new Error('No target WhatsApp recipient IDs configured.');
     }
 
     const state = await this.getStateInstance();
     if (state !== 'authorized') {
       throw new Error(
-        `WhatsApp instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
+        `WhatsApp ${this.role} instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
       );
     }
 
@@ -381,6 +531,143 @@ export class GreenApiService {
 
     return { groups, sentImages, sentTexts, perKeySent, errors };
   }
+
+  /**
+   * Dispatches pre-generated mixed entries to their per-entry targetChannels using a SINGLE
+   * getStateInstance() check. Groups deliveries by chatId so each recipient receives all of
+   * their items sequentially in order without regenerating any images.
+   */
+  public async broadcastRoutedMixedBatch(
+    entries: MixedBatchEntry[],
+    delayBetweenMs = 450,
+    fallbackChannels?: WhatsAppRecipientChannel[]
+  ): Promise<{
+    groups: string[];
+    deliveredChannels: WhatsAppRecipientChannel[];
+    sentImages: number;
+    sentTexts: number;
+    perKeySent: Record<string, number>;
+    perChannelSent: Partial<Record<WhatsAppRecipientChannel, number>>;
+    errors: string[];
+  }> {
+    const env = this.getEnv();
+    const byChatId = new Map<string, Array<{ entry: MixedBatchEntry; channels: WhatsAppRecipientChannel[] }>>();
+    const missingChannelWarnings = new Set<string>();
+
+    for (const entry of entries) {
+      const channels =
+        entry.targetChannels && entry.targetChannels.length > 0
+          ? entry.targetChannels
+          : (fallbackChannels && fallbackChannels.length > 0 ? fallbackChannels : this.defaultChannels);
+
+      const chatToChannels = new Map<string, WhatsAppRecipientChannel[]>();
+      for (const ch of channels) {
+        const ids = getRecipientChatIds(ch, env);
+        if (ids.length === 0) {
+          missingChannelWarnings.add(
+            `${WHATSAPP_CHANNEL_LABELS[ch]} (${WHATSAPP_CHANNEL_ENV_KEYS[ch]}) is not configured`
+          );
+          continue;
+        }
+        for (const id of ids) {
+          const existing = chatToChannels.get(id) || [];
+          if (!existing.includes(ch)) existing.push(ch);
+          chatToChannels.set(id, existing);
+        }
+      }
+
+      for (const [chatId, chs] of chatToChannels.entries()) {
+        const list = byChatId.get(chatId) || [];
+        list.push({ entry, channels: chs });
+        byChatId.set(chatId, list);
+      }
+    }
+
+    const groups = Array.from(byChatId.keys());
+    const errors = Array.from(missingChannelWarnings);
+    if (groups.length === 0) {
+      throw new Error(
+        errors.length > 0
+          ? `No target WhatsApp recipient IDs configured (${errors.join('; ')}).`
+          : 'No target WhatsApp recipient IDs configured.'
+      );
+    }
+
+    const state = await this.getStateInstance();
+    if (state !== 'authorized') {
+      throw new Error(
+        `WhatsApp ${this.role} instance is not connected (Green API state: "${state}"). Please scan the QR code in your Green API dashboard to re-authorize WhatsApp.`
+      );
+    }
+
+    let sentImages = 0;
+    let sentTexts = 0;
+    const perKeySent: Record<string, number> = {};
+    const perChannelSent: Partial<Record<WhatsAppRecipientChannel, number>> = {};
+    const deliveredChannelSet = new Set<WhatsAppRecipientChannel>();
+
+    for (const [chatId, chatQueue] of byChatId.entries()) {
+      for (let i = 0; i < chatQueue.length; i++) {
+        const { entry, channels } = chatQueue[i];
+        try {
+          if (entry.kind === 'image') {
+            await this.sendFileByUpload({
+              chatId,
+              fileBuffer: entry.fileBuffer,
+              fileName: entry.fileName,
+              caption: entry.caption,
+              mimeType: entry.mimeType,
+            });
+            sentImages++;
+          } else {
+            await this.sendTextMessage(chatId, entry.message);
+            sentTexts++;
+          }
+          perKeySent[entry.itemKey] = (perKeySent[entry.itemKey] || 0) + 1;
+          for (const ch of channels) {
+            perChannelSent[ch] = (perChannelSent[ch] || 0) + 1;
+            deliveredChannelSet.add(ch);
+          }
+        } catch (err: any) {
+          const label = entry.kind === 'image' ? entry.fileName : `${entry.itemKey} (text)`;
+          errors.push(`${label} (${chatId}): ${err?.message || String(err)}`);
+        }
+
+        if (i < chatQueue.length - 1) {
+          await sleep(delayBetweenMs);
+        }
+      }
+    }
+
+    return {
+      groups,
+      deliveredChannels: Array.from(deliveredChannelSet),
+      sentImages,
+      sentTexts,
+      perKeySent,
+      perChannelSent,
+      errors,
+    };
+  }
 }
 
-export const greenApiService = new GreenApiService();
+/**
+ * Inbound listener/reader Green API instance (GREEN_API_INSTANCE_ID + GREEN_API_TOKEN).
+ * Used strictly for incoming VIP/DAMA webhooks and DAMA getChatHistory sync.
+ */
+export const greenApiService = new GreenApiService({
+  instanceIdEnvKey: 'GREEN_API_INSTANCE_ID',
+  tokenEnvKey: 'GREEN_API_TOKEN',
+  role: 'listener',
+});
+
+/**
+ * Dedicated outbound sender Green API instance (GREEN_API_SENDER_INSTANCE_ID + GREEN_API_SENDER_TOKEN).
+ * Strictly isolated — never falls back to the listener instance.
+ */
+export const greenApiSenderService = new GreenApiService({
+  instanceIdEnvKey: 'GREEN_API_SENDER_INSTANCE_ID',
+  tokenEnvKey: 'GREEN_API_SENDER_TOKEN',
+  role: 'sender',
+  defaultChannels: ALL_WHATSAPP_RECIPIENT_CHANNELS,
+});

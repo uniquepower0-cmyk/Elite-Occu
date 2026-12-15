@@ -265,7 +265,7 @@ export function buildConfirmWhatsAppKeyboard(
   return {
     inline_keyboard: [
       [
-        { text: 'Confirm Send to Mazingers', callback_data: `cc:wa_go:${mode}` },
+        { text: 'Confirm Send to Elite Buzz Group', callback_data: `cc:wa_go:${mode}` },
         { text: 'Cancel', callback_data: 'cc:cancel' },
       ],
     ],

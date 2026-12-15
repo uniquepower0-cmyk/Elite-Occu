@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { cleanContractorForDisplay } from './contractorOfficers.js';
 import { isCompanionBed, isProcedureOrTemporaryRoom } from './nameUtils.js';
-import { greenApiService } from './services/greenApiService.js';
+import { greenApiSenderService, getRecipientChatIds } from './services/greenApiService.js';
 
 export interface VipDischargeCandidate {
   name?: string | null;
@@ -321,13 +321,17 @@ export function buildVipDischargeKey(patient: { mrn?: string | null; name?: stri
 }
 
 /**
- * Resolves target WhatsApp groups from GREEN_API_VIP_DISCHARGE_GROUP_IDS or GREEN_API_GROUP_IDS.
+ * Resolves target WhatsApp chats for VIP alerts from GREEN_API_VIP_DISCHARGE_GROUP_IDS
+ * or defaults to Deputy (GREEN_API_DEPUTY_CHAT_ID).
  */
-export function getVipDischargeTargetGroups(): string[] {
-  const override = (process.env.GREEN_API_VIP_DISCHARGE_GROUP_IDS || '').trim();
-  const raw = override || (process.env.GREEN_API_GROUP_IDS || '').trim();
-  if (!raw) return [];
-  return raw.split(',').map((g) => g.trim()).filter(Boolean);
+export function getVipDischargeTargetGroups(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const override = (env.GREEN_API_VIP_DISCHARGE_GROUP_IDS || '').trim();
+  if (override) {
+    return override.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  return getRecipientChatIds('deputy', env);
 }
 
 /**
@@ -456,7 +460,7 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
       if (params.sendFn) {
         await params.sendFn(message, targetGroups);
       } else {
-        const results = await greenApiService.broadcastTextMessage(message, targetGroups);
+        const results = await greenApiSenderService.broadcastTextMessage(message, targetGroups);
         const anySuccess = results.some((r) => r.success);
         if (!anySuccess) {
           console.error(`[VIP WhatsApp] All group sends failed (${params.label}):`, results);

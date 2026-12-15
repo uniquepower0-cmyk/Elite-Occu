@@ -6,7 +6,14 @@ import multer from 'multer';
 import type ExcelJS from 'exceljs';
 import dotenv from 'dotenv';
 import fs from 'fs';
-import { greenApiService } from './server/services/greenApiService.js';
+import {
+  greenApiService,
+  greenApiSenderService,
+  getRecipientChatIds,
+  WHATSAPP_CHANNEL_LABELS,
+  type WhatsAppRecipientChannel,
+  type MixedBatchEntry,
+} from './server/services/greenApiService.js';
 import {
   CronMonitorHistoryStore,
   buildMorning9amItems,
@@ -773,7 +780,7 @@ async function ingestDamaRecordsAndNotify(
 
   let notified = 0;
   const targetGroups = getDamaTargetGroups();
-  if (greenApiService.isConfigured() && targetGroups.length > 0) {
+  if (greenApiSenderService.hasCredentials() && targetGroups.length > 0) {
     let canSend = shouldNodeRunBackgroundVipAutomation();
     if (!canSend) {
       const primaryHealthy = await isPrimaryNodeHealthy();
@@ -793,7 +800,7 @@ async function ingestDamaRecordsAndNotify(
 
         try {
           const alertText = formatDamaWhatsAppAlert(record);
-          const broadcastRes = await greenApiService.broadcastTextMessage(alertText, targetGroups);
+          const broadcastRes = await greenApiSenderService.broadcastTextMessage(alertText, targetGroups);
           const anySuccess = broadcastRes.some((r) => r.success);
           if (anySuccess) {
             notified++;
@@ -19945,19 +19952,36 @@ app.get('/api/reports/refined-combined-preview', async (req, res) => {
 
 app.get('/api/whatsapp/status', async (_req, res) => {
   try {
-    const configured = greenApiService.isConfigured();
-    if (!configured) {
-      return res.json({ configured: false, stateInstance: 'notConfigured', groupCount: 0 });
-    }
-    const stateInstance = await greenApiService.getStateInstance();
+    const senderCreds = greenApiSenderService.hasCredentials();
+    const senderConfigured = greenApiSenderService.isConfigured();
+    const listenerConfigured = greenApiService.hasCredentials();
+    const recipients = greenApiSenderService.getRecipientStatus();
+
+    const [senderState, listenerState] = await Promise.all([
+      senderCreds ? greenApiSenderService.getStateInstance().catch((e: any) => `error:${e?.message || 'check_failed'}`) : Promise.resolve('notConfigured'),
+      listenerConfigured ? greenApiService.getStateInstance().catch((e: any) => `error:${e?.message || 'check_failed'}`) : Promise.resolve('notConfigured'),
+    ]);
+
     return res.json({
-      configured: true,
-      stateInstance,
-      authorized: stateInstance === 'authorized',
-      groupCount: greenApiService.getTargetGroups().length,
+      configured: senderConfigured,
+      stateInstance: senderState,
+      authorized: senderState === 'authorized',
+      groupCount: greenApiSenderService.getTargetGroups().length,
+      sender: {
+        configured: senderConfigured,
+        hasCredentials: senderCreds,
+        stateInstance: senderState,
+        authorized: senderState === 'authorized',
+      },
+      listener: {
+        configured: listenerConfigured,
+        stateInstance: listenerState,
+        authorized: listenerState === 'authorized',
+      },
+      recipients,
     });
   } catch (err: any) {
-    return res.status(500).json({ configured: greenApiService.isConfigured(), error: err?.message || 'Failed to check Green API status' });
+    return res.status(500).json({ configured: greenApiSenderService.isConfigured(), error: err?.message || 'Failed to check Green API status' });
   }
 });
 
@@ -20297,14 +20321,14 @@ app.post('/api/whatsapp/send-vip-message', async (req, res) => {
     }
 
     const targetGroups = getVipDischargeTargetGroups();
-    if (!greenApiService.isConfigured() || targetGroups.length === 0) {
+    if (!greenApiSenderService.hasCredentials() || targetGroups.length === 0) {
       return res.status(400).json({
         success: false,
-        error: 'Green API is not configured on the server. Please check GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, and GREEN_API_GROUP_IDS.',
+        error: 'Green API sender is not configured on the server. Please check GREEN_API_SENDER_INSTANCE_ID, GREEN_API_SENDER_TOKEN, and GREEN_API_DEPUTY_CHAT_ID.',
       });
     }
 
-    const results = await greenApiService.broadcastTextMessage(message, targetGroups);
+    const results = await greenApiSenderService.broadcastTextMessage(message, targetGroups);
     const sentGroups = results.filter(r => r.success).length;
     if (sentGroups === 0) {
       const firstErr = results.find(r => r.error)?.error || 'Green API failed to deliver message.';
@@ -20336,12 +20360,13 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
     };
   }
 
-  if (!greenApiService.isConfigured()) {
+  const eliteBuzzTargets = getRecipientChatIds('elite_buzz');
+  if (!greenApiSenderService.hasCredentials() || eliteBuzzTargets.length === 0) {
     return {
       statusCode: 400,
       success: false,
       sentCount: 0,
-      error: 'Green API is not configured on the server. Please ensure GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, and GREEN_API_GROUP_IDS are set in your environment / Vercel settings.',
+      error: 'Green API sender is not configured on the server. Please ensure GREEN_API_SENDER_INSTANCE_ID, GREEN_API_SENDER_TOKEN, and GREEN_API_ELITE_BUZZ_GROUP_ID are set in your environment / Vercel settings.',
     };
   }
 
@@ -20513,8 +20538,8 @@ async function executeSendRefinedCombinedImagesToWhatsApp(reqDate: string | null
     };
   }
 
-  console.log(`[WhatsApp Trigger] Broadcasting ${items.length} server-generated sheet JPEGs to Green API...`);
-  const results = await greenApiService.broadcastBatch(items);
+  console.log(`[WhatsApp Trigger] Broadcasting ${items.length} server-generated sheet JPEGs to Elite Buzz Group via sender instance...`);
+  const results = await greenApiSenderService.broadcastBatch(items, eliteBuzzTargets);
 
   const hasFailure = results.some(r => !r.success);
   const totalSent = results.reduce((sum, r) => sum + r.sentCount, 0);
@@ -20551,12 +20576,13 @@ async function executeSendCombinedExcelToWhatsApp(reqDate: string | null = null)
   error?: string;
   results?: any[];
 }> {
-  if (!greenApiService.isConfigured()) {
+  const eliteBuzzTargets = getRecipientChatIds('elite_buzz');
+  if (!greenApiSenderService.hasCredentials() || eliteBuzzTargets.length === 0) {
     return {
       statusCode: 400,
       success: false,
       sentCount: 0,
-      error: 'Green API is not configured on the server. Please configure GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, and GREEN_API_GROUP_IDS in .env',
+      error: 'Green API sender is not configured on the server. Please configure GREEN_API_SENDER_INSTANCE_ID, GREEN_API_SENDER_TOKEN, and GREEN_API_ELITE_BUZZ_GROUP_ID.',
     };
   }
 
@@ -20579,13 +20605,13 @@ async function executeSendCombinedExcelToWhatsApp(reqDate: string | null = null)
 
   const caption = `ملف التقرير المجمع للمستشفى (${dateLabel})\nالمستشفى: Elite Hospital\nالملف: ${fileName}`;
 
-  console.log(`[WhatsApp Combined Excel] Broadcasting ${fileName} (${excelBuffer.length} bytes) to WhatsApp...`);
-  const results = await greenApiService.broadcastBatch([{
+  console.log(`[WhatsApp Combined Excel] Broadcasting ${fileName} (${excelBuffer.length} bytes) to Elite Buzz Group...`);
+  const results = await greenApiSenderService.broadcastBatch([{
     fileBuffer: excelBuffer,
     fileName,
     caption,
     mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  }]);
+  }], eliteBuzzTargets);
 
   const hasFailure = results.some(r => !r.success);
   const totalSent = results.reduce((sum, r) => sum + r.sentCount, 0);
@@ -21472,8 +21498,8 @@ const telegramBotHandlers: TelegramBotHandlers = {
       return {
         replyText:
           mode === 'refined_images'
-            ? 'Confirm sending Combined Images to WhatsApp Mazingers?'
-            : 'Confirm sending Refined Combined Excel (.xlsx) to WhatsApp Mazingers?',
+            ? 'Confirm sending Combined Images to Elite Buzz Group?'
+            : 'Confirm sending Refined Combined Excel (.xlsx) to Elite Buzz Group?',
         replyMarkup: buildConfirmWhatsAppKeyboard(mode),
         callbackToast: 'Confirm required',
       };
@@ -21490,8 +21516,8 @@ const telegramBotHandlers: TelegramBotHandlers = {
       return {
         replyText: waRes.success
           ? mode === 'refined_images'
-            ? 'Combined Images sent to Mazingers.'
-            : 'Sent Refined Combined Excel to Mazingers.'
+            ? 'Combined Images sent to Elite Buzz Group.'
+            : 'Sent Refined Combined Excel to Elite Buzz Group.'
           : `WhatsApp send failed: ${waRes.error || 'Unknown error'}`,
         callbackToast: waRes.success ? 'Sent!' : 'Failed',
       };
@@ -21955,10 +21981,11 @@ app.post('/api/whatsapp/send-refined-combined', upload.array('files', 10), async
       return res.status(400).json({ success: false, error: 'No sheet images provided in request.' });
     }
 
-    if (!greenApiService.isConfigured()) {
+    const eliteBuzzTargets = getRecipientChatIds('elite_buzz');
+    if (!greenApiSenderService.hasCredentials() || eliteBuzzTargets.length === 0) {
       return res.status(400).json({
         success: false,
-        error: 'Green API is not configured on the server. Please configure GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, and GREEN_API_GROUP_IDS in .env'
+        error: 'Green API sender is not configured on the server. Please configure GREEN_API_SENDER_INSTANCE_ID, GREEN_API_SENDER_TOKEN, and GREEN_API_ELITE_BUZZ_GROUP_ID.'
       });
     }
 
@@ -21981,8 +22008,8 @@ app.post('/api/whatsapp/send-refined-combined', upload.array('files', 10), async
       caption: captions[idx] || undefined,
     }));
 
-    console.log(`[WhatsApp API] Starting broadcast of ${items.length} Refined Combined Sheet images...`);
-    const results = await greenApiService.broadcastBatch(items);
+    console.log(`[WhatsApp API] Starting broadcast of ${items.length} Refined Combined Sheet images to Elite Buzz Group...`);
+    const results = await greenApiSenderService.broadcastBatch(items, eliteBuzzTargets);
 
     const hasFailure = results.some(r => !r.success);
     const totalSent = results.reduce((sum, r) => sum + r.sentCount, 0);
@@ -22006,21 +22033,22 @@ app.post('/api/whatsapp/send-image', upload.single('file'), async (req, res) => 
       return res.status(400).json({ success: false, error: 'No image file provided.' });
     }
 
-    if (!greenApiService.isConfigured()) {
+    const eliteBuzzTargets = getRecipientChatIds('elite_buzz');
+    if (!greenApiSenderService.hasCredentials() || eliteBuzzTargets.length === 0) {
       return res.status(400).json({
         success: false,
-        error: 'Green API is not configured on the server. Please configure GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, and GREEN_API_GROUP_IDS in .env'
+        error: 'Green API sender is not configured on the server. Please configure GREEN_API_SENDER_INSTANCE_ID, GREEN_API_SENDER_TOKEN, and GREEN_API_ELITE_BUZZ_GROUP_ID.'
       });
     }
 
     const caption = req.body.caption ? String(req.body.caption) : undefined;
     const fileName = file.originalname || 'sheet.jpg';
 
-    const results = await greenApiService.broadcastBatch([{
+    const results = await greenApiSenderService.broadcastBatch([{
       fileBuffer: file.buffer,
       fileName,
       caption,
-    }]);
+    }], eliteBuzzTargets);
 
     const hasFailure = results.some(r => !r.success);
     return res.json({
@@ -22471,6 +22499,7 @@ async function executeScheduledWhatsAppReports(params: {
   triggerSource: 'cron_job_org' | 'vercel_cron' | 'manual_ui' | 'external_cron';
   triggeredBy: string;
   force?: boolean;
+  defaultTargets?: WhatsAppRecipientChannel[];
 }): Promise<{
   statusCode: number;
   success: boolean;
@@ -22478,6 +22507,7 @@ async function executeScheduledWhatsAppReports(params: {
   reason?: string;
   sentImages: number;
   sentTexts: number;
+  deliveredChannels?: WhatsAppRecipientChannel[];
   durationMs: number;
   cairoTime: string;
   items: CronRunItemOutcome[];
@@ -22510,8 +22540,8 @@ async function executeScheduledWhatsAppReports(params: {
     }
   }
 
-  if (!greenApiService.isConfigured()) {
-    const errMsg = 'Green API is not configured (missing GREEN_API_INSTANCE_ID, GREEN_API_TOKEN, or GREEN_API_GROUP_IDS).';
+  if (!greenApiSenderService.hasCredentials()) {
+    const errMsg = 'Green API sender is not configured (missing GREEN_API_SENDER_INSTANCE_ID or GREEN_API_SENDER_TOKEN).';
     await cronMonitorHistoryStore.recordRun({
       id: `${params.jobKey}_${Date.now()}`,
       jobKey: params.jobKey,
@@ -22546,10 +22576,7 @@ async function executeScheduledWhatsAppReports(params: {
   }
 
   const sheetGen = await getSheetGen();
-  const batchEntries: Array<
-    | { kind: 'image'; itemKey: string; fileBuffer: Buffer; fileName: string; caption?: string; mimeType?: string }
-    | { kind: 'text'; itemKey: string; message: string }
-  > = [];
+  const batchEntries: MixedBatchEntry[] = [];
   const outcomes: CronRunItemOutcome[] = [];
   const errors: string[] = [];
 
@@ -22567,6 +22594,16 @@ async function executeScheduledWhatsAppReports(params: {
     const itemLabel = REPORT_ITEM_LABELS[itemKey] || itemKey;
     const dayMode = spec.dayMode || 'today';
     const targetDate = dayMode === 'tomorrow' ? tomorrowDateStr : cairoToday;
+    const itemTargets: WhatsAppRecipientChannel[] | undefined =
+      Array.isArray(spec.targets) && spec.targets.length > 0
+        ? spec.targets
+        : params.defaultTargets;
+    const resolvePartTargets = (
+      part: 'occupancy' | 'admissions' | 'dialysis' | 'discharges' | 'debts' | 'transfers'
+    ): WhatsAppRecipientChannel[] | undefined => {
+      const override = spec.partTargets?.[part];
+      return Array.isArray(override) && override.length > 0 ? override : itemTargets;
+    };
 
     try {
       if (itemKey === 'combined_sheets') {
@@ -22630,6 +22667,7 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: occRes.buffer,
               fileName: '01_Occupancy.jpg',
               caption: `${occTitle}\nإجمالي الحالات: ${occRes.count}`,
+              targetChannels: resolvePartTargets('occupancy'),
             });
             queuedForCombined++;
           }
@@ -22643,6 +22681,7 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: entriesRes.buffer,
               fileName: '02_Admissions.jpg',
               caption: `حالات الدخول اليومي (${dateLabel})\nإجمالي الدخول: ${entriesRes.count}`,
+              targetChannels: resolvePartTargets('admissions'),
             });
             queuedForCombined++;
           }
@@ -22656,6 +22695,7 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: diaRes.buffer,
               fileName: '03_Dialysis.jpg',
               caption: `مرضى الغسيل الكلوي (${dateLabel})\nإجمالي الجلسات: ${diaRes.count}`,
+              targetChannels: resolvePartTargets('dialysis'),
             });
             queuedForCombined++;
           }
@@ -22674,6 +22714,7 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: exitRes.buffer,
               fileName: '04_Discharges.jpg',
               caption: `حالات الخروج الرسمية (${dateLabel})\nإجمالي الخروج: ${exitRes.count}`,
+              targetChannels: resolvePartTargets('discharges'),
             });
             queuedForCombined++;
           }
@@ -22688,6 +22729,7 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: debtsRes.buffer,
               fileName: '05_Debts.jpg',
               caption: `تقرير مديونيات المرضى (${dateLabel})\nإجمالي الحالات: ${debtsRes.count}\nover all positive remaining is : ${formattedPosRem}`,
+              targetChannels: resolvePartTargets('debts'),
             });
             queuedForCombined++;
           }
@@ -22708,17 +22750,25 @@ async function executeScheduledWhatsAppReports(params: {
               fileBuffer: transRes.buffer,
               fileName: '06_Transfers.jpg',
               caption: `سجل تحويلات المرضى (${dateLabel})\nإجمالي التحويلات: ${transRes.count}`,
+              targetChannels: resolvePartTargets('transfers'),
             });
             queuedForCombined++;
           }
         }
 
         const subsetTag = allowedParts ? ` (${Array.from(allowedParts).join(', ')})` : '';
+        const combinedTargets = Array.from(
+          new Set<WhatsAppRecipientChannel>([
+            ...(itemTargets || []),
+            ...Object.values(spec.partTargets || {}).flatMap((v) => v || []),
+          ])
+        );
         outcomes.push({
           key: itemKey,
           label: itemLabel,
           dayMode: 'today',
           targetDate: dateLabel,
+          targets: combinedTargets.length > 0 ? combinedTargets : undefined,
           status: queuedForCombined > 0 ? 'sent' : 'skipped',
           sentCount: queuedForCombined,
           note: queuedForCombined > 0 ? `${queuedForCombined} sheet image(s)${subsetTag}` : 'No combined sheet rows',
@@ -22742,12 +22792,14 @@ async function executeScheduledWhatsAppReports(params: {
           fileBuffer: insRes.buffer,
           fileName: `Insured_Non_Cash_Patients_${dateLabel}.jpg`,
           caption: `مرضى التعاقدات والتأمين الطبي (${dateLabel})\nإجمالي الحالات: ${insRes.count}`,
+          targetChannels: itemTargets,
         });
         outcomes.push({
           key: itemKey,
           label: itemLabel,
           dayMode: 'today',
           targetDate: dateLabel,
+          targets: itemTargets,
           status: 'sent',
           sentCount: 1,
           note: `${insRes.count} insured patient(s)`,
@@ -22799,12 +22851,14 @@ async function executeScheduledWhatsAppReports(params: {
           fileBuffer: orRes.buffer,
           fileName: `OR_Simple_List_${resolvedDateLabel}.jpg`,
           caption: `لستة العمليات الجراحية (${resolvedDateLabel})\nإجمالي الحالات: ${orRes.count}`,
+          targetChannels: itemTargets,
         });
         outcomes.push({
           key: itemKey,
           label: itemLabel,
           dayMode,
           targetDate: resolvedDateLabel,
+          targets: itemTargets,
           status: 'sent',
           sentCount: 1,
           note: `${orRes.count} OR case(s)`,
@@ -22824,12 +22878,14 @@ async function executeScheduledWhatsAppReports(params: {
             kind: 'text',
             itemKey,
             message: emptyMsg,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
+            targets: itemTargets,
             status: 'sent_empty_notice',
             sentCount: 1,
             note: emptyMsg,
@@ -22843,12 +22899,14 @@ async function executeScheduledWhatsAppReports(params: {
             fileBuffer: procRes.buffer,
             fileName: `${filePrefix}_${targetDate}.jpg`,
             caption: `${procRes.headerTitle}\nإجمالي الحالات: ${procRes.count}`,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
+            targets: itemTargets,
             status: 'sent',
             sentCount: 1,
             note: `${procRes.count} case(s)`,
@@ -22868,12 +22926,14 @@ async function executeScheduledWhatsAppReports(params: {
             kind: 'text',
             itemKey,
             message: emptyOpdMsg,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
+            targets: itemTargets,
             status: 'sent_empty_notice',
             sentCount: 1,
             note: emptyOpdMsg,
@@ -22888,12 +22948,14 @@ async function executeScheduledWhatsAppReports(params: {
             fileBuffer: opdRes.buffer,
             fileName: `OPD_Schedule_${targetDate}.jpg`,
             caption: `${opdRes.titleText}\nإجمالي العيادات: ${opdRes.count}`,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
+            targets: itemTargets,
             status: 'sent',
             sentCount: 1,
             note: `${opdRes.count} clinic(s)`,
@@ -22904,12 +22966,14 @@ async function executeScheduledWhatsAppReports(params: {
             kind: 'text',
             itemKey,
             message: emptyOpdMsg,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
+            targets: itemTargets,
             status: 'sent_empty_notice',
             sentCount: 1,
             note: emptyOpdMsg,
@@ -22930,12 +22994,14 @@ async function executeScheduledWhatsAppReports(params: {
             fileBuffer: vacRes.buffer,
             fileName: `Empty_Rooms_Ascending_${cairoToday}.jpg`,
             caption: `الغرف الشاغرة بترتيب الأدوار والأرقام (${cairoToday})\nإجمالي الغرف الشاغرة: ${vacRes.count}`,
+            targetChannels: itemTargets,
           });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode: 'today',
             targetDate: cairoToday,
+            targets: itemTargets,
             status: 'sent',
             sentCount: 1,
             note: `${vacRes.count} vacant room(s)`,
@@ -22969,12 +23035,14 @@ async function executeScheduledWhatsAppReports(params: {
           kind: 'text',
           itemKey,
           message: vipRes.text,
+          targetChannels: itemTargets,
         });
         outcomes.push({
           key: itemKey,
           label: itemLabel,
           dayMode: 'today',
           targetDate: cairoToday,
+          targets: itemTargets,
           status: 'sent',
           sentCount: 1,
           note: `${vipRes.count} VIP case(s)`,
@@ -23067,6 +23135,7 @@ async function executeScheduledWhatsAppReports(params: {
             kind: 'text',
             itemKey,
             message: chunk,
+            targetChannels: itemTargets,
           });
         }
         outcomes.push({
@@ -23074,6 +23143,7 @@ async function executeScheduledWhatsAppReports(params: {
           label: itemLabel,
           dayMode: 'today',
           targetDate: cairoToday,
+          targets: itemTargets,
           status: 'sent',
           sentCount: chunks.length,
           note: `${vipPlans.length} VIP SBAR case(s)${chunks.length > 1 ? ` (${chunks.length} parts)` : ''}`,
@@ -23096,12 +23166,18 @@ async function executeScheduledWhatsAppReports(params: {
 
   let sentImages = 0;
   let sentTexts = 0;
+  let deliveredChannels: WhatsAppRecipientChannel[] = [];
 
   if (batchEntries.length > 0) {
     try {
-      const broadcastRes = await greenApiService.broadcastMixedBatch(batchEntries, 450);
+      const broadcastRes = await greenApiSenderService.broadcastRoutedMixedBatch(
+        batchEntries,
+        450,
+        params.defaultTargets
+      );
       sentImages = broadcastRes.sentImages;
       sentTexts = broadcastRes.sentTexts;
+      deliveredChannels = broadcastRes.deliveredChannels;
       if (broadcastRes.errors.length > 0) {
         errors.push(...broadcastRes.errors);
       }
@@ -23118,7 +23194,11 @@ async function executeScheduledWhatsAppReports(params: {
       ? (totalDelivered > 0 ? 'partial' : 'error')
       : (totalDelivered > 0 ? 'success' : 'skipped');
 
-  const summary = `Sent ${sentImages} image(s), ${sentTexts} text(s), skipped ${skippedCount}${errors.length > 0 ? `, ${errors.length} error(s)` : ''}`;
+  const channelTag =
+    deliveredChannels.length > 0
+      ? ` -> ${deliveredChannels.map((c) => WHATSAPP_CHANNEL_LABELS[c]).join(', ')}`
+      : '';
+  const summary = `Sent ${sentImages} image(s), ${sentTexts} text(s), skipped ${skippedCount}${channelTag}${errors.length > 0 ? `, ${errors.length} error(s)` : ''}`;
 
   console.log(`[CronWhatsApp:${params.jobKey}] ${status} (${durationMs}ms) — ${summary}`);
 
@@ -23145,6 +23225,7 @@ async function executeScheduledWhatsAppReports(params: {
       sentTexts,
       skippedCount,
       summary,
+      deliveredChannels: deliveredChannels.length > 0 ? deliveredChannels : undefined,
       items: outcomes,
       errors: errors.length > 0 ? errors : undefined,
     },
@@ -23156,6 +23237,7 @@ async function executeScheduledWhatsAppReports(params: {
     success: status === 'success' || status === 'partial' || status === 'skipped',
     sentImages,
     sentTexts,
+    deliveredChannels,
     durationMs,
     cairoTime: cairo.fullStr,
     items: outcomes,
@@ -23223,34 +23305,17 @@ app.all('/api/cron/whatsapp-night', async (req, res) => {
   }
 });
 
-// 12:30 AM Cairo VIP SBAR WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
+// 12:30 AM Cairo VIP SBAR WhatsApp Cron Endpoint — DISABLED (VIP SBAR is sent in 9:00 AM Morning Cron only)
 app.all('/api/cron/whatsapp-vip-sbar-midnight', async (req, res) => {
   if (!isAuthorizedCronRequest(req)) {
     return res.status(401).json({ success: false, error: 'Unauthorized cron secret.' });
   }
-  const force = req.query.force === '1' || req.query.force === 'true';
-  const nodeLabel = resolveDeploymentNodeLabel();
-  if (nodeLabel === 'mirror' && !force) {
-    const primaryUp = await isPrimaryNodeHealthy({ force: true });
-    if (primaryUp) {
-      return res.json({ success: true, skipped: true, reason: 'primary_healthy', node: nodeLabel });
-    }
-  }
-  try {
-    const result = await executeScheduledWhatsAppReports({
-      jobKey: 'whatsapp_vip_sbar_midnight',
-      label: '12:30 AM VIP SBAR WhatsApp',
-      items: buildMidnight1230amVipSbarItems(),
-      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'cron_job_org',
-      triggeredBy: 'cron',
-      force,
-    });
-    const { statusCode, ...payload } = result;
-    return res.status(statusCode).json(payload);
-  } catch (err: any) {
-    console.error('[CronWhatsApp:whatsapp_vip_sbar_midnight] Fatal error:', err?.message || err);
-    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
-  }
+  return res.json({
+    success: true,
+    skipped: true,
+    reason: 'disabled_vip_sbar_morning_only',
+    message: 'Midnight VIP SBAR cron is disabled. VIP SBAR is sent in the 9:00 AM Morning Cron (Deputy only).',
+  });
 });
 
 // Admin-only Cron Monitor status & history endpoint (1 compact read, cached 30s unless force=1)
@@ -23266,8 +23331,11 @@ app.get('/api/cron/monitor', async (req, res) => {
       success: true,
       cairoTime: cairo.fullStr,
       cairoDate: cairo.dateStr,
-      greenApiConfigured: greenApiService.isConfigured(),
-      targetGroupCount: greenApiService.getTargetGroups().length,
+      greenApiConfigured: greenApiSenderService.isConfigured(),
+      senderConfigured: greenApiSenderService.hasCredentials(),
+      listenerConfigured: greenApiService.hasCredentials(),
+      targetGroupCount: greenApiSenderService.getTargetGroups().length,
+      recipients: greenApiSenderService.getRecipientStatus(),
       cronSecretConfigured: Boolean(String(process.env.CRON_SECRET || '').trim()),
       schedules: [
         {
@@ -23331,18 +23399,32 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
       'vip_sbar_text',
     ]);
 
+    const validTargets = new Set<WhatsAppRecipientChannel>(['deputy', 'elite_buzz', 'doctor_call']);
+    const requestedTargets: WhatsAppRecipientChannel[] = Array.isArray(req.body?.targets)
+      ? req.body.targets.filter((t: any): t is WhatsAppRecipientChannel => validTargets.has(t))
+      : [];
+
     let items: SelectedReportItem[] = [];
     let label = 'Manual WhatsApp Trigger';
 
     if (preset === 'morning_9am') {
       items = buildMorning9amItems();
+      if (requestedTargets.length > 0) {
+        items = items.map((it) => ({ ...it, targets: requestedTargets, partTargets: undefined }));
+      }
       label = 'Manual: Full 9:00 AM Bundle';
     } else if (preset === 'night_1150pm') {
       items = buildNight1150pmItems();
+      if (requestedTargets.length > 0) {
+        items = items.map((it) => ({ ...it, targets: requestedTargets, partTargets: undefined }));
+      }
       label = 'Manual: Full 11:50 PM Bundle';
     } else if (preset === 'vip_sbar_midnight') {
       items = buildMidnight1230amVipSbarItems();
-      label = 'Manual: 12:30 AM VIP SBAR';
+      if (requestedTargets.length > 0) {
+        items = items.map((it) => ({ ...it, targets: requestedTargets }));
+      }
+      label = 'Manual: VIP SBAR';
     } else if (Array.isArray(req.body?.items)) {
       const validCombinedParts = new Set(['occupancy', 'admissions', 'dialysis', 'discharges', 'debts', 'transfers']);
       items = req.body.items
@@ -23351,10 +23433,18 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
           const subset = Array.isArray(it.combinedSubset)
             ? it.combinedSubset.filter((p: any) => validCombinedParts.has(p))
             : undefined;
+          const perItemTargets: WhatsAppRecipientChannel[] = Array.isArray(it.targets)
+            ? it.targets.filter((t: any): t is WhatsAppRecipientChannel => validTargets.has(t))
+            : [];
+          const resolvedTargets =
+            perItemTargets.length > 0
+              ? perItemTargets
+              : (requestedTargets.length > 0 ? requestedTargets : ['deputy']);
           return {
             key: it.key as CronReportItemKey,
             dayMode: it.dayMode === 'tomorrow' ? 'tomorrow' : 'today',
             combinedSubset: subset && subset.length > 0 ? subset : undefined,
+            targets: resolvedTargets,
           };
         });
       if (items.length === 1) {
@@ -23375,6 +23465,7 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
       triggerSource: 'manual_ui',
       triggeredBy: email,
       force: true,
+      defaultTargets: requestedTargets.length > 0 ? requestedTargets : ['deputy'],
     });
     const { statusCode, ...payload } = result;
     return res.status(statusCode).json(payload);

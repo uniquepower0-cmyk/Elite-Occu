@@ -117,7 +117,7 @@ describe('TelegramBotService.handleUpdate', () => {
     expect(doc.name).toBe('Combined_Hospital_Report_2026-11-19.xlsx');
   });
 
-  it('handles "whatsapp" by triggering WhatsApp Excel automation and replying "Sent to Mazingers"', async () => {
+  it('handles "whatsapp" by triggering WhatsApp Excel automation and replying "Sent to Elite Buzz Group"', async () => {
     const result = await bot.handleUpdate(createUpdate('whatsapp', 77701, 50), handlers);
     expect(result).toEqual({ handled: true, command: 'whatsapp' });
     expect(handlers.onWhatsapp).toHaveBeenCalledTimes(1);
@@ -126,12 +126,12 @@ describe('TelegramBotService.handleUpdate', () => {
     expect(fetchMock.mock.calls[1][0]).toContain('/sendMessage');
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       chat_id: 77701,
-      text: 'Sent to Mazingers',
+      text: 'Sent to Elite Buzz Group',
       reply_parameters: { message_id: 50 },
     });
   });
 
-  it('handles "image" by triggering WhatsApp Images automation and replying "Combined Images sent to Mazingers"', async () => {
+  it('handles "image" by triggering WhatsApp Images automation and replying "Combined Images sent to Elite Buzz Group"', async () => {
     const result = await bot.handleUpdate(createUpdate('image', 88801, 51), handlers);
     expect(result).toEqual({ handled: true, command: 'image' });
     expect(handlers.onImage).toHaveBeenCalledTimes(1);
@@ -140,7 +140,7 @@ describe('TelegramBotService.handleUpdate', () => {
     expect(fetchMock.mock.calls[1][0]).toContain('/sendMessage');
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
       chat_id: 88801,
-      text: 'Combined Images sent to Mazingers',
+      text: 'Combined Images sent to Elite Buzz Group',
       reply_parameters: { message_id: 51 },
     });
   });

@@ -1,0 +1,139 @@
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import {
+  GreenApiService,
+  getRecipientChatIds,
+  resolveRecipientChatIds,
+  getConfiguredRecipientChannels,
+} from './services/greenApiService.js';
+
+describe('GreenApiService dual-instance strict mode & recipient routing', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('keeps sender instance strictly isolated from listener credentials (no fallback)', async () => {
+    const env = {
+      GREEN_API_INSTANCE_ID: 'listener-111',
+      GREEN_API_TOKEN: 'listener-token',
+      GREEN_API_DEPUTY_CHAT_ID: '201000000000@c.us',
+    };
+
+    const listener = new GreenApiService({
+      instanceIdEnvKey: 'GREEN_API_INSTANCE_ID',
+      tokenEnvKey: 'GREEN_API_TOKEN',
+      role: 'listener',
+      env,
+    });
+    const sender = new GreenApiService({
+      instanceIdEnvKey: 'GREEN_API_SENDER_INSTANCE_ID',
+      tokenEnvKey: 'GREEN_API_SENDER_TOKEN',
+      role: 'sender',
+      env,
+    });
+
+    expect(listener.hasCredentials()).toBe(true);
+    expect(listener.isConfigured()).toBe(true);
+    expect(sender.hasCredentials()).toBe(false);
+    expect(sender.isConfigured()).toBe(false);
+    expect(await sender.getStateInstance()).toBe('notConfigured');
+    await expect(sender.sendTextMessage('201000000000@c.us', 'hi')).rejects.toThrow(
+      /GREEN_API_SENDER_INSTANCE_ID/
+    );
+  });
+
+  it('resolves and deduplicates Elite Buzz, Deputy, and Doctor Call channels without using GREEN_API_GROUP_IDS', () => {
+    const env = {
+      GREEN_API_GROUP_IDS: 'legacy-mazingers@g.us',
+      GREEN_API_ELITE_BUZZ_GROUP_ID: 'elite-1@g.us, shared@g.us',
+      GREEN_API_DEPUTY_CHAT_ID: '201111111111@c.us',
+      GREEN_API_DOCTOR_CALL_CHAT_ID: 'doctor-1@g.us, shared@g.us',
+    };
+
+    expect(getRecipientChatIds('elite_buzz', env)).toEqual(['elite-1@g.us', 'shared@g.us']);
+    expect(getRecipientChatIds('deputy', env)).toEqual(['201111111111@c.us']);
+    expect(getRecipientChatIds('doctor_call', env)).toEqual(['doctor-1@g.us', 'shared@g.us']);
+
+    const combined = resolveRecipientChatIds(['deputy', 'elite_buzz', 'doctor_call'], env);
+    expect(combined).toEqual(['201111111111@c.us', 'elite-1@g.us', 'shared@g.us', 'doctor-1@g.us']);
+    expect(combined).not.toContain('legacy-mazingers@g.us');
+
+    const status = getConfiguredRecipientChannels(env);
+    expect(status.elite_buzz.configured).toBe(true);
+    expect(status.deputy.count).toBe(1);
+    expect(status.doctor_call.count).toBe(2);
+  });
+
+  it('routes mixed batch entries to per-entry channels using a single getStateInstance call', async () => {
+    const env = {
+      GREEN_API_SENDER_INSTANCE_ID: 'sender-222',
+      GREEN_API_SENDER_TOKEN: 'sender-token',
+      GREEN_API_DEPUTY_CHAT_ID: 'deputy@c.us',
+      GREEN_API_ELITE_BUZZ_GROUP_ID: 'elite@g.us',
+      GREEN_API_DOCTOR_CALL_CHAT_ID: 'doctor@g.us',
+    };
+
+    const sender = new GreenApiService({
+      instanceIdEnvKey: 'GREEN_API_SENDER_INSTANCE_ID',
+      tokenEnvKey: 'GREEN_API_SENDER_TOKEN',
+      role: 'sender',
+      env,
+    });
+
+    const sentCalls: Array<{ chatId: string; kind: 'text' | 'file'; name?: string }> = [];
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const u = String(url);
+      expect(u).toContain('waInstancesender-222');
+      if (u.includes('/getStateInstance/')) {
+        return new Response(JSON.stringify({ stateInstance: 'authorized' }), { status: 200 });
+      }
+      if (u.includes('/sendMessage/')) {
+        const body = JSON.parse(String(init?.body || '{}'));
+        sentCalls.push({ chatId: body.chatId, kind: 'text' });
+        return new Response(JSON.stringify({ idMessage: 'msg-text' }), { status: 200 });
+      }
+      if (u.includes('/sendFileByUpload/')) {
+        const form = init?.body as FormData;
+        sentCalls.push({ chatId: String(form.get('chatId')), kind: 'file' });
+        return new Response(JSON.stringify({ idMessage: 'msg-file' }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await sender.broadcastRoutedMixedBatch(
+      [
+        {
+          kind: 'image',
+          itemKey: 'combined_sheets',
+          fileBuffer: Buffer.from('occ'),
+          fileName: '01_Occupancy.jpg',
+          targetChannels: ['deputy', 'doctor_call'],
+        },
+        {
+          kind: 'image',
+          itemKey: 'simple_or_list',
+          fileBuffer: Buffer.from('or'),
+          fileName: 'OR.jpg',
+          targetChannels: ['deputy', 'elite_buzz', 'doctor_call'],
+        },
+        {
+          kind: 'text',
+          itemKey: 'vip_cases_text',
+          message: 'VIP List',
+          targetChannels: ['deputy'],
+        },
+      ],
+      0
+    );
+
+    const stateCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/getStateInstance/'));
+    expect(stateCalls).toHaveLength(1);
+    expect(res.sentImages).toBe(5); // Occupancy(2) + OR(3)
+    expect(res.sentTexts).toBe(1);  // VIP(1)
+    expect(res.deliveredChannels.sort()).toEqual(['deputy', 'doctor_call', 'elite_buzz']);
+    expect(res.perChannelSent).toEqual({ deputy: 3, doctor_call: 2, elite_buzz: 1 });
+    expect(sentCalls.filter((c) => c.chatId === 'deputy@c.us')).toHaveLength(3);
+    expect(sentCalls.filter((c) => c.chatId === 'elite@g.us')).toHaveLength(1);
+    expect(sentCalls.filter((c) => c.chatId === 'doctor@g.us')).toHaveLength(2);
+  });
+});

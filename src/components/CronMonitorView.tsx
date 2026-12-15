@@ -25,6 +25,15 @@ type CronReportItemKey =
   | 'vip_sbar_text';
 
 type ReportDayMode = 'today' | 'tomorrow';
+type WhatsAppRecipientChannel = 'deputy' | 'elite_buzz' | 'doctor_call';
+
+interface RecipientChannelStatus {
+  channel: WhatsAppRecipientChannel;
+  label: string;
+  envKey: string;
+  configured: boolean;
+  count: number;
+}
 
 interface CronScheduleInfo {
   jobKey: string;
@@ -68,7 +77,10 @@ interface CronMonitorPayload {
   cairoTime: string;
   cairoDate: string;
   greenApiConfigured: boolean;
+  senderConfigured?: boolean;
+  listenerConfigured?: boolean;
   targetGroupCount: number;
+  recipients?: Record<WhatsAppRecipientChannel, RecipientChannelStatus>;
   cronSecretConfigured: boolean;
   schedules: CronScheduleInfo[];
   runs: CronRunRecord[];
@@ -175,6 +187,11 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     opd_schedule: 'today',
   });
   const [combinedMode, setCombinedMode] = useState<'all' | 'occ_debts'>('all');
+  const [selectedTargets, setSelectedTargets] = useState<Record<WhatsAppRecipientChannel, boolean>>({
+    deputy: true,
+    elite_buzz: false,
+    doctor_call: false,
+  });
   const [triggeringLabel, setTriggeringLabel] = useState<string | null>(null);
   const [lastTriggerFeedback, setLastTriggerFeedback] = useState<{
     ok: boolean;
@@ -248,8 +265,8 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const executeManualTrigger = async (
     payload:
-      | { preset: 'morning_9am' | 'night_1150pm' | 'vip_sbar_midnight' }
-      | { items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode; combinedSubset?: string[] }> },
+      | { preset: 'morning_9am' | 'night_1150pm' | 'vip_sbar_midnight'; targets?: WhatsAppRecipientChannel[] }
+      | { items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode; combinedSubset?: string[] }>; targets?: WhatsAppRecipientChannel[] },
     actionLabel: string
   ) => {
     setTriggeringLabel(actionLabel);
@@ -288,6 +305,15 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     }
   };
 
+  const activeTargetList = useMemo(
+    () => (['deputy', 'elite_buzz', 'doctor_call'] as WhatsAppRecipientChannel[]).filter((t) => selectedTargets[t]),
+    [selectedTargets]
+  );
+
+  const toggleTarget = (ch: WhatsAppRecipientChannel) => {
+    setSelectedTargets((prev) => ({ ...prev, [ch]: !prev[ch] }));
+  };
+
   const handleSendSelected = () => {
     const items = MANUAL_ITEMS.filter((it) => selectedKeys[it.key]).map((it) => ({
       key: it.key,
@@ -296,8 +322,8 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
         ? { combinedSubset: ['occupancy', 'debts'] }
         : {}),
     }));
-    if (items.length === 0) return;
-    executeManualTrigger({ items }, `Sending ${items.length} selected...`);
+    if (items.length === 0 || activeTargetList.length === 0) return;
+    executeManualTrigger({ items, targets: activeTargetList }, `Sending ${items.length} selected...`);
   };
 
   const filteredRuns = useMemo(() => {
@@ -366,8 +392,20 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
               }`}
             >
               <span className={`w-2 h-2 rounded-full ${data?.greenApiConfigured ? 'bg-emerald-500' : 'bg-rose-500'}`} />
-              WhatsApp {data?.greenApiConfigured ? `connected (${data.targetGroupCount} ${data.targetGroupCount === 1 ? 'group' : 'groups'})` : 'not configured'}
+              Sender {data?.greenApiConfigured ? `ready (${data.targetGroupCount} ${data.targetGroupCount === 1 ? 'target' : 'targets'})` : 'not configured'}
             </span>
+            {typeof data?.listenerConfigured === 'boolean' && (
+              <span
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium border ${
+                  data.listenerConfigured
+                    ? 'bg-slate-50 text-slate-700 border-slate-200 dark:bg-[#142924] dark:text-[#E7F0ED] dark:border-[#1E3B33]'
+                    : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-500/15 dark:text-amber-300 dark:border-amber-500/30'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${data.listenerConfigured ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                Listener {data.listenerConfigured ? 'configured' : 'not set'}
+              </span>
+            )}
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium border ${
                 data?.cronSecretConfigured
@@ -463,6 +501,41 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
               Send 11:50 PM bundle
             </button>
           </div>
+        </div>
+
+        {/* Recipient Target Picker (for custom selected items) */}
+        <div className="flex flex-wrap items-center gap-2 p-3 rounded-md bg-slate-50 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33]">
+          <span className="text-[12.5px] font-semibold text-slate-700 dark:text-[#E7F0ED] mr-1">
+            Custom send targets:
+          </span>
+          {(
+            [
+              { key: 'deputy', label: 'Deputy' },
+              { key: 'elite_buzz', label: 'Elite Buzz Group' },
+              { key: 'doctor_call', label: 'Doctor Call' },
+            ] as Array<{ key: WhatsAppRecipientChannel; label: string }>
+          ).map(({ key, label }) => {
+            const active = selectedTargets[key];
+            const configured = data?.recipients?.[key]?.configured;
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => toggleTarget(key)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-brand-primary/10 text-brand-primary border-brand-primary/40'
+                    : 'bg-white dark:bg-[#142924] text-slate-600 dark:text-[#9FB3AC] border-slate-200 dark:border-[#1E3B33]'
+                }`}
+              >
+                {active ? <CheckSquare className="w-3.5 h-3.5" /> : <Square className="w-3.5 h-3.5" />}
+                <span>{label}</span>
+                {configured === false && (
+                  <span className="text-[10.5px] text-amber-600 dark:text-amber-400">(unset)</span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         {/* Selection Controls */}

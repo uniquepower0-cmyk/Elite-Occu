@@ -45,7 +45,7 @@ export function getConfiguredDamaSourceGroupId(
 
 /**
  * Resolves target WhatsApp group IDs for DAMA alerts.
- * Uses GREEN_API_DAMA_TARGET_GROUP_IDS -> GREEN_API_GROUP_IDS and strictly excludes
+ * Uses GREEN_API_DAMA_TARGET_GROUP_IDS -> GREEN_API_ELITE_BUZZ_GROUP_ID and strictly excludes
  * the DAMA source group ID to prevent echo loops.
  */
 export function getDamaTargetGroups(
@@ -53,7 +53,7 @@ export function getDamaTargetGroups(
 ): string[] {
   const sourceId = getConfiguredDamaSourceGroupId(env).toLowerCase();
   const override = String(env.GREEN_API_DAMA_TARGET_GROUP_IDS || '').trim();
-  const raw = override || String(env.GREEN_API_GROUP_IDS || '').trim();
+  const raw = override || String(env.GREEN_API_ELITE_BUZZ_GROUP_ID || '').trim();
   if (!raw) return [];
   return raw
     .split(',')

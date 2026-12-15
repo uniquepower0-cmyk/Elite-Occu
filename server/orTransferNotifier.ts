@@ -4,7 +4,7 @@ import {
   isCompanionBed,
   isOperatingRoom,
 } from './nameUtils.js';
-import { greenApiService } from './services/greenApiService.js';
+import { greenApiSenderService, getRecipientChatIds } from './services/greenApiService.js';
 import {
   buildVipDischargeKey,
   formatCairoDischargeTime,
@@ -189,15 +189,16 @@ export function buildOrTransferDedupKey(candidate: {
 
 /**
  * Resolves target WhatsApp groups from GREEN_API_OR_TRANSFER_GROUP_IDS,
- * falling back to GREEN_API_GROUP_IDS if unset.
+ * defaulting to Elite Buzz Group (GREEN_API_ELITE_BUZZ_GROUP_ID).
  */
 export function getOrTransferTargetGroups(
   env: Record<string, string | undefined> = process.env,
 ): string[] {
   const override = (env.GREEN_API_OR_TRANSFER_GROUP_IDS || '').trim();
-  const raw = override || (env.GREEN_API_GROUP_IDS || '').trim();
-  if (!raw) return [];
-  return raw.split(',').map((g) => g.trim()).filter(Boolean);
+  if (override) {
+    return override.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  return getRecipientChatIds('elite_buzz', env);
 }
 
 /**
@@ -672,7 +673,7 @@ export async function notifyOrToRoomTransfers(
       if (params.sendFn) {
         await params.sendFn(message, targetGroups);
       } else {
-        const results = await greenApiService.broadcastTextMessage(message, targetGroups);
+        const results = await greenApiSenderService.broadcastTextMessage(message, targetGroups);
         const anySuccess = results.some((r) => r.success);
         if (!anySuccess) {
           console.error('[OR Transfer WhatsApp] All group sends failed:', results);

@@ -60,17 +60,17 @@ describe('OR to Room Transfer Notifier', () => {
     expect(ordMsg).toContain('• *Contractor:* Cash / Self-Pay');
   });
 
-  it('resolves GREEN_API_OR_TRANSFER_GROUP_IDS with fallback to GREEN_API_GROUP_IDS', () => {
+  it('resolves GREEN_API_OR_TRANSFER_GROUP_IDS with default to GREEN_API_ELITE_BUZZ_GROUP_ID', () => {
     expect(
       getOrTransferTargetGroups({
         GREEN_API_OR_TRANSFER_GROUP_IDS: '111@g.us, 222@g.us',
-        GREEN_API_GROUP_IDS: '999@g.us',
+        GREEN_API_ELITE_BUZZ_GROUP_ID: '999@g.us',
       }),
     ).toEqual(['111@g.us', '222@g.us']);
 
     expect(
       getOrTransferTargetGroups({
-        GREEN_API_GROUP_IDS: '999@g.us',
+        GREEN_API_ELITE_BUZZ_GROUP_ID: '999@g.us',
       }),
     ).toEqual(['999@g.us']);
   });
