@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { STATE_AND_APP_SETTINGS_PATHS } from './cpuOptimizationHelpers.js';
-import { SyncSupervisor } from './syncSupervisor.js';
+import {
+  HEARTBEAT_INTERVAL_MS,
+  RUNNERS_REFRESH_INTERVAL_MS,
+  STALE_RUNNER_MS,
+  SyncSupervisor,
+} from './syncSupervisor.js';
 
 function createMockSupabase(initialNodes: Record<string, { data: any; updated_at: string }>) {
   const nodes: Record<string, { data: any; updated_at: string }> = {};
@@ -157,5 +162,81 @@ describe('Supabase Egress Optimization Invariants', () => {
     expect(nodes['settings/sync_control'].data.paused).toBe(true);
     expect(queryLog.some((q) => q.op === 'select' && q.select?.includes('data'))).toBe(true);
     expect(queryLog.some((q) => q.op === 'upsert' && q.path === 'settings/sync_control')).toBe(true);
+  });
+
+  it('uses 4-min keep-alive heartbeat, 10-min stale threshold, and 10-min runners refresh interval', () => {
+    expect(HEARTBEAT_INTERVAL_MS).toBe(240_000);
+    expect(STALE_RUNNER_MS).toBe(600_000);
+    expect(RUNNERS_REFRESH_INTERVAL_MS).toBe(600_000);
+  });
+
+  it('SyncSupervisor.publishHeartbeat throttles unchanged writes within 4 min and skips full read-back when updated_at matches', async () => {
+    const freshHb = new Date().toISOString();
+    const { mock, nodes, queryLog } = createMockSupabase({
+      'settings/sync_runners': {
+        updated_at: freshHb,
+        data: { runners: [], logs: [] },
+      },
+    });
+    const supervisor = new SyncSupervisor(mock);
+
+    // 1. First publish writes immediately (initial state)
+    await supervisor.publishHeartbeat();
+    expect(queryLog.filter((q) => q.op === 'upsert' && q.path === 'settings/sync_runners')).toHaveLength(1);
+
+    // 2. Immediate repeat with unchanged state & no new logs MUST skip upsert completely (0 writes, 0 reads)
+    queryLog.length = 0;
+    await supervisor.publishHeartbeat();
+    expect(queryLog).toHaveLength(0);
+
+    // 3. Forced publish (e.g. state/event or keep-alive timer) writes immediately AND skips full data read-back
+    //    because settings/sync_runners.updated_at still matches our own last write
+    queryLog.length = 0;
+    await supervisor.publishHeartbeat({ force: true });
+    expect(queryLog.filter((q) => q.op === 'upsert' && q.path === 'settings/sync_runners')).toHaveLength(1);
+    expect(queryLog.filter((q) => q.op === 'select' && q.select?.includes('data'))).toHaveLength(0);
+
+    // 4. When another runner updates settings/sync_runners (updated_at advances) and refresh is due,
+    //    publishHeartbeat checks updated_at first and then reads full data to merge the other runner
+    nodes['settings/sync_runners'] = {
+      updated_at: '2099-01-01T00:00:00.000Z',
+      data: {
+        runners: [
+          {
+            runnerId: 'win-other-1',
+            hostname: 'win-box',
+            platform: 'windows',
+            osLabel: 'Windows',
+            pid: 2,
+            startedAt: freshHb,
+            lastHeartbeatAt: new Date().toISOString(),
+            onPremReachable: true,
+            status: 'running',
+            childPid: null,
+            restartCount: 0,
+            lastCycleStartedAt: null,
+            lastSuccessAt: freshHb,
+            lastError: null,
+            nextRunEta: null,
+            pendingDischarge: {
+              lastCheckedAt: null,
+              totalDetected: 0,
+              addedCount: 0,
+              skippedDialysisCount: 0,
+              skippedErCount: 0,
+              skippedAlreadyDischargedCount: 0,
+              recentCases: [],
+            },
+          },
+        ],
+        logs: [],
+      },
+    };
+    (supervisor as any).lastRunnersFetchMs = 0;
+    queryLog.length = 0;
+    await supervisor.publishHeartbeat({ force: true });
+    expect(queryLog.some((q) => q.op === 'select' && q.select === 'updated_at')).toBe(true);
+    expect(queryLog.some((q) => q.op === 'select' && q.select?.includes('data'))).toBe(true);
+    expect(nodes['settings/sync_runners'].data.runners.some((r: any) => r.runnerId === 'win-other-1')).toBe(true);
   });
 });

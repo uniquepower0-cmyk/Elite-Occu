@@ -53,9 +53,10 @@ export interface SyncControlState {
 }
 
 const MAX_SYNC_RUNNERS_DEFAULT = Number(process.env.MAX_SYNC_RUNNERS || 3);
-const HEARTBEAT_INTERVAL_MS = 60_000;
+export const HEARTBEAT_INTERVAL_MS = 240_000; // 4-min keep-alive (events/changes still publish immediately)
 const CONTROL_POLL_INTERVAL_MS = 20_000;
-const STALE_RUNNER_MS = 150_000;
+export const STALE_RUNNER_MS = 600_000; // 10-min stale timeout (2.5x keep-alive interval)
+export const RUNNERS_REFRESH_INTERVAL_MS = 600_000; // 10-min peer-runner refresh (2-stage updated_at guarded)
 const MAX_LOG_LINES = 150;
 
 function detectPlatform(): { platform: 'mac' | 'windows' | 'linux'; osLabel: string } {
@@ -120,6 +121,8 @@ export class SyncSupervisor {
   private lastControlUpdatedAt: string | null = null;
   private lastRunnersUpdatedAt: string | null = null;
   private lastRunnersFetchMs = 0;
+  private lastHeartbeatPublishedAtMs = 0;
+  private lastHeartbeatFingerprint = '';
   private child: ChildProcess | null = null;
   private forceOneOffChild: ChildProcess | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -523,28 +526,77 @@ export class SyncSupervisor {
     return { control, runners };
   }
 
-  public async publishHeartbeat() {
+  private getRunnerFingerprint(): string {
+    const r = this.runnerInfo;
+    return JSON.stringify([
+      r.status,
+      r.onPremReachable,
+      r.childPid,
+      r.restartCount,
+      r.lastCycleStartedAt,
+      r.lastSuccessAt,
+      r.lastError,
+      r.nextRunEta,
+      r.pendingDischarge?.lastCheckedAt || null,
+      r.pendingDischarge?.addedCount || 0,
+    ]);
+  }
+
+  public async publishHeartbeat(options?: { force?: boolean }) {
     if (process.env.VERCEL || !this.supabaseAdmin) return;
-    this.runnerInfo.lastHeartbeatAt = new Date().toISOString();
+    const now = Date.now();
+    const force = Boolean(options?.force);
+    const hasNewLogs = this.logSeq !== this.lastPublishedLogSeq;
+    const fingerprint = this.getRunnerFingerprint();
+    const stateChanged = fingerprint !== this.lastHeartbeatFingerprint;
+    const keepAliveDue = this.lastHeartbeatPublishedAtMs === 0 || now - this.lastHeartbeatPublishedAtMs >= HEARTBEAT_INTERVAL_MS;
+
+    // Skip no-op upserts when state/logs are unchanged and the 4-min keep-alive window has not elapsed
+    if (!force && !hasNewLogs && !stateChanged && !keepAliveDue) {
+      return;
+    }
+
+    this.runnerInfo.lastHeartbeatAt = new Date(now).toISOString();
     try {
-      const now = Date.now();
-      const hasNewLogs = this.logSeq !== this.lastPublishedLogSeq;
-      // Only fetch settings/sync_runners from Supabase when new logs occurred or every 5 minutes
-      if (hasNewLogs || now - this.lastRunnersFetchMs > 300_000) {
-        const { data } = await this.supabaseAdmin
-          .from('rtdb_nodes')
-          .select('data')
-          .eq('path', 'settings/sync_runners')
-          .maybeSingle();
-        this.lastRunnersFetchMs = now;
-        const existingRunners: RunnerInfo[] = Array.isArray(data?.data?.runners) ? data.data.runners : [];
-        const existingLogs: SyncLogEntry[] = Array.isArray(data?.data?.logs) ? data.data.logs : [];
-        this.cachedOtherRunners = existingRunners.filter((r) => {
-          if (!r || r.runnerId === this.runnerInfo.runnerId) return false;
-          const hb = new Date(r.lastHeartbeatAt || 0).getTime();
-          return !isNaN(hb) && now - hb < STALE_RUNNER_MS;
-        });
-        this.cachedOtherLogs = existingLogs.filter((l) => l && l.runnerId !== this.runnerInfo.runnerId);
+      // Only check/fetch settings/sync_runners when new logs occurred or every 10 minutes,
+      // using a ~40B updated_at check first so single-runner setups skip full 15-25KB read-backs.
+      if (hasNewLogs || now - this.lastRunnersFetchMs > RUNNERS_REFRESH_INTERVAL_MS) {
+        let shouldFetchFull = true;
+        if (this.lastRunnersUpdatedAt) {
+          const { data: meta } = await this.supabaseAdmin
+            .from('rtdb_nodes')
+            .select('updated_at')
+            .eq('path', 'settings/sync_runners')
+            .maybeSingle();
+          if (meta?.updated_at && String(meta.updated_at) === this.lastRunnersUpdatedAt) {
+            shouldFetchFull = false;
+            this.lastRunnersFetchMs = now;
+          }
+        }
+        if (shouldFetchFull) {
+          const { data } = await this.supabaseAdmin
+            .from('rtdb_nodes')
+            .select('data, updated_at')
+            .eq('path', 'settings/sync_runners')
+            .maybeSingle();
+          this.lastRunnersFetchMs = now;
+          if (data?.updated_at) {
+            this.lastRunnersUpdatedAt = String(data.updated_at);
+          }
+          const existingRunners: RunnerInfo[] = Array.isArray(data?.data?.runners) ? data.data.runners : [];
+          const existingLogs: SyncLogEntry[] = Array.isArray(data?.data?.logs) ? data.data.logs : [];
+          this.cachedOtherRunners = existingRunners.filter((r) => {
+            if (!r || r.runnerId === this.runnerInfo.runnerId) return false;
+            const hb = new Date(r.lastHeartbeatAt || 0).getTime();
+            return !isNaN(hb) && now - hb < STALE_RUNNER_MS;
+          });
+          this.cachedOtherLogs = existingLogs.filter((l) => l && l.runnerId !== this.runnerInfo.runnerId);
+        } else {
+          this.cachedOtherRunners = this.cachedOtherRunners.filter((r) => {
+            const hb = new Date(r.lastHeartbeatAt || 0).getTime();
+            return !isNaN(hb) && now - hb < STALE_RUNNER_MS;
+          });
+        }
       } else {
         this.cachedOtherRunners = this.cachedOtherRunners.filter((r) => {
           const hb = new Date(r.lastHeartbeatAt || 0).getTime();
@@ -573,6 +625,8 @@ export class SyncSupervisor {
       this.lastRunnersUpdatedAt = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
       this.cachedRunnersList = mergedRunners;
       this.lastPublishedLogSeq = this.logSeq;
+      this.lastHeartbeatPublishedAtMs = now;
+      this.lastHeartbeatFingerprint = fingerprint;
     } catch (_) {}
   }
 

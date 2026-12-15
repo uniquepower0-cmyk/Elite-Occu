@@ -20,6 +20,19 @@ class FakeSupabaseSession:
         self.rows_by_path = copy.deepcopy(rows_by_path)
         self.fail_urls = fail_urls or set()
         self.calls: list[str] = []
+        self.post_calls: list[dict] = []
+
+    def post(self, url: str, json=None, timeout=30, verify=True):
+        self.calls.append(f"POST {url}")
+        items = json if isinstance(json, list) else ([json] if json else [])
+        for item in items:
+            if isinstance(item, dict) and item.get("path"):
+                self.post_calls.append(copy.deepcopy(item))
+                self.rows_by_path[item["path"]] = {
+                    "data": copy.deepcopy(item.get("data")),
+                    "updated_at": item.get("updated_at") or "2026-12-15T10:00:00Z",
+                }
+        return FakeResp(201, [])
 
     def get(self, url: str, timeout=30, verify=True):
         self.calls.append(url)
@@ -29,6 +42,14 @@ class FakeSupabaseSession:
 
         if "path=eq.settings/sync_control" in url:
             row = self.rows_by_path.get("settings/sync_control")
+            if not row:
+                return FakeResp(200, [])
+            if "select=updated_at" in url:
+                return FakeResp(200, [{"updated_at": row["updated_at"]}])
+            return FakeResp(200, [{"data": row["data"], "updated_at": row["updated_at"]}])
+
+        if "path=eq.settings/sync_runners" in url:
+            row = self.rows_by_path.get("settings/sync_runners")
             if not row:
                 return FakeResp(200, [])
             if "select=updated_at" in url:
@@ -179,6 +200,76 @@ class TestBridgeEgressCache(unittest.TestCase):
             self.assertEqual(len(sess.calls), 2)
             self.assertIn("select=data,updated_at", sess.calls[1])
             self.assertTrue(bridge._is_paused)
+
+    def test_heartbeat_constants_use_4min_interval_and_10min_stale_threshold(self):
+        self.assertEqual(bridge.HEARTBEAT_INTERVAL_SEC, 240.0)
+        self.assertEqual(bridge.STALE_RUNNER_SEC, 600.0)
+        self.assertEqual(bridge.RUNNERS_REFRESH_INTERVAL_SEC, 600.0)
+
+    def test_publish_standalone_heartbeat_throttles_unchanged_and_uses_2stage_readback(self):
+        rows = {
+            "settings/sync_runners": {
+                "updated_at": "2026-12-15T10:00:00+00:00",
+                "data": {"runners": [], "logs": []},
+            }
+        }
+        sess = FakeSupabaseSession(rows)
+        with (
+            patch.object(bridge, "SUPABASE_KEY", "test-key"),
+            patch.object(bridge, "get_supabase_session", return_value=sess),
+            patch.object(bridge, "_check_on_prem_socket", return_value=True),
+            patch.object(bridge, "_is_paused", False),
+            patch.object(bridge, "_last_runners_fetch_ts", 0.0),
+            patch.object(bridge, "_last_runners_updated_at", ""),
+            patch.object(bridge, "_last_heartbeat_pub_ts", 0.0),
+            patch.object(bridge, "_last_heartbeat_fingerprint", ""),
+            patch.object(bridge, "_last_published_log_seq", 0),
+            patch.object(bridge, "_runner_log_seq", 0),
+            patch.object(bridge, "_cached_other_runners", []),
+            patch.object(bridge, "_cached_other_logs", []),
+        ):
+            # 1. Initial publish writes once
+            bridge.publish_standalone_heartbeat()
+            self.assertEqual(len(sess.post_calls), 1)
+
+            # 2. Immediate repeat with unchanged state & no new logs skips POST and GET
+            sess.calls.clear()
+            sess.post_calls.clear()
+            bridge.publish_standalone_heartbeat()
+            self.assertEqual(len(sess.post_calls), 0)
+            self.assertEqual(len(sess.calls), 0)
+
+            # 3. Refresh window elapsed + force=True, but remote updated_at still matches ours:
+            #    MUST check select=updated_at and SKIP full select=data download!
+            bridge._last_runners_fetch_ts = 0.0
+            sess.calls.clear()
+            sess.post_calls.clear()
+            bridge.publish_standalone_heartbeat(force=True)
+            self.assertEqual(len(sess.post_calls), 1)
+            self.assertTrue(any("select=updated_at" in c for c in sess.calls))
+            self.assertFalse(any("select=data" in c for c in sess.calls))
+
+            # 4. When another runner writes (updated_at advances), refresh MUST fetch full data
+            sess.rows_by_path["settings/sync_runners"] = {
+                "updated_at": "2099-01-01T00:00:00+00:00",
+                "data": {
+                    "runners": [
+                        {
+                            "runnerId": "other-runner-1",
+                            "platform": "windows",
+                            "lastHeartbeatAt": "2099-01-01T00:00:00+00:00",
+                        }
+                    ],
+                    "logs": [],
+                },
+            }
+            bridge._last_runners_fetch_ts = 0.0
+            sess.calls.clear()
+            sess.post_calls.clear()
+            bridge.publish_standalone_heartbeat(force=True)
+            self.assertEqual(len(sess.post_calls), 1)
+            self.assertTrue(any("select=updated_at" in c for c in sess.calls))
+            self.assertTrue(any("select=data" in c for c in sess.calls))
 
 
 if __name__ == "__main__":
