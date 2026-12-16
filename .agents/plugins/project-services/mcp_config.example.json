@@ -1,35 +1,22 @@
 {
   "mcpServers": {
     "elite-occu-github": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@modelcontextprotocol/server-github"
-      ],
-      "env": {
-        "GITHUB_PERSONAL_ACCESS_TOKEN": "<YOUR_GITHUB_PAT_FOR_UNIQUEPOWER0_CMYK>"
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer <YOUR_GITHUB_PAT_FOR_UNIQUEPOWER0_CMYK>"
       }
     },
     "elite-occu-supabase": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "@supabase/mcp-server-supabase@latest",
-        "--project-ref=uuvomcxbgldgtmuqtymk"
-      ],
-      "env": {
-        "SUPABASE_ACCESS_TOKEN": "<YOUR_SUPABASE_ACCESS_TOKEN_FOR_ELITE_OCCU>"
+      "url": "https://mcp.supabase.com/mcp?project_ref=uuvomcxbgldgtmuqtymk",
+      "headers": {
+        "Authorization": "Bearer <YOUR_SUPABASE_ACCESS_TOKEN_FOR_ELITE_OCCU>"
       }
     },
     "elite-occu-vercel": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "https://mcp.vercel.com",
-        "--header",
-        "Authorization: Bearer <YOUR_VERCEL_TOKEN_FOR_ELITE_OCCU>"
-      ]
+      "url": "https://mcp.vercel.com",
+      "headers": {
+        "Authorization": "Bearer <YOUR_VERCEL_TOKEN_FOR_ELITE_OCCU>"
+      }
     }
   }
 }
