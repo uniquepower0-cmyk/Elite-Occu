@@ -6269,9 +6269,16 @@ RUNNER_HOSTNAME: Final[str] = socket.gethostname() or "host"
 RUNNER_ID: Final[str] = f"{RUNNER_PLATFORM}-{RUNNER_HOSTNAME}"
 RUNNER_STARTED_AT: Final[str] = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
+HEARTBEAT_INTERVAL_SEC: Final[float] = 240.0  # 4-min keep-alive (events/changes still publish immediately)
+STALE_RUNNER_SEC: Final[float] = 600.0  # 10-min stale timeout (2.5x keep-alive interval)
+RUNNERS_REFRESH_INTERVAL_SEC: Final[float] = 600.0  # 10-min peer-runner refresh (2-stage updated_at guarded)
+
 _runner_log_seq: int = 1
 _last_published_log_seq: int = 0
 _last_runners_fetch_ts: float = 0.0
+_last_runners_updated_at: str = ""
+_last_heartbeat_pub_ts: float = 0.0
+_last_heartbeat_fingerprint: str = ""
 _cached_other_runners: list[dict[str, Any]] = []
 _cached_other_logs: list[dict[str, Any]] = []
 _runner_logs: list[dict[str, Any]] = []
@@ -6377,16 +6384,53 @@ def _check_on_prem_socket() -> bool:
     return False
 
 
-def publish_standalone_heartbeat() -> None:
-    """Publishes runner status & logs directly to Supabase so the cloud Maintenance tab works without Node.js."""
-    global _last_published_log_seq, _last_runners_fetch_ts, _cached_other_runners, _cached_other_logs
+def _runner_state_fingerprint() -> str:
+    pd_stats = _runner_state.get("pendingDischarge") or {}
+    return json.dumps(
+        [
+            _runner_state.get("status"),
+            _runner_state.get("onPremReachable"),
+            _runner_state.get("restartCount"),
+            _runner_state.get("lastCycleStartedAt"),
+            _runner_state.get("lastSuccessAt"),
+            _runner_state.get("lastError"),
+            _runner_state.get("nextRunEta"),
+            _runner_state.get("lastUpdateStatus"),
+            pd_stats.get("lastCheckedAt"),
+            pd_stats.get("addedCount"),
+        ],
+        sort_keys=False,
+        default=str,
+    )
+
+
+def _is_same_iso_ts(ts_a: str, ts_b: str) -> bool:
+    if not ts_a or not ts_b:
+        return False
+    if ts_a == ts_b:
+        return True
+    try:
+        dt_a = datetime.datetime.fromisoformat(ts_a.replace("Z", "+00:00"))
+        dt_b = datetime.datetime.fromisoformat(ts_b.replace("Z", "+00:00"))
+        return abs(dt_a.timestamp() - dt_b.timestamp()) < 0.05
+    except Exception:
+        return False
+
+
+def publish_standalone_heartbeat(force: bool = False) -> None:
+    """Publishes runner status & logs directly to Supabase so the cloud Maintenance tab works without Node.js.
+    Throttles unchanged keep-alive writes to HEARTBEAT_INTERVAL_SEC (4 min) while publishing immediately
+    on state/log changes or force=True, and uses a 2-stage updated_at check before full read-backs.
+    """
+    global _last_published_log_seq, _last_runners_fetch_ts, _last_runners_updated_at
+    global _last_heartbeat_pub_ts, _last_heartbeat_fingerprint
+    global _cached_other_runners, _cached_other_logs
     if not SUPABASE_KEY:
         return
     try:
-        session = get_supabase_session()
-        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
-        _runner_state["lastHeartbeatAt"] = now_iso
+        now_dt = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now_iso = now_dt.isoformat()
+        now_ts = now_dt.timestamp()
         _runner_state["onPremReachable"] = _check_on_prem_socket()
         if _is_paused:
             _runner_state["status"] = "paused"
@@ -6394,41 +6438,79 @@ def publish_standalone_heartbeat() -> None:
             _runner_state["status"] = "idle-off-prem"
 
         has_new_logs = (_runner_log_seq != _last_published_log_seq)
-        # Only GET settings/sync_runners when new log entries exist or every 5 minutes (P1 Egress Optimization)
-        if has_new_logs or (now_ts - _last_runners_fetch_ts > 300):
-            res = session.get(
-                f"{SUPABASE_REST_URL}?path=eq.settings/sync_runners&select=data",
-                timeout=10,
-                verify=SUPABASE_SSL_VERIFY,
-            )
-            _last_runners_fetch_ts = now_ts
-            existing_runners: list[dict[str, Any]] = []
-            existing_logs: list[dict[str, Any]] = []
-            if res.status_code == 200 and res.json():
-                d = res.json()[0].get("data") or {}
-                if isinstance(d.get("runners"), list):
-                    existing_runners = d["runners"]
-                if isinstance(d.get("logs"), list):
-                    existing_logs = d["logs"]
+        fingerprint = _runner_state_fingerprint()
+        state_changed = (fingerprint != _last_heartbeat_fingerprint)
+        keep_alive_due = (_last_heartbeat_pub_ts == 0.0 or (now_ts - _last_heartbeat_pub_ts) >= HEARTBEAT_INTERVAL_SEC)
 
-            fresh_others = []
-            for r in existing_runners:
-                if not isinstance(r, dict) or r.get("runnerId") == RUNNER_ID or r.get("platform") == RUNNER_PLATFORM:
-                    continue
-                try:
-                    hb = datetime.datetime.fromisoformat(str(r.get("lastHeartbeatAt", "")).replace("Z", "+00:00")).timestamp()
-                    if now_ts - hb < 150:
-                        fresh_others.append(r)
-                except Exception:
-                    pass
-            _cached_other_runners = fresh_others
-            _cached_other_logs = [l for l in existing_logs if isinstance(l, dict) and l.get("runnerId") != RUNNER_ID]
+        if not force and not has_new_logs and not state_changed and not keep_alive_due:
+            return
+
+        session = get_supabase_session()
+        _runner_state["lastHeartbeatAt"] = now_iso
+
+        # Only check/fetch settings/sync_runners when new logs exist or every 10 minutes,
+        # using a ~40B select=updated_at check first so single-runner setups skip 15-25KB read-backs.
+        if has_new_logs or (now_ts - _last_runners_fetch_ts > RUNNERS_REFRESH_INTERVAL_SEC):
+            should_fetch_full = True
+            if _last_runners_updated_at:
+                meta_res = session.get(
+                    f"{SUPABASE_REST_URL}?path=eq.settings/sync_runners&select=updated_at",
+                    timeout=10,
+                    verify=SUPABASE_SSL_VERIFY,
+                )
+                if meta_res.status_code == 200 and meta_res.json():
+                    remote_ts = str(meta_res.json()[0].get("updated_at") or "")
+                    if _is_same_iso_ts(remote_ts, _last_runners_updated_at):
+                        should_fetch_full = False
+                        _last_runners_fetch_ts = now_ts
+
+            if should_fetch_full:
+                res = session.get(
+                    f"{SUPABASE_REST_URL}?path=eq.settings/sync_runners&select=data,updated_at",
+                    timeout=10,
+                    verify=SUPABASE_SSL_VERIFY,
+                )
+                _last_runners_fetch_ts = now_ts
+                existing_runners: list[dict[str, Any]] = []
+                existing_logs: list[dict[str, Any]] = []
+                if res.status_code == 200 and res.json():
+                    row0 = res.json()[0]
+                    if row0.get("updated_at"):
+                        _last_runners_updated_at = str(row0.get("updated_at"))
+                    d = row0.get("data") or {}
+                    if isinstance(d.get("runners"), list):
+                        existing_runners = d["runners"]
+                    if isinstance(d.get("logs"), list):
+                        existing_logs = d["logs"]
+
+                fresh_others = []
+                for r in existing_runners:
+                    if not isinstance(r, dict) or r.get("runnerId") == RUNNER_ID or r.get("platform") == RUNNER_PLATFORM:
+                        continue
+                    try:
+                        hb = datetime.datetime.fromisoformat(str(r.get("lastHeartbeatAt", "")).replace("Z", "+00:00")).timestamp()
+                        if now_ts - hb < STALE_RUNNER_SEC:
+                            fresh_others.append(r)
+                    except Exception:
+                        pass
+                _cached_other_runners = fresh_others
+                _cached_other_logs = [l for l in existing_logs if isinstance(l, dict) and l.get("runnerId") != RUNNER_ID]
+            else:
+                fresh_others = []
+                for r in _cached_other_runners:
+                    try:
+                        hb = datetime.datetime.fromisoformat(str(r.get("lastHeartbeatAt", "")).replace("Z", "+00:00")).timestamp()
+                        if now_ts - hb < STALE_RUNNER_SEC:
+                            fresh_others.append(r)
+                    except Exception:
+                        pass
+                _cached_other_runners = fresh_others
         else:
             fresh_others = []
             for r in _cached_other_runners:
                 try:
                     hb = datetime.datetime.fromisoformat(str(r.get("lastHeartbeatAt", "")).replace("Z", "+00:00")).timestamp()
-                    if now_ts - hb < 150:
+                    if now_ts - hb < STALE_RUNNER_SEC:
                         fresh_others.append(r)
                 except Exception:
                     pass
@@ -6447,7 +6529,10 @@ def publish_standalone_heartbeat() -> None:
             timeout=10,
             verify=SUPABASE_SSL_VERIFY,
         )
+        _last_runners_updated_at = now_iso
         _last_published_log_seq = _runner_log_seq
+        _last_heartbeat_pub_ts = now_ts
+        _last_heartbeat_fingerprint = fingerprint
     except Exception:
         pass
 
@@ -6718,9 +6803,9 @@ if __name__ == "__main__":
         if now_ts - _last_ctrl_ts >= 30.0:
             _last_ctrl_ts = now_ts
             poll_standalone_control(init_only=False)
-        if now_ts - _last_hb_ts >= 60.0:
+        if now_ts - _last_hb_ts >= HEARTBEAT_INTERVAL_SEC:
             _last_hb_ts = now_ts
-            publish_standalone_heartbeat()
+            publish_standalone_heartbeat(force=True)
 
         next_run = schedule.next_run()
         if next_run:
