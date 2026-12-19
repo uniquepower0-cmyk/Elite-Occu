@@ -58,6 +58,18 @@ while true; do
     continue
   fi
 
+  # Remote .env change auto-rollback: restore previous .env if the bridge crashes right after a push
+  ENV_MARKER="$SCRIPT_DIR/.env_pending"
+  if [ -f "$ENV_MARKER" ]; then
+    if [ "$UPTIME" -lt 30 ] && [ "$EXIT_CODE" -ne 0 ] && [ "$EXIT_CODE" -ne 42 ] && [ -f "$SCRIPT_DIR/.env.bak.1" ]; then
+      echo "[$(date '+%Y-%m-%d %H:%M:%S')] Env startup crash detected (${UPTIME}s, code=$EXIT_CODE). Restoring .env.bak.1!" >> "$LOG_FILE"
+      cp "$SCRIPT_DIR/.env.bak.1" "$SCRIPT_DIR/.env"
+      rm -f "$ENV_MARKER"
+    elif [ "$EXIT_CODE" -ne 42 ]; then
+      rm -f "$ENV_MARKER"
+    fi
+  fi
+
   if [ -f "$OTA_MARKER" ]; then
     if [ "$UPTIME" -lt 30 ] && [ "$EXIT_CODE" -ne 0 ] && [ -f "$BACKUP_PATH" ]; then
       echo "[$(date '+%Y-%m-%d %H:%M:%S')] OTA startup crash detected (${UPTIME}s, code=$EXIT_CODE). Rolling back to .bak!" >> "$LOG_FILE"

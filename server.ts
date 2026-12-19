@@ -23652,6 +23652,103 @@ app.post('/api/admin/bridge-release', async (req, res) => {
   }
 });
 
+const BRIDGE_ENV_ALLOWED_KEY = /^ELITE_COMPLY_[A-Z0-9_]{1,50}$/;
+
+app.get('/api/admin/bridge-env', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Bridge env management restricted to maintenance admin' });
+  }
+  try {
+    if (!supabaseAdmin) return res.json({ success: true, env: null });
+    const { data: row } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data, updated_at')
+      .eq('path', 'settings/bridge_env_push')
+      .maybeSingle();
+    const d = row?.data && typeof row.data === 'object' ? (row.data as Record<string, any>) : null;
+    if (!d) return res.json({ success: true, env: null });
+    // Never return secret values; only keys + status
+    return res.json({
+      success: true,
+      env: {
+        requestId: Number(d.requestId || 0),
+        action: String(d.action || ''),
+        status: String(d.status || 'pending'),
+        detail: String(d.detail || ''),
+        keys: Array.isArray(d.keys) ? d.keys.map(String) : (d.values ? Object.keys(d.values) : []),
+        appliedAt: String(d.appliedAt || ''),
+        requestedAt: String(d.requestedAt || row?.updated_at || ''),
+      },
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
+app.post('/api/admin/bridge-env', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Bridge env push restricted to maintenance admin' });
+  }
+  try {
+    const action = String(req.body?.action || '').trim();
+    const email = String(req.headers['x-user-email'] || req.body?.email || 'mohanad.md07@gmail.com').trim();
+    if (!['push', 'revert', 'disable'].includes(action)) {
+      return res.status(400).json({ success: false, error: `Unknown action: ${action}` });
+    }
+    if (!supabaseAdmin) {
+      return res.status(500).json({ success: false, error: 'Supabase admin client is not configured.' });
+    }
+
+    let values: Record<string, string> | undefined;
+    if (action === 'push') {
+      const raw = req.body?.values;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return res.status(400).json({ success: false, error: 'values object is required for push.' });
+      }
+      values = {};
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (!BRIDGE_ENV_ALLOWED_KEY.test(k)) {
+          return res.status(400).json({ success: false, error: `Key not allowed: ${k} (only ELITE_COMPLY_* keys can be pushed).` });
+        }
+        const sv = String(v ?? '').trim();
+        if (/[\r\n\0]/.test(sv) || sv.length > 4096) {
+          return res.status(400).json({ success: false, error: `Invalid value for ${k}.` });
+        }
+        values[k] = sv;
+      }
+      if (Object.keys(values).length === 0) {
+        return res.status(400).json({ success: false, error: 'No keys provided.' });
+      }
+    }
+
+    const requestId = Date.now();
+    const requestedAt = new Date(requestId).toISOString();
+    const { error: nodeErr } = await supabaseAdmin.from('rtdb_nodes').upsert({
+      path: 'settings/bridge_env_push',
+      data: { requestId, action, values, status: 'pending', requestedBy: email, requestedAt },
+      updated_at: requestedAt,
+    });
+    if (nodeErr) return res.status(500).json({ success: false, error: nodeErr.message });
+
+    const { data: ctrlRow } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data')
+      .eq('path', 'settings/sync_control')
+      .maybeSingle();
+    const prevCtrl = ctrlRow?.data && typeof ctrlRow.data === 'object' ? (ctrlRow.data as Record<string, any>) : {};
+    await supabaseAdmin.from('rtdb_nodes').upsert({
+      path: 'settings/sync_control',
+      data: { ...prevCtrl, envRequestId: requestId, updatedBy: email },
+      updated_at: requestedAt,
+    });
+
+    console.log(`[Bridge Env] ${action} requested #${requestId} by ${email} (keys=${values ? Object.keys(values).join(',') : '-'})`);
+    return res.json({ success: true, requestId, action, keys: values ? Object.keys(values) : [] });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || String(err) });
+  }
+});
+
 app.post('/api/maintenance/sync-control', async (req, res) => {
   if (!isMaintenanceAdmin(req)) {
     return res.status(403).json({ error: 'Forbidden: Maintenance access restricted to mohanad.md07@gmail.com' });

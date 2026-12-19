@@ -163,6 +163,25 @@ SUPABASE_OR_FOR_DATE_RPC_URL: Final[str] = f"{SUPABASE_URL}/rest/v1/rpc/sync_or_
 OR_FUTURE_WEEKS: Final[int] = max(0, int(os.getenv("OR_FUTURE_WEEKS", "2")))
 OR_FUTURE_SYNC_ENABLED: Final[bool] = os.getenv("OR_FUTURE_SYNC_ENABLED", "1").lower() not in ("0", "false", "no")
 
+# --- ELITE-COMPLY SECONDARY SUPABASE BRIDGE CONFIGURATION (NO-OP WHEN UNCONFIGURED) ---
+ELITE_COMPLY_SUPABASE_URL: Final[str] = os.getenv("ELITE_COMPLY_SUPABASE_URL", "").strip().rstrip("/")
+ELITE_COMPLY_SUPABASE_KEY: Final[str] = (
+    os.getenv("ELITE_COMPLY_SUPABASE_SERVICE_KEY") or os.getenv("ELITE_COMPLY_SUPABASE_KEY", "")
+).strip()
+ELITE_COMPLY_ENABLED_ENV: Final[bool] = os.getenv("ELITE_COMPLY_ENABLED", "1").strip().lower() not in ("0", "false", "no")
+ELITE_COMPLY_BUCKET: Final[str] = os.getenv("ELITE_COMPLY_BUCKET", "occupancy-exports").strip() or "occupancy-exports"
+ELITE_COMPLY_SCHEDULE_HOURS_ENV: Final[str] = os.getenv("ELITE_COMPLY_SCHEDULE_HOURS", "0,6,12,18").strip()
+ELITE_COMPLY_RETENTION_DAYS_ENV: Final[int] = max(1, min(90, int(os.getenv("ELITE_COMPLY_RETENTION_DAYS", "45"))))
+ELITE_COMPLY_POWERBI_EXPORT_URL: Final[str] = (
+    os.getenv("ELITE_COMPLY_POWERBI_EXPORT_URL", "").strip() or POWERBI_EXPORT_URL
+)
+ELITE_COMPLY_EXTRA_COLUMNS: Final[list[str]] = [
+    "PatientAdmissionGUID",
+    "VTE DATA",
+    "Nutration",
+    "DiagnosisHistory",
+]
+
 SUPABASE_HEADERS: Final[dict[str, str]] = {
     "apikey": SUPABASE_KEY,
     "Authorization": f"Bearer {SUPABASE_KEY}",
@@ -6589,6 +6608,202 @@ def apply_remote_bridge_update(
         return False, f"io_error: {io_err}"
 
 
+# --- REMOTE .ENV PUSH / REVERT (ALLOWLISTED MERGE, ROTATING BACKUPS) ---
+ENV_PUSH_ALLOWED_PREFIX: Final[str] = "ELITE_COMPLY_"
+ENV_BACKUP_DEPTH: Final[int] = 3
+_ENV_KEY_RE: Final = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_LOCAL_ENV_PATH: Final[str] = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+_ENV_STATE_PATH: Final[str] = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env_state.json")
+_ENV_PENDING_MARKER: Final[str] = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env_pending")
+
+
+def is_allowed_env_key(key: str) -> bool:
+    return bool(_ENV_KEY_RE.match(key)) and key.startswith(ENV_PUSH_ALLOWED_PREFIX)
+
+
+def sanitize_env_updates(values: Any) -> tuple[dict[str, Optional[str]], list[str]]:
+    """Splits requested updates into accepted (key -> value|None for removal) and rejected key names."""
+    accepted: dict[str, Optional[str]] = {}
+    rejected: list[str] = []
+    if not isinstance(values, dict):
+        return accepted, rejected
+    for raw_key, raw_val in values.items():
+        key = str(raw_key).strip()
+        if not is_allowed_env_key(key):
+            rejected.append(key)
+            continue
+        if raw_val is None or str(raw_val).strip() == "":
+            accepted[key] = None
+            continue
+        val = str(raw_val).strip()
+        if any(ch in val for ch in ("\n", "\r", "\x00")) or len(val) > 4096:
+            rejected.append(key)
+            continue
+        accepted[key] = val
+    return accepted, rejected
+
+
+def merge_env_text(text: str, updates: dict[str, Optional[str]]) -> str:
+    """Pure merge: updates existing keys in place, appends new ones, removes keys set to None. Other lines untouched."""
+    remaining = dict(updates)
+    out: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in remaining:
+                new_val = remaining.pop(key)
+                if new_val is not None:
+                    out.append(f"{key}={new_val}")
+                continue
+        out.append(line)
+    for key, val in remaining.items():
+        if val is not None:
+            out.append(f"{key}={val}")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def extract_allowed_env_values(text: str) -> dict[str, str]:
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k, v = stripped.split("=", 1)
+            k = k.strip()
+            if is_allowed_env_key(k):
+                found[k] = v.strip().strip("'\"")
+    return found
+
+
+def rotate_env_backups(env_path: str, depth: int = ENV_BACKUP_DEPTH) -> None:
+    if not os.path.exists(env_path):
+        return
+    for i in range(depth, 1, -1):
+        older = f"{env_path}.bak.{i - 1}"
+        if os.path.exists(older):
+            os.replace(older, f"{env_path}.bak.{i}")
+    with open(env_path, "rb") as src, open(f"{env_path}.bak.1", "wb") as dst:
+        dst.write(src.read())
+
+
+def _write_env_atomic(env_path: str, text: str) -> None:
+    tmp = f"{env_path}.new"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, env_path)
+
+
+def apply_env_action(
+    env_path: str,
+    action: str,
+    values: Optional[dict[str, Any]] = None,
+) -> tuple[bool, str, list[str]]:
+    """Applies push/disable/revert to env_path. Returns (ok, detail, changed_keys). Never logs values."""
+    current = ""
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            current = f.read()
+
+    if action == "disable":
+        updates: dict[str, Optional[str]] = {"ELITE_COMPLY_ENABLED": "0"}
+        rejected: list[str] = []
+    elif action == "push":
+        updates, rejected = sanitize_env_updates(values)
+        if not updates:
+            return False, "no_valid_keys" + (f" (rejected: {','.join(rejected)})" if rejected else ""), []
+    elif action == "revert":
+        bak = f"{env_path}.bak.1"
+        if not os.path.exists(bak):
+            return False, "no_backup_available", []
+        with open(bak, "r", encoding="utf-8") as f:
+            bak_vals = extract_allowed_env_values(f.read())
+        cur_vals = extract_allowed_env_values(current)
+        updates = {k: bak_vals.get(k) for k in set(bak_vals) | set(cur_vals)}
+        rejected = []
+    else:
+        return False, f"unknown_action:{action}", []
+
+    new_text = merge_env_text(current, updates)
+    normalized_current = (current.rstrip("\n") + "\n") if current.strip() else ""
+    if new_text == normalized_current or (not normalized_current and not new_text.strip()):
+        return True, "no_change", []
+    rotate_env_backups(env_path)
+    _write_env_atomic(env_path, new_text)
+    detail = "applied" + (f" (rejected: {','.join(rejected)})" if rejected else "")
+    return True, detail, sorted(updates.keys())
+
+
+def _load_env_state() -> dict[str, Any]:
+    try:
+        with open(_ENV_STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_env_state(state: dict[str, Any]) -> None:
+    try:
+        with open(_ENV_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception:
+        pass
+
+
+def check_and_apply_env_request(ctrl: dict[str, Any]) -> None:
+    """Applies a one-shot remote .env push/revert/disable signalled by settings/sync_control.envRequestId."""
+    request_id = int(ctrl.get("envRequestId") or 0)
+    if request_id <= 0:
+        return
+    state = _load_env_state()
+    if request_id <= int(state.get("lastEnvRequestId") or 0):
+        return
+    try:
+        session = get_supabase_session()
+        res = session.get(
+            f"{SUPABASE_REST_URL}?path=eq.settings/bridge_env_push&select=data",
+            timeout=15,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        node = (res.json()[0].get("data") if (res.status_code == 200 and res.json()) else None) or {}
+        if int(node.get("requestId") or 0) != request_id:
+            return
+        action = str(node.get("action") or "")
+        ok, detail, changed = apply_env_action(_LOCAL_ENV_PATH, action, node.get("values"))
+        # Record before reporting so a crash can never re-apply the same request
+        state["lastEnvRequestId"] = request_id
+        _save_env_state(state)
+        log(f"[Env Push] #{request_id} action={action} ok={ok} detail={detail} keys={changed}")
+        status_node = {
+            "requestId": request_id,
+            "action": action,
+            "status": "applied" if ok else "rejected",
+            "detail": detail,
+            "keys": changed,
+            "appliedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "runnerId": RUNNER_ID,
+        }  # values intentionally omitted: secrets are cleared after one use
+        session.post(
+            f"{SUPABASE_REST_URL}?on_conflict=path",
+            json={"path": "settings/bridge_env_push", "data": status_node,
+                  "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+            timeout=15,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if ok and changed:
+            with open(_ENV_PENDING_MARKER, "w") as f:
+                f.write(str(request_id))
+            publish_standalone_heartbeat()
+            sys.exit(OTA_RESTART_EXIT_CODE)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log(f"[Env Push] Non-fatal error: {type(exc).__name__}", level="warning")
+
+
 def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
     """Checks settings/sync_control for a newer bridgeReleaseId and performs verified OTA self-update."""
     global _last_attempted_release_id
@@ -6681,9 +6896,11 @@ def poll_standalone_control(init_only: bool = False) -> None:
             _last_seen_restart_id = restart_id
             _is_paused = paused_flag
             check_and_apply_bridge_ota(ctrl)
+            check_and_apply_env_request(ctrl)
             return
 
         check_and_apply_bridge_ota(ctrl)
+        check_and_apply_env_request(ctrl)
 
         if paused_flag != _is_paused:
             _is_paused = paused_flag
@@ -6736,6 +6953,437 @@ def run_sync_job(force: bool = False, force_future_or: Optional[bool] = None) ->
     publish_standalone_heartbeat()
 
 
+# --- ELITE-COMPLY INDEPENDENT 6-HOUR AUTO-FETCH PIPELINE (SECONDARY SUPABASE) ---
+_ec_session: Optional[requests.Session] = None
+_ec_enabled: bool = True
+_ec_schedule_hours: list[int] = [0, 6, 12, 18]
+_ec_retention_days: int = ELITE_COMPLY_RETENTION_DAYS_ENV
+_ec_last_seen_run_now_id: int = 0
+_ec_last_config_updated_at: str = ""
+_ec_last_completed_slot_key: str = ""
+_ec_last_uploaded_sha256: str = ""
+_ec_retry_after_ts: float = 0.0
+
+
+def parse_elite_comply_schedule_hours(raw: Any, default: Optional[list[int]] = None) -> list[int]:
+    """Parses Cairo wall-clock schedule hours from a CSV string or list of ints into sorted unique 0..23 hours."""
+    fallback = list(default) if default else [0, 6, 12, 18]
+    values: list[Any] = []
+    if isinstance(raw, (list, tuple, set)):
+        values = list(raw)
+    elif isinstance(raw, str):
+        values = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, int):
+        values = [raw]
+
+    parsed: set[int] = set()
+    for item in values:
+        try:
+            hour = int(item)
+            if 0 <= hour <= 23:
+                parsed.add(hour)
+        except (TypeError, ValueError):
+            continue
+    return sorted(parsed) if parsed else fallback
+
+
+_ec_schedule_hours = parse_elite_comply_schedule_hours(ELITE_COMPLY_SCHEDULE_HOURS_ENV)
+
+
+def is_elite_comply_configured() -> bool:
+    """Returns True only when Elite-Comply is enabled and both secondary Supabase URL and service key are set."""
+    return bool(ELITE_COMPLY_ENABLED_ENV and ELITE_COMPLY_SUPABASE_URL and ELITE_COMPLY_SUPABASE_KEY)
+
+
+def get_elite_comply_supabase_session() -> requests.Session:
+    """Returns a pooled requests.Session authenticated against Elite-Comply's secondary Supabase project."""
+    global _ec_session
+    if _ec_session is None:
+        session = requests.Session()
+        retry = Retry(
+            total=3,
+            backoff_factor=1.0,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=["HEAD", "GET", "POST", "PUT", "PATCH", "DELETE"],
+            raise_on_status=False,
+        )
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=4, pool_maxsize=4)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({
+            "apikey": ELITE_COMPLY_SUPABASE_KEY,
+            "Authorization": f"Bearer {ELITE_COMPLY_SUPABASE_KEY}",
+        })
+        _ec_session = session
+    return _ec_session
+
+
+def get_elite_comply_due_slot(
+    now_cairo: datetime.datetime,
+    schedule_hours: list[int],
+    last_completed_slot_key: str,
+) -> Optional[tuple[str, str]]:
+    """Returns (slot_key, slot_label) if the current Cairo hour is a scheduled slot not yet completed."""
+    hours = parse_elite_comply_schedule_hours(schedule_hours)
+    if now_cairo.hour not in hours:
+        return None
+    cairo_date = now_cairo.strftime("%Y-%m-%d")
+    slot_key = f"{cairo_date}T{now_cairo.hour:02d}"
+    if slot_key == last_completed_slot_key:
+        return None
+    return slot_key, f"{now_cairo.hour:02d}:00"
+
+
+def _get_elite_comply_model_info(auth: Optional[Any] = None) -> tuple[str, Optional[dict[str, Any]]]:
+    """Discovers Power BI modelId for ELITE_COMPLY_POWERBI_EXPORT_URL."""
+    fallback_id = "1874049876"
+    try:
+        report_base = ELITE_COMPLY_POWERBI_EXPORT_URL.rsplit("/export/", 1)[0]
+        meta_url = f"{report_base}/modelsAndExploration"
+        resp = requests.get(meta_url, auth=auth, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            models = data.get("models", [])
+            model_id = str(models[0]["id"]) if (models and "id" in models[0]) else fallback_id
+            return model_id, data
+    except Exception as e:
+        log(f"[Elite-Comply] Dynamic modelId discovery fallback to {fallback_id}: {e}", level="warning")
+    return fallback_id, None
+
+
+def _count_xlsx_rows(xlsx_bytes: bytes) -> int:
+    """Best-effort count of data rows in an exported Occupancy .xlsx workbook."""
+    try:
+        df = pd.read_excel(io.BytesIO(xlsx_bytes), engine="openpyxl")
+        return max(0, int(len(df)))
+    except Exception:
+        return 0
+
+
+def fetch_elite_comply_occupancy_xlsx(
+    auth: Optional[Any] = None,
+) -> tuple[bytes, str, int]:
+    """Fetches a fresh Occupancy .xlsx from Power BI using Elite-Comply's dedicated column set.
+
+    Tries ORDERED_POWERBI_COLUMNS + ELITE_COMPLY_EXTRA_COLUMNS first, then falls back cleanly
+    to ORDERED_POWERBI_COLUMNS ('standard_40') or the live report visual ('fallback_visual').
+    """
+    active_auth = auth if auth is not None else (HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None)
+    active_model_id, exploration_data = _get_elite_comply_model_info(auth=active_auth)
+    elite_cols = list(ORDERED_POWERBI_COLUMNS) + list(ELITE_COMPLY_EXTRA_COLUMNS)
+
+    candidates: list[tuple[str, dict[str, Any]]] = [
+        ("elite_comply", build_powerbi_payload(active_model_id, columns=elite_cols)),
+        ("standard_40", build_powerbi_payload(active_model_id, columns=ORDERED_POWERBI_COLUMNS)),
+    ]
+    fallback_visual = build_fallback_visual_payload(active_model_id, exploration_data)
+    if fallback_visual:
+        candidates.append(("fallback_visual", fallback_visual))
+
+    last_err: Optional[Exception] = None
+    for mode, payload in candidates:
+        try:
+            resp = requests.post(
+                ELITE_COMPLY_POWERBI_EXPORT_URL,
+                json=payload,
+                auth=active_auth,
+                timeout=(10, min(45, POWERBI_TIMEOUT)),
+            )
+            resp.raise_for_status()
+            if not resp.content or len(resp.content) < 512:
+                raise ValueError(f"Empty or truncated .xlsx response ({len(resp.content)} bytes)")
+            row_count = _count_xlsx_rows(resp.content)
+            return resp.content, mode, row_count
+        except Exception as err:
+            last_err = err
+            log(f"[Elite-Comply] Power BI export mode '{mode}' failed ({err}); trying next fallback...", level="warning")
+
+    raise RuntimeError(f"All Elite-Comply Power BI export modes failed: {last_err}")
+
+
+def _update_elite_comply_config_status(
+    *,
+    last_status: str,
+    last_error: Optional[str] = None,
+    last_fetch_at: Optional[str] = None,
+) -> None:
+    """Updates heartbeat/status fields on Elite-Comply's public.bridge_sync_config singleton row."""
+    if not is_elite_comply_configured():
+        return
+    try:
+        session = get_elite_comply_supabase_session()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        body: dict[str, Any] = {
+            "last_heartbeat_at": now_iso,
+            "last_status": last_status[:64],
+            "last_error": (last_error[:500] if last_error else None),
+            "runner_id": RUNNER_ID,
+        }
+        if last_fetch_at:
+            body["last_fetch_at"] = last_fetch_at
+        session.patch(
+            f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_sync_config?id=eq.default",
+            json=body,
+            headers={"Content-Type": "application/json", "Prefer": "return=minimal"},
+            timeout=10,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+    except Exception:
+        pass
+
+
+def prune_elite_comply_old_feeds(
+    session: requests.Session,
+    retention_days: int,
+    cairo_today: datetime.date,
+) -> int:
+    """Deletes Elite-Comply Storage .xlsx files and metadata rows older than retention_days."""
+    cutoff_date = (cairo_today - datetime.timedelta(days=max(1, retention_days))).isoformat()
+    res = session.get(
+        f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_occupancy_feeds"
+        f"?cairo_date=lt.{cutoff_date}&select=id,storage_bucket,storage_path",
+        timeout=15,
+        verify=SUPABASE_SSL_VERIFY,
+    )
+    if res.status_code != 200:
+        return 0
+    rows = res.json() or []
+    if not rows:
+        return 0
+
+    by_bucket: dict[str, list[str]] = {}
+    for row in rows:
+        b = str(row.get("storage_bucket") or ELITE_COMPLY_BUCKET)
+        p = str(row.get("storage_path") or "").strip()
+        if p:
+            by_bucket.setdefault(b, []).append(p)
+
+    for bucket, prefixes in by_bucket.items():
+        try:
+            session.delete(
+                f"{ELITE_COMPLY_SUPABASE_URL}/storage/v1/object/{bucket}",
+                json={"prefixes": prefixes},
+                headers={"Content-Type": "application/json"},
+                timeout=20,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+        except Exception as err:
+            log(f"[Elite-Comply] Storage prune warning for bucket '{bucket}': {err}", level="warning")
+
+    del_res = session.delete(
+        f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_occupancy_feeds?cairo_date=lt.{cutoff_date}",
+        headers={"Prefer": "return=minimal"},
+        timeout=15,
+        verify=SUPABASE_SSL_VERIFY,
+    )
+    if del_res.status_code in (200, 204):
+        log(f"[Elite-Comply] Pruned {len(rows)} snapshot(s) older than {cutoff_date} ({retention_days}d retention).")
+        return len(rows)
+    return 0
+
+
+def poll_elite_comply_control(init_only: bool = False) -> None:
+    """Polls Elite-Comply's bridge_sync_config for live schedule_hours, enabled flag, and Run-Now requests."""
+    global _ec_enabled, _ec_schedule_hours, _ec_retention_days
+    global _ec_last_seen_run_now_id, _ec_last_config_updated_at
+    global _ec_last_uploaded_sha256, _ec_last_completed_slot_key
+
+    if not is_elite_comply_configured():
+        return
+
+    try:
+        session = get_elite_comply_supabase_session()
+        if not init_only and _ec_last_config_updated_at:
+            meta_res = session.get(
+                f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_sync_config?id=eq.default&select=updated_at",
+                timeout=10,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+            if meta_res.status_code == 200 and meta_res.json():
+                remote_ts = str(meta_res.json()[0].get("updated_at") or "")
+                if remote_ts and remote_ts == _ec_last_config_updated_at:
+                    return
+
+        res = session.get(
+            f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_sync_config"
+            "?id=eq.default&select=enabled,schedule_hours,retention_days,run_now_request_id,updated_at",
+            timeout=10,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if res.status_code != 200 or not res.json():
+            return
+
+        cfg = res.json()[0]
+        if cfg.get("updated_at"):
+            _ec_last_config_updated_at = str(cfg["updated_at"])
+
+        new_enabled = bool(cfg.get("enabled", True))
+        new_hours = parse_elite_comply_schedule_hours(cfg.get("schedule_hours"), default=_ec_schedule_hours)
+        new_retention = max(1, min(90, int(cfg.get("retention_days") or ELITE_COMPLY_RETENTION_DAYS_ENV)))
+        run_now_id = int(cfg.get("run_now_request_id") or 0)
+
+        if init_only:
+            _ec_enabled = new_enabled
+            _ec_schedule_hours = new_hours
+            _ec_retention_days = new_retention
+            _ec_last_seen_run_now_id = run_now_id
+            # Hydrate last uploaded SHA-256 & latest slot from DB so restarts preserve dedup state
+            try:
+                latest_res = session.get(
+                    f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_occupancy_feeds"
+                    "?select=cairo_date,slot_label,sha256&order=fetched_at.desc&limit=1",
+                    timeout=10,
+                    verify=SUPABASE_SSL_VERIFY,
+                )
+                if latest_res.status_code == 200 and latest_res.json():
+                    latest = latest_res.json()[0]
+                    _ec_last_uploaded_sha256 = str(latest.get("sha256") or "")
+                    slot_lbl = str(latest.get("slot_label") or "")
+                    c_date = str(latest.get("cairo_date") or "")
+                    if c_date and len(slot_lbl) >= 2 and slot_lbl[:2].isdigit():
+                        _ec_last_completed_slot_key = f"{c_date}T{slot_lbl[:2]}"
+            except Exception:
+                pass
+            _update_elite_comply_config_status(last_status="online" if _ec_enabled else "paused")
+            return
+
+        if new_enabled != _ec_enabled:
+            _ec_enabled = new_enabled
+            log(f"[Elite-Comply] Remote sync state changed to {'ENABLED' if _ec_enabled else 'PAUSED'}.")
+        if new_hours != _ec_schedule_hours:
+            _ec_schedule_hours = new_hours
+            log(f"[Elite-Comply] Remote schedule_hours updated to Cairo hours: {_ec_schedule_hours}")
+        if new_retention != _ec_retention_days:
+            _ec_retention_days = new_retention
+            log(f"[Elite-Comply] Remote retention_days updated to {_ec_retention_days}d.")
+
+        if run_now_id > _ec_last_seen_run_now_id:
+            _ec_last_seen_run_now_id = run_now_id
+            cairo_now = get_cairo_now()
+            log("[Elite-Comply] Remote Run-Now requested. Executing immediate Occupancy fetch...")
+            run_elite_comply_sync_job(
+                force=True,
+                slot_label=f"manual-{cairo_now.strftime('%H-%M')}",
+            )
+    except Exception as err:
+        log(f"[Elite-Comply] Control poll warning: {err}", level="warning")
+
+
+def run_elite_comply_sync_job(
+    force: bool = False,
+    dry_run: bool = False,
+    slot_label: Optional[str] = None,
+) -> bool:
+    """Fetches a fresh Occupancy .xlsx from Power BI and uploads it to Elite-Comply's Supabase Storage + feeds table."""
+    global _ec_last_uploaded_sha256
+
+    if not dry_run and not is_elite_comply_configured():
+        return False
+
+    try:
+        cairo_now = get_cairo_now()
+        cairo_date_str = cairo_now.strftime("%Y-%m-%d")
+        active_slot_label = slot_label or f"{cairo_now.hour:02d}:00"
+        safe_slot_slug = re.sub(r"[^0-9A-Za-z_-]+", "-", active_slot_label).strip("-") or f"{cairo_now.hour:02d}-00"
+        storage_path = f"{cairo_date_str}/{safe_slot_slug}.xlsx"
+        file_name = f"BedOccupancy_{cairo_date_str}_{safe_slot_slug}.xlsx"
+
+        log(f"[Elite-Comply] Starting Occupancy auto-fetch (slot={active_slot_label}, dry_run={dry_run})...")
+        fortinet_reconnect()
+        xlsx_bytes, column_mode, row_count = fetch_elite_comply_occupancy_xlsx()
+        sha256_hex = hashlib.sha256(xlsx_bytes).hexdigest()
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+        if dry_run:
+            log(
+                f"[Elite-Comply Dry-Run] Export OK | mode={column_mode} | rows={row_count} | "
+                f"bytes={len(xlsx_bytes)} | sha256={sha256_hex[:12]} | target={storage_path}"
+            )
+            return True
+
+        if not force and _ec_last_uploaded_sha256 and sha256_hex == _ec_last_uploaded_sha256:
+            log(f"[Elite-Comply] Skipping upload: Occupancy .xlsx unchanged (sha256={sha256_hex[:12]}).")
+            _update_elite_comply_config_status(last_status="unchanged", last_error=None, last_fetch_at=now_iso)
+            return True
+
+        session = get_elite_comply_supabase_session()
+        upload_url = f"{ELITE_COMPLY_SUPABASE_URL}/storage/v1/object/{ELITE_COMPLY_BUCKET}/{storage_path}"
+        upload_res = session.post(
+            upload_url,
+            data=xlsx_bytes,
+            headers={
+                "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "x-upsert": "true",
+            },
+            timeout=30,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if upload_res.status_code not in (200, 201):
+            raise RuntimeError(f"Storage upload failed ({upload_res.status_code}): {upload_res.text[:200]}")
+
+        feed_row = {
+            "cairo_date": cairo_date_str,
+            "slot_label": active_slot_label,
+            "storage_bucket": ELITE_COMPLY_BUCKET,
+            "storage_path": storage_path,
+            "file_name": file_name,
+            "sha256": sha256_hex,
+            "byte_size": len(xlsx_bytes),
+            "row_count": row_count,
+            "column_mode": column_mode,
+            "status": "ready",
+            "error_message": None,
+            "fetched_at": now_iso,
+        }
+        meta_res = session.post(
+            f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_occupancy_feeds?on_conflict=storage_path",
+            json=feed_row,
+            headers={
+                "Content-Type": "application/json",
+                "Prefer": "resolution=merge-duplicates,return=minimal",
+            },
+            timeout=15,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if meta_res.status_code not in (200, 201, 204):
+            raise RuntimeError(f"Metadata insert failed ({meta_res.status_code}): {meta_res.text[:200]}")
+
+        _ec_last_uploaded_sha256 = sha256_hex
+        prune_elite_comply_old_feeds(session, _ec_retention_days, cairo_now.date())
+        _update_elite_comply_config_status(last_status="ready", last_error=None, last_fetch_at=now_iso)
+        log(
+            f"[Elite-Comply] Sync complete | path={storage_path} | mode={column_mode} | "
+            f"rows={row_count} | bytes={len(xlsx_bytes)} | sha256={sha256_hex[:12]}"
+        )
+        return True
+    except Exception as err:
+        log(f"[Elite-Comply] Sync failed (isolated from main bridge): {err}", level="error")
+        if not dry_run:
+            _update_elite_comply_config_status(last_status="failed", last_error=str(err))
+        return False
+
+
+def maybe_run_scheduled_elite_comply_slot(now_cairo: Optional[datetime.datetime] = None) -> bool:
+    """Checks whether the current Cairo wall-clock hour is a due Elite-Comply slot and executes it once."""
+    global _ec_last_completed_slot_key, _ec_retry_after_ts
+    if not is_elite_comply_configured() or not _ec_enabled:
+        return False
+    if time.time() < _ec_retry_after_ts:
+        return False
+    current = now_cairo or get_cairo_now()
+    due = get_elite_comply_due_slot(current, _ec_schedule_hours, _ec_last_completed_slot_key)
+    if not due:
+        return False
+    slot_key, slot_label = due
+    ok = run_elite_comply_sync_job(force=False, slot_label=slot_label)
+    if ok:
+        _ec_last_completed_slot_key = slot_key
+        _ec_retry_after_ts = 0.0
+    else:
+        _ec_retry_after_ts = time.time() + 300.0
+    return ok
+
+
 def handle_shutdown(signum: int, frame: Any) -> None:
     """Graceful termination handler."""
     log(f"Received exit signal ({signum}). Shutting down sync service cleanly.")
@@ -6755,6 +7403,16 @@ if __name__ == "__main__":
     opd_live_dry_run = "--opd-live-dry-run" in sys.argv
     procedures_dry_run = "--procedures-dry-run" in sys.argv
     sync_new_feeds_only = "--sync-new-feeds-only" in sys.argv
+    elite_comply_dry_run = "--elite-comply-dry-run" in sys.argv
+    elite_comply_once = "--elite-comply-once" in sys.argv
+
+    if elite_comply_dry_run or elite_comply_once:
+        ok = run_elite_comply_sync_job(
+            force=True,
+            dry_run=elite_comply_dry_run,
+            slot_label=f"manual-{get_cairo_now().strftime('%H-%M')}",
+        )
+        sys.exit(0 if ok else 1)
 
     if approvals_dry_run or opd_live_dry_run or procedures_dry_run or sync_new_feeds_only:
         fortinet_reconnect()
@@ -6780,6 +7438,14 @@ if __name__ == "__main__":
         sys.exit(0)
 
     poll_standalone_control(init_only=True)
+    if is_elite_comply_configured():
+        poll_elite_comply_control(init_only=True)
+        log(
+            f"[Elite-Comply] Enabled | Cairo hours={_ec_schedule_hours} | "
+            f"bucket={ELITE_COMPLY_BUCKET} | retention={_ec_retention_days}d"
+        )
+    else:
+        log("[Elite-Comply] Disabled (ELITE_COMPLY_SUPABASE_URL / ELITE_COMPLY_SUPABASE_SERVICE_KEY not configured).")
     log(f"Hospital Occupancy Sync Service Online ({RUNNER_ID}). Initializing first run...")
     publish_standalone_heartbeat()
     run_sync_job(force=force_now)
@@ -6798,11 +7464,13 @@ if __name__ == "__main__":
         check_cairo_day_rollover()
         if not _is_paused:
             schedule.run_pending()
+        maybe_run_scheduled_elite_comply_slot()
 
         now_ts = time.time()
         if now_ts - _last_ctrl_ts >= 30.0:
             _last_ctrl_ts = now_ts
             poll_standalone_control(init_only=False)
+            poll_elite_comply_control(init_only=False)
         if now_ts - _last_hb_ts >= HEARTBEAT_INTERVAL_SEC:
             _last_hb_ts = now_ts
             publish_standalone_heartbeat(force=True)
