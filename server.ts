@@ -136,6 +136,7 @@ import {
   buildOrTransferDedupKeys,
   buildOrTransferEtagPart,
   detectOrToRoomTransfersFromRows,
+  detectRoomToOrTransfersFromRows,
   mergeOrToRoomTransferLogs,
   normalizeOrTransferSource,
   shouldNodeRunBackgroundOrTransferAutomation,
@@ -10983,13 +10984,21 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
   const monitorData = await ensureOrTransferMonitorLoaded();
   const prevSightings = pruneOrSightings(monitorData.orRecentSightings ?? orRecentSightings, nowMs);
   const prevRowsArr = Array.isArray(previousHospitalData) ? previousHospitalData : [];
-  const { transfers, updatedSightings } = detectOrToRoomTransfersFromRows(
+  const { transfers: orToRoomTransfers, updatedSightings } = detectOrToRoomTransfersFromRows(
     hospitalData,
     prevSightings,
     nowMs,
     undefined,
     prevRowsArr,
   );
+  const roomToOrTransfers = detectRoomToOrTransfersFromRows(
+    hospitalData,
+    prevSightings,
+    nowMs,
+    undefined,
+    prevRowsArr,
+  );
+  const transfers = [...roomToOrTransfers, ...orToRoomTransfers];
   const sightingsChanged = !arePayloadsEqual(prevSightings, updatedSightings);
 
   const activeNotifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt ?? orTransferNotifiedAt, undefined, nowMs);
@@ -11012,12 +11021,14 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
     console.log(`[OR Transfer WhatsApp:${source}] Primary unreachable — mirror taking over OR-to-Room transfer dispatch.`);
   }
 
+  await ensureVipCasesLoaded();
   const hooks = createSupabaseOrTransferClaimHooks();
   const res = await notifyOrToRoomTransfers({
     transfers: unnotifiedTransfers,
     notifiedKeys: Object.keys(activeNotifiedMap),
     enabled: isOrTransferWhatsappEnabled(),
     paused: orTransferAutomationPaused,
+    isVipFn: (n) => isPatientVip(n),
     claimKeyFn: hooks.claimKeyFn,
     releaseKeyFn: hooks.releaseKeyFn,
   });
@@ -20204,12 +20215,14 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
     const prevKeys = Object.keys(prevMap);
     const hooks = createSupabaseOrTransferClaimHooks();
 
+    await ensureVipCasesLoaded();
     const eventSource = normalizeOrTransferSource(req.body?.source);
     const result = await notifyOrToRoomTransfers({
       transfers,
       notifiedKeys: prevKeys,
       enabled,
       paused,
+      isVipFn: (n) => isPatientVip(n),
       claimKeyFn: hooks.claimKeyFn,
       releaseKeyFn: hooks.releaseKeyFn,
     });

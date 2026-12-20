@@ -4,7 +4,11 @@ import {
   isCompanionBed,
   isOperatingRoom,
 } from './nameUtils.js';
-import { greenApiSenderService, getRecipientChatIds } from './services/greenApiService.js';
+import {
+  greenApiSenderService,
+  getRecipientChatIds,
+  resolveRecipientChatIds,
+} from './services/greenApiService.js';
 import {
   buildVipDischargeKey,
   formatCairoDischargeTime,
@@ -17,6 +21,7 @@ export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
 export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = ROLLING_VIP_DEDUP_TTL_MS; // 24 hours
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
+export type OrTransferDirection = 'or_to_room' | 'room_to_or';
 
 export interface OrTransferCandidate {
   name?: string | null;
@@ -24,6 +29,7 @@ export interface OrTransferCandidate {
   fromRoom?: string | null;
   toRoom?: string | null;
   roomType?: string | null;
+  direction?: OrTransferDirection | null;
   physician?: string | null;
   contractor?: string | null;
 }
@@ -60,6 +66,8 @@ export interface NotifyOrTransfersParams {
   paused?: boolean;
   dryRun?: boolean;
   targetGroups?: string[];
+  vipTargetGroups?: string[];
+  isVipFn?: (name: string) => boolean;
   cairoTime?: string;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
   claimKeyFn?: (keys: string[]) => Promise<boolean>;
@@ -149,29 +157,34 @@ function cleanMrnDigits(mrn?: string | null): string {
 
 /**
  * Builds dual 24h deduplication keys for cross-source (Bridge <-> Vercel) protection:
- * returns BOTH `mrn:<digits>->room:<normRoom>` (when MRN exists) AND
- * `name:<normName>->room:<normRoom>` (when name exists).
+ * - For `or_to_room` (default): `mrn:<digits>->room:<normRoom>` and `name:<normName>->room:<normRoom>`
+ * - For `room_to_or`: `to_or:mrn:<digits>->or:<normRoom>` and `to_or:name:<normName>->or:<normRoom>`
  */
 export function buildOrTransferDedupKeys(candidate: {
   mrn?: string | null;
   name?: string | null;
   toRoom?: string | null;
+  direction?: OrTransferDirection | null;
 }): string[] {
   const normRoom = normalizeRoomForKey(candidate.toRoom);
   if (!normRoom) return [];
 
+  const isRoomToOr = candidate.direction === 'room_to_or';
+  const prefix = isRoomToOr ? 'to_or:' : '';
+  const targetLabel = isRoomToOr ? 'or' : 'room';
+
   const keys: string[] = [];
   const mrnDigits = cleanMrnDigits(candidate.mrn);
   if (mrnDigits) {
-    keys.push(`mrn:${mrnDigits}->room:${normRoom}`);
+    keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
   }
   const normName = normalizeNameForOrKey(candidate.name);
   if (normName) {
-    keys.push(`name:${normName}->room:${normRoom}`);
+    keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
   }
   if (keys.length === 0) {
     const fallback = buildVipDischargeKey({ mrn: candidate.mrn, name: candidate.name });
-    if (fallback) keys.push(`${fallback}->room:${normRoom}`);
+    if (fallback) keys.push(`${prefix}${fallback}->${targetLabel}:${normRoom}`);
   }
   return Array.from(new Set(keys));
 }
@@ -183,13 +196,14 @@ export function buildOrTransferDedupKey(candidate: {
   mrn?: string | null;
   name?: string | null;
   toRoom?: string | null;
+  direction?: OrTransferDirection | null;
 }): string {
   return buildOrTransferDedupKeys(candidate)[0] || '';
 }
 
 /**
- * Resolves target WhatsApp groups from GREEN_API_OR_TRANSFER_GROUP_IDS,
- * defaulting to Elite Buzz Group (GREEN_API_ELITE_BUZZ_GROUP_ID).
+ * Resolves target WhatsApp groups for standard OR -> Room/ICU transfers (all cases including VIPs).
+ * Uses GREEN_API_OR_TRANSFER_GROUP_IDS if explicitly set, otherwise defaults to Doctor Call (GREEN_API_DOCTOR_CALL_CHAT_ID).
  */
 export function getOrTransferTargetGroups(
   env: Record<string, string | undefined> = process.env,
@@ -198,7 +212,21 @@ export function getOrTransferTargetGroups(
   if (override) {
     return override.split(',').map((g) => g.trim()).filter(Boolean);
   }
-  return getRecipientChatIds('elite_buzz', env);
+  return getRecipientChatIds('doctor_call', env);
+}
+
+/**
+ * Resolves target WhatsApp groups for VIP Room <-> OR transfer alerts.
+ * Uses GREEN_API_VIP_OR_TRANSFER_GROUP_IDS if explicitly set, otherwise defaults to Deputy + Elite Buzz Group.
+ */
+export function getVipOrTransferTargetGroups(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const override = (env.GREEN_API_VIP_OR_TRANSFER_GROUP_IDS || '').trim();
+  if (override) {
+    return override.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  return resolveRecipientChatIds(['deputy', 'elite_buzz'], env);
 }
 
 /**
@@ -283,6 +311,82 @@ export function formatOrTransferMessage(params: {
     `• *To:* ${toRoom} (${typeBadge})`,
     `• *Physician:* ${physician}`,
     `• *Contractor:* ${contractor}`,
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+/**
+ * Formats the VIP Patient Moved to OR WhatsApp notification (sent to Deputy + Elite Buzz Group).
+ */
+export function formatVipToOrMessage(params: {
+  patientName: string;
+  mrn?: string | null;
+  fromRoom?: string | null;
+  toRoom: string;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const mrn = normalizeMrnForAlert(params.mrn);
+  const fromRoom = String(params.fromRoom || '').trim() || '—';
+  const toRoom = String(params.toRoom || '').trim() || 'OR';
+  const physician = normalizePhysicianForAlert(params.physician);
+  const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  return [
+    '👑 *VIP Patient Moved to OR*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Name:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom}`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    '• *Status:* Moved to OR 🏥',
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+/**
+ * Formats the VIP Patient Returned from OR WhatsApp notification (sent to Deputy + Elite Buzz Group).
+ */
+export function formatVipOrToRoomMessage(params: {
+  patientName: string;
+  mrn?: string | null;
+  fromRoom?: string | null;
+  toRoom: string;
+  roomType?: OrTransferRoomType;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const mrn = normalizeMrnForAlert(params.mrn);
+  const fromRoom = String(params.fromRoom || '').trim() || 'OR';
+  const toRoom = String(params.toRoom || '').trim() || '—';
+  const roomType = params.roomType || classifyOrDestinationRoom(toRoom);
+  const typeBadge = roomType === 'ICU' ? 'ICU 🚨' : 'Ordinary Room 🛏️';
+  const statusLine = roomType === 'ICU' ? 'Transferred to ICU 🚨' : 'Transferred to Room ✅';
+  const physician = normalizePhysicianForAlert(params.physician);
+  const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  return [
+    '👑 *VIP Patient Returned from OR*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Name:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom} (${typeBadge})`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    `• *Status:* ${statusLine}`,
     `• *Time:* ${timeStr}`,
     '━━━━━━━━━━━━━━━━━━━━',
     '_Elite Hospital Occupancy Manager_',
@@ -501,6 +605,81 @@ export function detectOrToRoomTransfersFromRows(
   return { transfers, updatedSightings: sightings };
 }
 
+/**
+ * Detects patients moving FROM an inpatient room/ICU INTO an Operating Room / Recovery bed.
+ * Emits `direction: 'room_to_or'` candidates (only VIP-marked patients trigger WhatsApp alerts).
+ */
+export function detectRoomToOrTransfersFromRows(
+  rows: any[],
+  prevSightings: unknown,
+  nowMs: number = Date.now(),
+  ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+  prevRows?: any[],
+): OrTransferCandidate[] {
+  const existingSightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+  const prevOrKeys = new Set<string>(Object.keys(existingSightings));
+  const prevOrNormNames = new Set<string>(
+    Object.values(existingSightings).map((s) => normalizeNameForOrKey(s.name)).filter(Boolean),
+  );
+  const prevInpatientByKey = new Map<string, ParsedRawRow>();
+
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRowForOrDetection(rawPrev);
+    if (!rec) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+
+    if (isOrOrRecoveryBed(rec.bed)) {
+      prevOrKeys.add(pKey);
+      if (normName) prevOrNormNames.add(normName);
+      continue;
+    }
+    if (isCompanionBed(rec.bed)) continue;
+    prevInpatientByKey.set(pKey, rec);
+  }
+
+  const transfers: OrTransferCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const rawRow of rows || []) {
+    const rec = parseRawRowForOrDetection(rawRow);
+    if (!rec || !isOrOrRecoveryBed(rec.bed)) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:' || seenKeys.has(pKey)) continue;
+
+    // Skip if already in OR/Recovery in the previous cycle
+    if (prevOrKeys.has(pKey) || (normName && prevOrNormNames.has(normName))) continue;
+
+    let prevRec = prevInpatientByKey.get(pKey);
+    if (!prevRec && normName) {
+      for (const candidatePrev of prevInpatientByKey.values()) {
+        if (rec.cleanMrn && candidatePrev.cleanMrn && rec.cleanMrn !== candidatePrev.cleanMrn) continue;
+        if (normalizeNameForOrKey(candidatePrev.name) === normName) {
+          prevRec = candidatePrev;
+          break;
+        }
+      }
+    }
+
+    if (prevRec) {
+      seenKeys.add(pKey);
+      transfers.push({
+        name: rec.name || prevRec.name,
+        mrn: rec.cleanMrn || rec.mrn || prevRec.cleanMrn || prevRec.mrn,
+        fromRoom: prevRec.bed,
+        toRoom: rec.bed,
+        direction: 'room_to_or',
+        physician: rec.physician || prevRec.physician || '',
+        contractor: rec.contractor || prevRec.contractor || '',
+      });
+    }
+  }
+
+  return transfers;
+}
+
 export function normalizeOrTransferSource(raw?: unknown): OrTransferLogSource {
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'cloudflare') return 'cloudflare';
@@ -600,10 +779,25 @@ export async function notifyOrToRoomTransfers(
   const paused = Boolean(params.paused);
   const isDryRun = params.dryRun ?? isOrTransferWhatsappDryRun();
   const targetGroups = params.targetGroups ?? getOrTransferTargetGroups();
+  const vipTargetGroups = params.vipTargetGroups ?? getVipOrTransferTargetGroups();
 
   let sentCount = 0;
   let suppressedCount = 0;
   const processedTransfers: NotifyOrTransfersResult['processedTransfers'] = [];
+
+  const dispatchMessage = async (message: string, groups: string[]): Promise<boolean> => {
+    if (groups.length === 0) return false;
+    if (params.sendFn) {
+      await params.sendFn(message, groups);
+      return true;
+    }
+    const results = await greenApiSenderService.broadcastTextMessage(message, groups);
+    const anySuccess = results.some((r) => r.success);
+    if (!anySuccess) {
+      console.error('[OR Transfer WhatsApp] All group sends failed:', results);
+    }
+    return anySuccess;
+  };
 
   for (const t of params.transfers || []) {
     if (!t) continue;
@@ -611,10 +805,88 @@ export async function notifyOrToRoomTransfers(
     const toRoom = String(t.toRoom || '').trim();
     if (!name || !toRoom) continue;
 
+    const direction: OrTransferDirection = t.direction === 'room_to_or' ? 'room_to_or' : 'or_to_room';
+    const isVip = Boolean(params.isVipFn && params.isVipFn(name));
+
+    if (direction === 'room_to_or') {
+      // Room -> OR alerts are VIP-only (sent to Deputy + Elite Buzz Group)
+      if (!isVip) continue;
+      if (!isOrOrRecoveryBed(toRoom)) continue;
+      const fromRoom = String(t.fromRoom || '').trim();
+      if (!fromRoom || isCompanionBed(fromRoom) || isOrOrRecoveryBed(fromRoom)) continue;
+
+      const keys = buildOrTransferDedupKeys({ ...t, direction: 'room_to_or' });
+      if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;
+
+      if (!enabled || paused) {
+        const reason = paused ? 'UI pause toggle' : 'OR_TRANSFER_WHATSAPP_ENABLED';
+        console.log(`[VIP OR Transfer WhatsApp] Paused/disabled (${reason}); suppressing VIP Room->OR alert for ${name} -> ${toRoom}`);
+        addKeys(keys);
+        suppressedCount++;
+        continue;
+      }
+
+      const vipMessage = formatVipToOrMessage({
+        patientName: name,
+        mrn: t.mrn,
+        fromRoom,
+        toRoom,
+        physician: t.physician,
+        contractor: t.contractor,
+        cairoTime: params.cairoTime,
+      });
+
+      if (isDryRun) {
+        console.log(`[VIP OR Transfer WhatsApp][DRY-RUN] Would send:\n${vipMessage}`);
+        addKeys(keys);
+        sentCount++;
+        continue;
+      }
+
+      if (vipTargetGroups.length === 0) {
+        console.warn(`[VIP OR Transfer WhatsApp] No VIP target group IDs configured; skipping Room->OR send for ${name}.`);
+        continue;
+      }
+
+      let claimed = false;
+      if (params.claimKeyFn) {
+        try {
+          claimed = await params.claimKeyFn(keys);
+        } catch (claimErr: any) {
+          console.warn(`[VIP OR Transfer WhatsApp] Claim check warning for ${name}:`, claimErr?.message || claimErr);
+          continue;
+        }
+        if (!claimed) {
+          addKeys(keys);
+          continue;
+        }
+      }
+
+      try {
+        const ok = await dispatchMessage(vipMessage, vipTargetGroups);
+        if (!ok) {
+          if (claimed && params.releaseKeyFn) {
+            try { await params.releaseKeyFn(keys); } catch (_) {}
+          }
+          continue;
+        }
+        addKeys(keys);
+        sentCount++;
+        await sleep(300);
+      } catch (err: any) {
+        console.error(`[VIP OR Transfer WhatsApp] Non-fatal error sending VIP Room->OR alert for ${name}:`, err?.message || err);
+        if (claimed && params.releaseKeyFn) {
+          try { await params.releaseKeyFn(keys); } catch (_) {}
+        }
+      }
+      continue;
+    }
+
+    // Standard direction: or_to_room
     if (isCompanionBed(toRoom)) continue;
     if (isOrOrRecoveryBed(toRoom)) continue;
 
-    const keys = buildOrTransferDedupKeys(t);
+    const keys = buildOrTransferDedupKeys({ ...t, direction: 'or_to_room' });
     if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;
 
     const roomType: OrTransferRoomType =
@@ -642,15 +914,33 @@ export async function notifyOrToRoomTransfers(
       cairoTime: params.cairoTime,
     });
 
+    const vipMessage = isVip
+      ? formatVipOrToRoomMessage({
+          patientName: name,
+          mrn: t.mrn,
+          fromRoom: t.fromRoom,
+          toRoom,
+          roomType,
+          physician: t.physician,
+          contractor: t.contractor,
+          cairoTime: params.cairoTime,
+        })
+      : null;
+
     if (isDryRun) {
       console.log(`[OR Transfer WhatsApp][DRY-RUN] Would send:\n${message}`);
+      if (vipMessage) {
+        console.log(`[VIP OR Transfer WhatsApp][DRY-RUN] Would send:\n${vipMessage}`);
+      }
       addKeys(keys);
       sentCount++;
       processedTransfers.push({ ...t, roomType, status: 'dry_run' });
       continue;
     }
 
-    if (targetGroups.length === 0) {
+    const hasStandardTargets = targetGroups.length > 0;
+    const hasVipTargets = Boolean(vipMessage && vipTargetGroups.length > 0);
+    if (!hasStandardTargets && !hasVipTargets) {
       console.warn(`[OR Transfer WhatsApp] No target group IDs configured; skipping send for ${name}.`);
       continue;
     }
@@ -670,18 +960,21 @@ export async function notifyOrToRoomTransfers(
     }
 
     try {
-      if (params.sendFn) {
-        await params.sendFn(message, targetGroups);
-      } else {
-        const results = await greenApiSenderService.broadcastTextMessage(message, targetGroups);
-        const anySuccess = results.some((r) => r.success);
-        if (!anySuccess) {
-          console.error('[OR Transfer WhatsApp] All group sends failed:', results);
-          if (claimed && params.releaseKeyFn) {
-            try { await params.releaseKeyFn(keys); } catch (_) {}
-          }
-          continue;
+      let anySent = false;
+      if (hasStandardTargets) {
+        const stdOk = await dispatchMessage(message, targetGroups);
+        if (stdOk) anySent = true;
+      }
+      if (hasVipTargets && vipMessage) {
+        if (hasStandardTargets) await sleep(250);
+        const vipOk = await dispatchMessage(vipMessage, vipTargetGroups);
+        if (vipOk) anySent = true;
+      }
+      if (!anySent) {
+        if (claimed && params.releaseKeyFn) {
+          try { await params.releaseKeyFn(keys); } catch (_) {}
         }
+        continue;
       }
       addKeys(keys);
       sentCount++;

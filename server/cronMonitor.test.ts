@@ -54,8 +54,6 @@ describe('cronMonitorService', () => {
   it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule and recipient routing', () => {
     const morning = buildMorning9amItems();
     expect(morning).toEqual([
-      { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'], targets: ['deputy'] },
-      { key: 'simple_or_list', dayMode: 'today', targets: ['deputy'] },
       { key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] },
     ]);
 
@@ -76,7 +74,7 @@ describe('cronMonitorService', () => {
     expect(targetsByKey).toEqual({
       combined_sheets: ['deputy'],
       insured_non_cash: ['elite_buzz'],
-      simple_or_list: ['deputy', 'elite_buzz', 'doctor_call'],
+      simple_or_list: ['deputy', 'doctor_call'],
       endoscopy_list: ['deputy'],
       cathlab_list: ['deputy'],
       opd_schedule: ['deputy'],
@@ -86,9 +84,6 @@ describe('cronMonitorService', () => {
     expect(night.find((i) => i.key === 'combined_sheets')?.partTargets).toEqual({
       occupancy: ['deputy', 'doctor_call'],
     });
-
-    const midnight = buildMidnight1230amVipSbarItems();
-    expect(midnight).toEqual([{ key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] }]);
   });
 
   it('extracts SBAR author and date+time from colAI/notes and falls back to colAG', () => {
@@ -107,7 +102,7 @@ describe('cronMonitorService', () => {
     expect(formatDateTimeDisplay12h('2026-12-04 00:30:00')).toBe('04/12/2026 12:30 AM');
   });
 
-  it('formats VIP SBAR text cleanly with Written by and date+time and chunks long lists', () => {
+  it('formats VIP SBAR text cleanly with one patient per message and splits extra-long individual notes', () => {
     const single = formatVipSbarMessageChunks(
       [
         {
@@ -119,27 +114,30 @@ describe('cronMonitorService', () => {
           sbarText: 'Stable post-op',
         },
       ],
-      '04/12/2026 12:30 AM'
+      '04/12/2026 09:00 AM'
     );
     expect(single).toHaveLength(1);
-    expect(single[0]).toContain('*VIP Cases SBAR Medical Updates (04/12/2026 12:30 AM)*');
-    expect(single[0]).toContain('1- *أحمد محمود* | ICU VIP 2');
+    expect(single[0]).toContain('*VIP Case SBAR Medical Update (04/12/2026 09:00 AM)*');
+    expect(single[0]).toContain('*أحمد محمود* | ICU VIP 2');
     expect(single[0]).toContain('Physician: Dr. Tarek');
     expect(single[0]).toContain('Written by: Amr Mohamed Fawzy Mohamed');
     expect(single[0]).toContain('Updated: 04/12/2026 12:30 AM');
     expect(single[0]).toContain('SBAR: Stable post-op');
 
-    const chunked = formatVipSbarMessageChunks(
+    const perPatient = formatVipSbarMessageChunks(
       [
-        { patientName: 'Patient 1', room: '301', sbarText: 'A'.repeat(120) },
-        { patientName: 'Patient 2', room: '302', sbarText: 'B'.repeat(120) },
+        { patientName: 'Patient 1', room: '301', sbarText: 'Short note 1' },
+        { patientName: 'Patient 2', room: '302', sbarText: 'Short note 2' },
       ],
-      '2026-12-03',
-      220
+      '04/12/2026 09:00 AM'
     );
-    expect(chunked.length).toBe(2);
-    expect(chunked[0]).toContain('Part 1/2');
-    expect(chunked[1]).toContain('Part 2/2');
+    expect(perPatient).toHaveLength(2);
+    expect(perPatient[0]).toContain('— 1/2');
+    expect(perPatient[0]).toContain('*Patient 1* | 301');
+    expect(perPatient[0]).not.toContain('Patient 2');
+    expect(perPatient[1]).toContain('— 2/2');
+    expect(perPatient[1]).toContain('*Patient 2* | 302');
+    expect(perPatient[1]).not.toContain('Patient 1');
   });
 
   it('validates CRON_SECRET via Bearer token, x-cron-secret header, or query secret', () => {

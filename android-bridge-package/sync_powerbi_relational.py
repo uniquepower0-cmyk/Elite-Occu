@@ -31,6 +31,7 @@ import zoneinfo
 import platform
 import socket
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Final, Optional
 from urllib.parse import urlparse, parse_qs, urljoin
 
@@ -509,7 +510,25 @@ ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours
 OR_TRANSFER_WHATSAPP_ENABLED: Final[bool] = (
     os.getenv("OR_TRANSFER_WHATSAPP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 )
+OR_TRANSFER_FAST_WATCHER_ENABLED: Final[bool] = (
+    os.getenv("OR_TRANSFER_FAST_WATCHER_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+)
+try:
+    OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN: Final[int] = max(
+        1, min(30, int(os.getenv("OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN", "3").strip() or "3"))
+    )
+except Exception:
+    OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN = 3
+
+OR_TRANSFER_WATCHER_STATE_FILE: Final[str] = os.getenv(
+    "OR_TRANSFER_WATCHER_STATE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".or_transfer_watcher_state.json"),
+)
 _in_memory_or_sightings: dict[str, dict[str, Any]] = {}
+_in_memory_inpatient_rooms: dict[str, dict[str, Any]] = {}
+_in_memory_or_watcher_sent_at: dict[str, int] = {}
+_or_watcher_state_loaded: bool = False
+_or_watcher_busy: bool = False
 
 
 def prune_rolling_dedup_map(
@@ -682,6 +701,7 @@ def detect_or_to_room_transfers(
                 "fromRoom": str(s_info.get("orRoom") or "OR").strip(),
                 "toRoom": dest_room,
                 "roomType": classify_or_destination_room(dest_room),
+                "direction": "or_to_room",
                 "physician": str(getattr(matched_rec, "physician", "") or s_info.get("physician") or "").strip(),
                 "contractor": str(getattr(matched_rec, "contractor", "") or s_info.get("contractor") or "").strip(),
             })
@@ -691,6 +711,327 @@ def detect_or_to_room_transfers(
         sightings.pop(k, None)
 
     return transfers, sightings
+
+
+def _build_local_or_transfer_dedup_key(t: dict[str, Any]) -> str:
+    """Local 24h dedup key matching server-side direction-scoped keys."""
+    direction = str(t.get("direction") or "or_to_room").strip().lower()
+    clean_m = clean_mrn_str(str(t.get("mrn") or ""))
+    if clean_m.startswith("UNKNOWN-"):
+        clean_m = ""
+    norm_n = normalize_arabic_name(str(t.get("name") or ""))
+    to_room = normalize_room(clean_room_str(str(t.get("toRoom") or ""))).lower()
+    if not to_room:
+        return ""
+    ident = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+    if not ident or ident == "name:":
+        return ""
+    if direction == "room_to_or":
+        return f"to_or:{ident}->or:{to_room}"
+    return f"{ident}->room:{to_room}"
+
+
+def detect_room_to_or_transfers(
+    records: list[Any],
+    prev_inpatient_rooms: Any,
+    prev_sightings: Any,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Read-only side-channel detector for patients moving FROM an inpatient room/ICU INTO OR/Recovery.
+
+    Emits `direction='room_to_or'` candidates (the server sends WhatsApp only for VIP-marked cases).
+    Does not mutate records, census, or cumulative_transfers.
+    """
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    inpatient_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
+    existing_or = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+    prev_or_keys = set(existing_or.keys())
+    prev_or_names = [str(v.get("name") or "").strip() for v in existing_or.values() if str(v.get("name") or "").strip()]
+
+    transfers: list[dict[str, Any]] = []
+    seen_emitted: set[str] = set()
+
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name:
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if not p_key or p_key == "name:":
+            continue
+
+        if is_or_or_recovery_bed(bed):
+            if p_key in seen_emitted:
+                continue
+            already_in_or = (p_key in prev_or_keys) or any(is_name_match(name, on) for on in prev_or_names)
+            if already_in_or:
+                continue
+
+            prev_info = inpatient_map.get(p_key)
+            if prev_info is None and name:
+                for pk, pv in inpatient_map.items():
+                    pv_m = clean_mrn_str(str(pv.get("mrn") or ""))
+                    if clean_m and pv_m and clean_m != pv_m:
+                        continue
+                    if is_name_match(name, str(pv.get("name") or "")):
+                        prev_info = pv
+                        break
+
+            if prev_info is not None:
+                from_room = clean_room_str(str(prev_info.get("room") or ""))
+                if from_room and not is_or_or_recovery_bed(from_room) and not is_companion_bed(from_room):
+                    seen_emitted.add(p_key)
+                    transfers.append({
+                        "name": name,
+                        "mrn": clean_m or str(getattr(rec, "mrn", "") or prev_info.get("mrn") or "").strip(),
+                        "fromRoom": from_room,
+                        "toRoom": bed,
+                        "roomType": "OR",
+                        "direction": "room_to_or",
+                        "physician": str(getattr(rec, "physician", "") or prev_info.get("physician") or "").strip(),
+                        "contractor": str(getattr(rec, "contractor", "") or prev_info.get("contractor") or "").strip(),
+                    })
+            continue
+
+        if is_companion_bed(bed):
+            continue
+
+        inpatient_map[p_key] = {
+            "name": name,
+            "mrn": clean_m or str(getattr(rec, "mrn", "") or ""),
+            "room": bed,
+            "seenAt": cur_ms,
+            "physician": str(getattr(rec, "physician", "") or "").strip(),
+            "contractor": str(getattr(rec, "contractor", "") or "").strip(),
+        }
+
+    return transfers, inpatient_map
+
+
+def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
+    """Hydrates local OR/inpatient sightings and 24h sent dedup map from disk (0 cloud calls)."""
+    global _or_watcher_state_loaded
+    if _or_watcher_state_loaded:
+        return
+    _or_watcher_state_loaded = True
+    try:
+        if not state_file or not os.path.exists(state_file):
+            return
+        with open(state_file, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict):
+            return
+        now_ms = int(time.time() * 1000)
+        _in_memory_or_sightings.update(_prune_or_sightings(raw.get("orSightings"), now_ms=now_ms))
+        _in_memory_inpatient_rooms.update(_prune_or_sightings(raw.get("inpatientRooms"), now_ms=now_ms))
+        _in_memory_or_watcher_sent_at.update(prune_rolling_dedup_map(raw.get("sentAt"), now_ms=now_ms))
+    except Exception as exc:
+        log(f"[OR Transfer Watcher] Non-fatal error loading local state: {exc}", level="warning")
+
+
+def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
+    """Persists compact local OR/inpatient sightings and 24h dedup map to disk (atomic write)."""
+    try:
+        if not state_file:
+            return
+        now_ms = int(time.time() * 1000)
+        payload = {
+            "orSightings": _prune_or_sightings(_in_memory_or_sightings, now_ms=now_ms),
+            "inpatientRooms": _prune_or_sightings(_in_memory_inpatient_rooms, now_ms=now_ms),
+            "sentAt": prune_rolling_dedup_map(_in_memory_or_watcher_sent_at, now_ms=now_ms),
+            "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+        tmp_path = f"{state_file}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp_path, state_file)
+    except Exception as exc:
+        log(f"[OR Transfer Watcher] Non-fatal error saving local state: {exc}", level="warning")
+
+
+def parse_lightweight_or_watcher_records(df: Any) -> list[Any]:
+    """Extracts minimal patient bed records from a Power BI occupancy DataFrame for fast Room <-> OR diffing."""
+    if df is None or getattr(df, "empty", True):
+        return []
+
+    header_row_idx = 0
+    for r_idx in range(min(10, len(df))):
+        row_strs = [
+            str(x).lower().strip()
+            for x in df.iloc[r_idx].values
+            if pd.notna(x)
+            and 0 < len(str(x).strip()) <= 35
+            and "\n" not in str(x)
+            and not re.match(r"^(bed|room|غرفة|سرير)\s*\d+", str(x).strip(), re.IGNORECASE)
+        ]
+        match_cnt = sum(1 for s in row_strs if any(k in s for k in [
+            "bed", "room", "patient", "name", "mrn", "admission", "invoice", "remaining", "handover", "los"
+        ]))
+        if match_cnt >= 2:
+            header_row_idx = r_idx
+            break
+
+    header_row: dict[Any, Any] = df.iloc[header_row_idx].to_dict()
+    col_map: dict[str, str] = {}
+    for col_key, header_val in header_row.items():
+        if pd.notna(header_val):
+            h_str = str(header_val).strip()
+            if not h_str or len(h_str) > 40 or "\n" in h_str:
+                continue
+            col_map[h_str] = col_key
+            col_map[h_str.lower()] = col_key
+            clean_h = re.sub(r"[^a-z0-9\u0600-\u06FF]", "", h_str.lower())
+            if clean_h:
+                col_map[clean_h] = col_key
+
+    def _get(row: dict[str, Any], names: list[str]) -> str:
+        for nm in names:
+            if nm.lower().startswith("unnamed:"):
+                continue
+            key = col_map.get(nm) or col_map.get(nm.lower())
+            if not key:
+                clean_n = re.sub(r"[^a-z0-9\u0600-\u06FF]", "", nm.lower())
+                key = col_map.get(clean_n)
+            if key is not None:
+                val = row.get(key)
+                return str(val).strip() if pd.notna(val) else ""
+            if nm in row and pd.notna(row.get(nm)):
+                return str(row.get(nm)).strip()
+        for nm in names:
+            if nm in row and pd.notna(row.get(nm)):
+                return str(row.get(nm)).strip()
+        return ""
+
+    records: list[Any] = []
+    for row in df.iloc[header_row_idx + 1:].to_dict(orient="records"):
+        bed = clean_room_str(_get(row, ["Bed#", "Bed", "Room", "Room Number", "Bed No", "الغرفة", "Unnamed: 1"]))
+        name = _get(row, ["Patient Name", "Patient", "Name", "المريض", "Unnamed: 3", "Unnamed: 2"])
+        mrn = _get(row, ["MRN", "Medical Record", "File No", "Patient ID", "Unnamed: 2", "Unnamed: 3"])
+        if not bed or not name or name.isdigit():
+            continue
+        if bed.lower() in ("bed", "bed#", "room", "الغرفة", "غرفة", "unnamed: 1"):
+            continue
+        if name.lower() in ("patient", "patient name", "المريض", "name", "total", "applied filters:"):
+            continue
+        clean_m = clean_mrn_str(mrn)
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        physician = _get(row, ["Treating Physician", "TreatingPhysicianName", "Physician", "Doctor", "Unnamed: 22", "Unnamed: 14"])
+        contractor = _get(row, ["Contractor", "ContractorName", "Company", "Insurance", "Unnamed: 12", "Unnamed: 6"])
+        records.append(SimpleNamespace(
+            name=name,
+            bed=bed,
+            mrn=clean_m or mrn,
+            clean_mrn=clean_m,
+            physician=physician,
+            contractor=contractor,
+        ))
+    return records
+
+
+def run_fast_or_transfer_watcher(
+    fetch_df_fn: Optional[Any] = None,
+    dispatch_fn: Optional[Any] = None,
+    now_ms: Optional[int] = None,
+    state_file: str = OR_TRANSFER_WATCHER_STATE_FILE,
+) -> list[dict[str, Any]]:
+    """Lightweight local Power BI watcher (every 3 min) for Room <-> OR movements.
+
+    Performs ZERO Supabase reads/writes and ZERO Vercel calls when no movement occurred.
+    Only dispatches to Vercel `/api/whatsapp/or-transfer-events` when 1+ new transition is detected.
+    """
+    global _or_watcher_busy
+    if _or_watcher_busy or not OR_TRANSFER_WHATSAPP_ENABLED or not OR_TRANSFER_FAST_WATCHER_ENABLED:
+        return []
+    if _is_paused and fetch_df_fn is None:
+        return []
+
+    _or_watcher_busy = True
+    try:
+        load_local_or_watcher_state(state_file=state_file)
+        cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+
+        if fetch_df_fn is not None:
+            df = fetch_df_fn()
+        else:
+            auth = HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None
+            active_model_id, exploration_data = get_powerbi_model_info(auth=auth)
+            current_payload = build_powerbi_payload(active_model_id)
+            try:
+                response = requests.post(
+                    POWERBI_EXPORT_URL,
+                    json=current_payload,
+                    auth=auth,
+                    timeout=(10, min(30, POWERBI_TIMEOUT)),
+                )
+                response.raise_for_status()
+            except Exception:
+                fallback_payload = build_fallback_visual_payload(active_model_id, exploration_data)
+                if not fallback_payload:
+                    return []
+                response = requests.post(
+                    POWERBI_EXPORT_URL,
+                    json=fallback_payload,
+                    auth=auth,
+                    timeout=(10, min(30, POWERBI_TIMEOUT)),
+                )
+                response.raise_for_status()
+            df = pd.read_excel(io.BytesIO(response.content))
+
+        records = parse_lightweight_or_watcher_records(df)
+        if not records:
+            return []
+
+        room_to_or, updated_inpatient = detect_room_to_or_transfers(
+            records=records,
+            prev_inpatient_rooms=_in_memory_inpatient_rooms,
+            prev_sightings=_in_memory_or_sightings,
+            now_ms=cur_ms,
+        )
+        or_to_room, updated_sightings = detect_or_to_room_transfers(
+            records=records,
+            prev_sightings=_in_memory_or_sightings,
+            now_ms=cur_ms,
+        )
+
+        _in_memory_or_sightings.clear()
+        _in_memory_or_sightings.update(updated_sightings)
+        _in_memory_inpatient_rooms.clear()
+        _in_memory_inpatient_rooms.update(updated_inpatient)
+
+        pruned_sent = prune_rolling_dedup_map(_in_memory_or_watcher_sent_at, now_ms=cur_ms)
+        _in_memory_or_watcher_sent_at.clear()
+        _in_memory_or_watcher_sent_at.update(pruned_sent)
+
+        candidates = room_to_or + or_to_room
+        fresh = [
+            t for t in candidates
+            if _build_local_or_transfer_dedup_key(t)
+            and _build_local_or_transfer_dedup_key(t) not in _in_memory_or_watcher_sent_at
+        ]
+
+        if fresh:
+            log(f"[OR Transfer Watcher] Detected {len(fresh)} Room<->OR movement(s) on 3-min local poll; dispatching to Vercel...")
+            sender = dispatch_fn or dispatch_or_transfer_events_to_vercel
+            ok = sender(transfers=fresh)
+            if ok:
+                for t in fresh:
+                    dk = _build_local_or_transfer_dedup_key(t)
+                    if dk:
+                        _in_memory_or_watcher_sent_at[dk] = cur_ms
+
+        save_local_or_watcher_state(state_file=state_file)
+        return fresh
+    except Exception as exc:
+        log(f"[OR Transfer Watcher] Non-fatal local poll error: {exc}", level="warning")
+        return []
+    finally:
+        _or_watcher_busy = False
 
 
 def dispatch_or_transfer_events_to_vercel(
@@ -715,6 +1056,7 @@ def dispatch_or_transfer_events_to_vercel(
                 "fromRoom": str(t.get("fromRoom") or "OR"),
                 "toRoom": str(t.get("toRoom") or ""),
                 "roomType": str(t.get("roomType") or classify_or_destination_room(str(t.get("toRoom") or ""))),
+                "direction": str(t.get("direction") or "or_to_room"),
                 "physician": str(t.get("physician") or ""),
                 "contractor": str(t.get("contractor") or ""),
             }
@@ -2885,20 +3227,30 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     dry_run=HMIS_PENDING_DRY_RUN,
                 )
 
-            # 2c. Non-fatal OR -> Ordinary Room / ICU transfer side-channel detection (does not alter census or transfers)
+            # 2c. Non-fatal Room <-> OR transfer side-channel detection (does not alter census or transfers)
             or_transfer_candidates: list[dict[str, Any]] = []
             updated_or_sightings: dict[str, dict[str, Any]] = {}
             try:
+                load_local_or_watcher_state()
                 merged_or_sightings = dict(existing.get("or_recent_sightings") or {})
                 merged_or_sightings.update(_in_memory_or_sightings)
-                or_transfer_candidates, updated_or_sightings = detect_or_to_room_transfers(
+                room_to_or_candidates, updated_inpatient_rooms = detect_room_to_or_transfers(
+                    records=records,
+                    prev_inpatient_rooms=_in_memory_inpatient_rooms,
+                    prev_sightings=merged_or_sightings,
+                )
+                or_to_room_candidates, updated_or_sightings = detect_or_to_room_transfers(
                     records=records,
                     prev_sightings=merged_or_sightings,
                 )
+                or_transfer_candidates = room_to_or_candidates + or_to_room_candidates
                 _in_memory_or_sightings.clear()
                 _in_memory_or_sightings.update(updated_or_sightings)
+                _in_memory_inpatient_rooms.clear()
+                _in_memory_inpatient_rooms.update(updated_inpatient_rooms)
+                save_local_or_watcher_state()
             except Exception as or_det_err:
-                log(f"[OR Transfer Sync] Non-fatal error detecting OR-to-room transfers: {or_det_err}", level="warning")
+                log(f"[OR Transfer Sync] Non-fatal error detecting Room<->OR transfers: {or_det_err}", level="warning")
 
             # 3. Partition Data Streams (Admissions, Debts, Dialysis, Entries, Medical Plans, Companion, LOS)
             rpc_payload: list[dict[str, Any]] = []
@@ -3824,7 +4176,17 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     and not existing.get("is_system_reset")
                 ):
                     try:
-                        dispatch_or_transfer_events_to_vercel(transfers=or_transfer_candidates)
+                        now_ms_sent = int(time.time() * 1000)
+                        fresh_candidates = [
+                            t for t in or_transfer_candidates
+                            if _build_local_or_transfer_dedup_key(t) not in _in_memory_or_watcher_sent_at
+                        ]
+                        if fresh_candidates and dispatch_or_transfer_events_to_vercel(transfers=fresh_candidates):
+                            for t in fresh_candidates:
+                                dk = _build_local_or_transfer_dedup_key(t)
+                                if dk:
+                                    _in_memory_or_watcher_sent_at[dk] = now_ms_sent
+                            save_local_or_watcher_state()
                     except Exception as or_disp_err:
                         log(f"[OR Transfer Sync] Non-fatal dispatch error: {or_disp_err}", level="warning")
                 return True
@@ -6950,6 +7312,13 @@ def run_sync_job(force: bool = False, force_future_or: Optional[bool] = None) ->
         cairo_now = get_cairo_now()
         opd_target = get_opd_target_date(cairo_now)
         fetch_powerbi_opd_and_sync(target_date=opd_target, force=force)
+    # A forced run (Maintenance "Run Now"/"Restart", --once --force) also forces Elite-Comply.
+    # Isolated: Elite-Comply errors never affect the main cycle; no-op when unconfigured/disabled.
+    if force and is_elite_comply_configured() and _ec_enabled:
+        try:
+            run_elite_comply_sync_job(force=True, slot_label=f"manual-{get_cairo_now().strftime('%H-%M')}")
+        except Exception as e:
+            log(f"[Elite-Comply] Forced cycle non-fatal error: {e}", level="warning")
     publish_standalone_heartbeat()
 
 
@@ -6963,6 +7332,26 @@ _ec_last_config_updated_at: str = ""
 _ec_last_completed_slot_key: str = ""
 _ec_last_uploaded_sha256: str = ""
 _ec_retry_after_ts: float = 0.0
+_ec_last_feed_fetched_at: str = ""
+ELITE_COMPLY_CATCHUP_MAX_AGE_HOURS: Final[float] = 6.0
+
+
+def is_elite_comply_catchup_due(
+    last_fetched_iso: str,
+    now_utc: Optional[datetime.datetime] = None,
+    max_age_hours: float = ELITE_COMPLY_CATCHUP_MAX_AGE_HOURS,
+) -> bool:
+    """True when there is no Elite-Comply feed yet, or the newest one is older than max_age_hours."""
+    if not last_fetched_iso:
+        return True
+    try:
+        last = datetime.datetime.fromisoformat(str(last_fetched_iso).replace("Z", "+00:00"))
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return True
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    return (now - last).total_seconds() > max_age_hours * 3600.0
 
 
 def parse_elite_comply_schedule_hours(raw: Any, default: Optional[list[int]] = None) -> list[int]:
@@ -7186,7 +7575,7 @@ def poll_elite_comply_control(init_only: bool = False) -> None:
     """Polls Elite-Comply's bridge_sync_config for live schedule_hours, enabled flag, and Run-Now requests."""
     global _ec_enabled, _ec_schedule_hours, _ec_retention_days
     global _ec_last_seen_run_now_id, _ec_last_config_updated_at
-    global _ec_last_uploaded_sha256, _ec_last_completed_slot_key
+    global _ec_last_uploaded_sha256, _ec_last_completed_slot_key, _ec_last_feed_fetched_at
 
     if not is_elite_comply_configured():
         return
@@ -7211,9 +7600,17 @@ def poll_elite_comply_control(init_only: bool = False) -> None:
             verify=SUPABASE_SSL_VERIFY,
         )
         if res.status_code != 200 or not res.json():
+            if init_only:
+                reason = (
+                    f"HTTP {res.status_code}: {res.text[:120]}" if res.status_code != 200
+                    else "bridge_sync_config has no 'default' row (run migration 0002_bridge_auto_fetch.sql)"
+                )
+                log(f"[Elite-Comply] Elite-Comply database NOT ready: {reason}", level="warning")
             return
 
         cfg = res.json()[0]
+        if init_only:
+            log("[Elite-Comply] Elite-Comply database reachable (bridge_sync_config OK).")
         if cfg.get("updated_at"):
             _ec_last_config_updated_at = str(cfg["updated_at"])
 
@@ -7231,13 +7628,14 @@ def poll_elite_comply_control(init_only: bool = False) -> None:
             try:
                 latest_res = session.get(
                     f"{ELITE_COMPLY_SUPABASE_URL}/rest/v1/bridge_occupancy_feeds"
-                    "?select=cairo_date,slot_label,sha256&order=fetched_at.desc&limit=1",
+                    "?select=cairo_date,slot_label,sha256,fetched_at&order=fetched_at.desc&limit=1",
                     timeout=10,
                     verify=SUPABASE_SSL_VERIFY,
                 )
                 if latest_res.status_code == 200 and latest_res.json():
                     latest = latest_res.json()[0]
                     _ec_last_uploaded_sha256 = str(latest.get("sha256") or "")
+                    _ec_last_feed_fetched_at = str(latest.get("fetched_at") or "")
                     slot_lbl = str(latest.get("slot_label") or "")
                     c_date = str(latest.get("cairo_date") or "")
                     if c_date and len(slot_lbl) >= 2 and slot_lbl[:2].isdigit():
@@ -7444,6 +7842,12 @@ if __name__ == "__main__":
             f"[Elite-Comply] Enabled | Cairo hours={_ec_schedule_hours} | "
             f"bucket={ELITE_COMPLY_BUCKET} | retention={_ec_retention_days}d"
         )
+        if _ec_enabled and is_elite_comply_catchup_due(_ec_last_feed_fetched_at):
+            log("[Elite-Comply] Latest feed missing or older than 6h; running startup catch-up fetch.")
+            try:
+                run_elite_comply_sync_job(force=False, slot_label=f"catchup-{get_cairo_now().strftime('%H-%M')}")
+            except Exception as e:
+                log(f"[Elite-Comply] Startup catch-up non-fatal error: {e}", level="warning")
     else:
         log("[Elite-Comply] Disabled (ELITE_COMPLY_SUPABASE_URL / ELITE_COMPLY_SUPABASE_SERVICE_KEY not configured).")
     log(f"Hospital Occupancy Sync Service Online ({RUNNER_ID}). Initializing first run...")
@@ -7456,6 +7860,12 @@ if __name__ == "__main__":
 
     schedule.every(30).minutes.do(run_sync_job)
     schedule.every(2).hours.do(run_or_sync_job)
+    if OR_TRANSFER_WHATSAPP_ENABLED and OR_TRANSFER_FAST_WATCHER_ENABLED:
+        schedule.every(OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN).minutes.do(run_fast_or_transfer_watcher)
+        log(
+            f"[OR Transfer Watcher] Fast local Power BI Room<->OR watcher enabled "
+            f"(every {OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN} min; 0 cloud calls when idle)."
+        )
 
     _last_hb_ts = time.time()
     _last_ctrl_ts = time.time()

@@ -5,8 +5,12 @@ import {
   buildOrTransferEtagPart,
   classifyOrDestinationRoom,
   detectOrToRoomTransfersFromRows,
+  detectRoomToOrTransfersFromRows,
   formatOrTransferMessage,
+  formatVipOrToRoomMessage,
+  formatVipToOrMessage,
   getOrTransferTargetGroups,
+  getVipOrTransferTargetGroups,
   isOrTransferWhatsappDryRun,
   isOrTransferWhatsappEnabled,
   mergeOrToRoomTransferLogs,
@@ -60,19 +64,148 @@ describe('OR to Room Transfer Notifier', () => {
     expect(ordMsg).toContain('• *Contractor:* Cash / Self-Pay');
   });
 
-  it('resolves GREEN_API_OR_TRANSFER_GROUP_IDS with default to GREEN_API_ELITE_BUZZ_GROUP_ID', () => {
+  it('resolves OR transfer targets to Doctor Call by default and VIP OR targets to Deputy + Elite Buzz', () => {
     expect(
       getOrTransferTargetGroups({
         GREEN_API_OR_TRANSFER_GROUP_IDS: '111@g.us, 222@g.us',
-        GREEN_API_ELITE_BUZZ_GROUP_ID: '999@g.us',
+        GREEN_API_DOCTOR_CALL_CHAT_ID: '333@g.us',
       }),
     ).toEqual(['111@g.us', '222@g.us']);
 
     expect(
       getOrTransferTargetGroups({
+        GREEN_API_DOCTOR_CALL_CHAT_ID: '333@g.us',
         GREEN_API_ELITE_BUZZ_GROUP_ID: '999@g.us',
       }),
-    ).toEqual(['999@g.us']);
+    ).toEqual(['333@g.us']);
+
+    expect(
+      getVipOrTransferTargetGroups({
+        GREEN_API_DEPUTY_CHAT_ID: '555@g.us',
+        GREEN_API_ELITE_BUZZ_GROUP_ID: '999@g.us',
+      }),
+    ).toEqual(['555@g.us', '999@g.us']);
+  });
+
+  it('formats VIP Room -> OR and VIP OR -> Room/ICU messages cleanly', () => {
+    const toOr = formatVipToOrMessage({
+      patientName: 'Ahmed Mohamed Ali',
+      mrn: '123456',
+      fromRoom: '305',
+      toRoom: 'OR 2',
+      physician: 'Khaled Hassan',
+      contractor: 'Bupa Egypt',
+      cairoTime: '2026-12-20 14:35',
+    });
+    expect(toOr).toContain('👑 *VIP Patient Moved to OR*');
+    expect(toOr).toContain('• *Name:* Ahmed Mohamed Ali');
+    expect(toOr).toContain('• *From:* 305');
+    expect(toOr).toContain('• *To:* OR 2');
+    expect(toOr).toContain('• *Status:* Moved to OR 🏥');
+
+    const fromOrRoom = formatVipOrToRoomMessage({
+      patientName: 'Ahmed Mohamed Ali',
+      mrn: '123456',
+      fromRoom: 'OR 2',
+      toRoom: '305',
+      physician: 'Khaled Hassan',
+      contractor: 'Bupa Egypt',
+      cairoTime: '2026-12-20 16:10',
+    });
+    expect(fromOrRoom).toContain('👑 *VIP Patient Returned from OR*');
+    expect(fromOrRoom).toContain('• *To:* 305 (Ordinary Room 🛏️)');
+    expect(fromOrRoom).toContain('• *Status:* Transferred to Room ✅');
+
+    const fromOrIcu = formatVipOrToRoomMessage({
+      patientName: 'Ahmed Mohamed Ali',
+      mrn: '123456',
+      fromRoom: 'OR 2',
+      toRoom: 'ICU 1',
+      cairoTime: '2026-12-20 16:10',
+    });
+    expect(fromOrIcu).toContain('• *To:* ICU 1 (ICU 🚨)');
+    expect(fromOrIcu).toContain('• *Status:* Transferred to ICU 🚨');
+  });
+
+  it('routes VIP Room <-> OR to Deputy + Elite Buzz while routing all OR -> Room (including VIP) to Doctor Call', async () => {
+    const sent: Array<{ message: string; groups: string[] }> = [];
+    const sendFn = vi.fn(async (message: string, groups: string[]) => {
+      sent.push({ message, groups });
+    });
+    const isVipFn = (name: string) => name.includes('VIP');
+
+    const res = await notifyOrToRoomTransfers({
+      transfers: [
+        // 1. Ordinary Room -> OR: should NOT send
+        { name: 'Ordinary Patient', mrn: '101', fromRoom: '301', toRoom: 'OR 1', direction: 'room_to_or' },
+        // 2. VIP Room -> OR: should send VIP card to Deputy + Elite Buzz ONLY
+        { name: 'VIP Patient', mrn: '202', fromRoom: '305', toRoom: 'OR 2', direction: 'room_to_or' },
+        // 3. Ordinary OR -> Room: should send standard card to Doctor Call ONLY
+        { name: 'Ordinary Patient', mrn: '101', fromRoom: 'OR 1', toRoom: '301', direction: 'or_to_room' },
+        // 4. VIP OR -> Room: should send standard card to Doctor Call AND VIP card to Deputy + Elite Buzz
+        { name: 'VIP Patient', mrn: '202', fromRoom: 'OR 2', toRoom: '305', direction: 'or_to_room' },
+      ],
+      notifiedKeys: [],
+      enabled: true,
+      paused: false,
+      dryRun: false,
+      targetGroups: ['doctor@g.us'],
+      vipTargetGroups: ['deputy@g.us', 'buzz@g.us'],
+      isVipFn,
+      cairoTime: '2026-12-20 16:10',
+      sendFn,
+    });
+
+    expect(res.sentCount).toBe(3); // VIP Room->OR + Ordinary OR->Room + VIP OR->Room
+    expect(sent).toHaveLength(4); // 1 (VIP Room->OR) + 1 (Ord OR->Room) + 2 (VIP OR->Room to Doctor Call + Deputy/Buzz)
+    expect(sent[0]).toMatchObject({ groups: ['deputy@g.us', 'buzz@g.us'] });
+    expect(sent[0].message).toContain('👑 *VIP Patient Moved to OR*');
+    expect(sent[1]).toMatchObject({ groups: ['doctor@g.us'] });
+    expect(sent[1].message).toContain('🏥 *OR to Room Transfer Notification*');
+    expect(sent[1].message).toContain('Ordinary Patient');
+    expect(sent[2]).toMatchObject({ groups: ['doctor@g.us'] });
+    expect(sent[2].message).toContain('🏥 *OR to Room Transfer Notification*');
+    expect(sent[2].message).toContain('VIP Patient');
+    expect(sent[3]).toMatchObject({ groups: ['deputy@g.us', 'buzz@g.us'] });
+    expect(sent[3].message).toContain('👑 *VIP Patient Returned from OR*');
+
+    // Shared pause toggle suppresses VIP Room -> OR as well
+    const pausedRes = await notifyOrToRoomTransfers({
+      transfers: [
+        { name: 'VIP Patient 2', mrn: '303', fromRoom: '401', toRoom: 'OR 3', direction: 'room_to_or' },
+      ],
+      notifiedKeys: [],
+      enabled: true,
+      paused: true,
+      dryRun: false,
+      targetGroups: ['doctor@g.us'],
+      vipTargetGroups: ['deputy@g.us', 'buzz@g.us'],
+      isVipFn,
+      sendFn,
+    });
+    expect(pausedRes.sentCount).toBe(0);
+    expect(pausedRes.suppressedCount).toBe(1);
+  });
+
+  it('detects Room -> OR transitions from raw snapshots', () => {
+    const t0 = 1_765_670_000_000;
+    const prevRows = [
+      { 'Unnamed: 1': '305', 'Unnamed: 2': '2001', 'Unnamed: 3': 'VIP Ahmed', 'Unnamed: 22': 'Dr. Khaled' },
+      { 'Unnamed: 1': 'OR-1', 'Unnamed: 2': '2002', 'Unnamed: 3': 'Already In OR' },
+    ];
+    const currRows = [
+      { 'Unnamed: 1': 'OR-2', 'Unnamed: 2': '2001', 'Unnamed: 3': 'VIP Ahmed', 'Unnamed: 22': 'Dr. Khaled' },
+      { 'Unnamed: 1': 'OR-1', 'Unnamed: 2': '2002', 'Unnamed: 3': 'Already In OR' },
+    ];
+    const moves = detectRoomToOrTransfersFromRows(currRows, {}, t0, undefined, prevRows);
+    expect(moves).toHaveLength(1);
+    expect(moves[0]).toMatchObject({
+      name: 'VIP Ahmed',
+      mrn: '2001',
+      fromRoom: '305',
+      toRoom: 'OR-2',
+      direction: 'room_to_or',
+    });
   });
 
   it('parses independent OR transfer env toggles and Primary/Mirror gateway rules', () => {

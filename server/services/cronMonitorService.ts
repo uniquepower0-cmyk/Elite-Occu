@@ -92,8 +92,6 @@ export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
 
 export function buildMorning9amItems(): SelectedReportItem[] {
   return [
-    { key: 'combined_sheets', dayMode: 'today', combinedSubset: ['occupancy', 'debts'], targets: ['deputy'] },
-    { key: 'simple_or_list', dayMode: 'today', targets: ['deputy'] },
     { key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] },
   ];
 }
@@ -107,7 +105,7 @@ export function buildNight1150pmItems(): SelectedReportItem[] {
       partTargets: { occupancy: ['deputy', 'doctor_call'] },
     },
     { key: 'insured_non_cash', dayMode: 'today', targets: ['elite_buzz'] },
-    { key: 'simple_or_list', dayMode: 'tomorrow', targets: ['deputy', 'elite_buzz', 'doctor_call'] },
+    { key: 'simple_or_list', dayMode: 'tomorrow', targets: ['deputy', 'doctor_call'] },
     { key: 'endoscopy_list', dayMode: 'tomorrow', targets: ['deputy'] },
     { key: 'cathlab_list', dayMode: 'tomorrow', targets: ['deputy'] },
     { key: 'opd_schedule', dayMode: 'tomorrow', targets: ['deputy'] },
@@ -220,9 +218,10 @@ export function extractSbarAuthorAndTimestamp(plan: any): {
 }
 
 /**
- * Formats matched VIP SBAR medical updates into emoji-free WhatsApp text message(s).
- * Splits cleanly between patients if total length exceeds maxChunkChars so Green API
- * never truncates long clinical handover notes.
+ * Formats matched VIP SBAR medical updates into emoji-free WhatsApp text messages,
+ * sending ONE patient per message so Deputy can read/forward each VIP case cleanly.
+ * If an individual patient's SBAR note exceeds maxChunkChars, it splits that patient's
+ * note cleanly into numbered parts so Green API never truncates long clinical handovers.
  */
 export function formatVipSbarMessageChunks(
   entries: VipSbarEntryInput[],
@@ -233,50 +232,46 @@ export function formatVipSbarMessageChunks(
     return [];
   }
 
-  const blocks = entries.map((e, idx) => {
-    const lines = [`${idx + 1}- *${e.patientName}* | ${e.room}`];
+  const total = entries.length;
+  const messages: string[] = [];
+
+  entries.forEach((e, idx) => {
+    const countSuffix = total > 1 ? ` — ${idx + 1}/${total}` : '';
+    const header = `*VIP Case SBAR Medical Update (${headerDateTimeLabel})${countSuffix}*`;
+
+    const metaLines = [`*${e.patientName}* | ${e.room}`];
     if (e.physician && e.physician !== '-') {
-      lines.push(`Physician: ${e.physician}`);
+      metaLines.push(`Physician: ${e.physician}`);
     }
     if (e.writtenBy && e.writtenBy !== '-') {
-      lines.push(`Written by: ${e.writtenBy}`);
+      metaLines.push(`Written by: ${e.writtenBy}`);
     }
     if (e.updatedDateTime && e.updatedDateTime !== '-') {
-      lines.push(`Updated: ${e.updatedDateTime}`);
+      metaLines.push(`Updated: ${e.updatedDateTime}`);
     }
-    lines.push(`SBAR: ${e.sbarText || 'خطة علاجية تحت المتابعة السريرية'}`);
-    return lines.join('\n');
+
+    const sbarText = e.sbarText || 'خطة علاجية تحت المتابعة السريرية';
+    const fullMessage = `${header}\n\n${metaLines.join('\n')}\nSBAR: ${sbarText}`;
+
+    if (fullMessage.length <= maxChunkChars) {
+      messages.push(fullMessage);
+      return;
+    }
+
+    // Safety split if a single patient's SBAR exceeds maxChunkChars
+    const prefix = `${header}\n\n${metaLines.join('\n')}\nSBAR: `;
+    const sliceLimit = Math.max(200, maxChunkChars - prefix.length - 16);
+    const parts: string[] = [];
+    for (let offset = 0; offset < sbarText.length; offset += sliceLimit) {
+      parts.push(sbarText.slice(offset, offset + sliceLimit));
+    }
+    parts.forEach((part, partIdx) => {
+      const partHeader = `*VIP Case SBAR Medical Update (${headerDateTimeLabel})${countSuffix} (Part ${partIdx + 1}/${parts.length})*`;
+      messages.push(`${partHeader}\n\n${metaLines.join('\n')}\nSBAR: ${part}`);
+    });
   });
 
-  const baseHeader = `*VIP Cases SBAR Medical Updates (${headerDateTimeLabel})*`;
-  const singleAttempt = `${baseHeader}\n\n${blocks.join('\n\n')}`;
-  if (singleAttempt.length <= maxChunkChars) {
-    return [singleAttempt];
-  }
-
-  const rawChunks: string[][] = [];
-  let current: string[] = [];
-  let currentLen = baseHeader.length + 18;
-
-  for (const block of blocks) {
-    if (current.length > 0 && currentLen + block.length + 2 > maxChunkChars) {
-      rawChunks.push(current);
-      current = [block];
-      currentLen = baseHeader.length + 18 + block.length;
-    } else {
-      current.push(block);
-      currentLen += block.length + 2;
-    }
-  }
-  if (current.length > 0) {
-    rawChunks.push(current);
-  }
-
-  const totalParts = rawChunks.length;
-  return rawChunks.map(
-    (partBlocks, i) =>
-      `*VIP Cases SBAR Medical Updates (${headerDateTimeLabel}) - Part ${i + 1}/${totalParts}*\n\n${partBlocks.join('\n\n')}`
-  );
+  return messages;
 }
 
 /**

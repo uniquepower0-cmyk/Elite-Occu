@@ -238,6 +238,116 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
             else:
                 os.environ["OR_TRANSFER_EVENTS_URL"] = old_url
 
+    def test_detect_room_to_or_and_fast_watcher_zero_idle_dispatch(self):
+        import tempfile
+        import pandas as pd
+
+        t0 = 1_765_670_000_000
+        # 1. Pure detector: Room 305 -> OR-2
+        r2o_1, inpatients = bridge.detect_room_to_or_transfers(
+            records=[make_rec("VIP Ahmed", "305", "5001")],
+            prev_inpatient_rooms={},
+            prev_sightings={},
+            now_ms=t0,
+        )
+        self.assertEqual(r2o_1, [])
+        self.assertIn("mrn:5001", inpatients)
+
+        r2o_2, inpatients = bridge.detect_room_to_or_transfers(
+            records=[make_rec("VIP Ahmed", "OR-2", "5001")],
+            prev_inpatient_rooms=inpatients,
+            prev_sightings={},
+            now_ms=t0 + 180_000,
+        )
+        self.assertEqual(len(r2o_2), 1)
+        self.assertEqual(r2o_2[0]["fromRoom"], "305")
+        self.assertEqual(r2o_2[0]["toRoom"], "OR-2")
+        self.assertEqual(r2o_2[0]["direction"], "room_to_or")
+
+        # 2. Fast local watcher: 0 dispatches when idle, 1 dispatch on Room->OR, 1 on OR->Room, 0 duplicates
+        dispatched = []
+
+        def fake_dispatch(transfers):
+            dispatched.append(list(transfers))
+            return True
+
+        def make_df(rows):
+            return pd.DataFrame(
+                [["Bed#", "MRN", "Patient Name", "Treating Physician", "Contractor"]] + rows,
+                columns=["Unnamed: 1", "Unnamed: 2", "Unnamed: 3", "Unnamed: 22", "Unnamed: 12"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "watcher_state.json")
+            old_or = dict(bridge._in_memory_or_sightings)
+            old_inp = dict(bridge._in_memory_inpatient_rooms)
+            old_sent = dict(bridge._in_memory_or_watcher_sent_at)
+            old_loaded = bridge._or_watcher_state_loaded
+            try:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._or_watcher_state_loaded = False
+
+                # Tick 1: Patient in Room 305 -> idle, 0 cloud calls
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["305", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 0)
+
+                # Tick 2: Still in Room 305 -> idle, 0 cloud calls
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["305", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0 + 180_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 0)
+
+                # Tick 3: Moved to OR-2 -> 1 dispatch (room_to_or)
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["OR-2", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0 + 360_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 1)
+                self.assertEqual(dispatched[0][0]["direction"], "room_to_or")
+                self.assertEqual(dispatched[0][0]["fromRoom"], "305")
+                self.assertEqual(dispatched[0][0]["toRoom"], "OR-2")
+
+                # Tick 4: Still in OR-2 -> 0 dispatches
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["OR-2", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0 + 540_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 1)
+
+                # Tick 5: Returned to Room 305 -> 1 dispatch (or_to_room)
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["305", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0 + 720_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 2)
+                self.assertEqual(dispatched[1][0]["direction"], "or_to_room")
+                self.assertEqual(dispatched[1][0]["fromRoom"], "OR-2")
+                self.assertEqual(dispatched[1][0]["toRoom"], "305")
+            finally:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_or_sightings.update(old_or)
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_inpatient_rooms.update(old_inp)
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._in_memory_or_watcher_sent_at.update(old_sent)
+                bridge._or_watcher_state_loaded = old_loaded
+
     def test_all_three_bridge_copies_are_in_sync(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         main_script = os.path.join(root, "sync_powerbi_relational.py")
