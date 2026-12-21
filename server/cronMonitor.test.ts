@@ -194,6 +194,12 @@ describe('cronMonitorService', () => {
     expect(state.runs[0].id).toBe(`run_${MAX_CRON_HISTORY_RUNS + 4}`);
     expect(await store.hasAutoRunForDate('whatsapp_morning', '2026-12-03')).toBe(true);
     expect(await store.hasAutoRunForDate('whatsapp_morning', '2026-12-04')).toBe(false);
+
+    // Atomic claim-before-send prevents concurrent double-runs and supports release on total failure
+    expect(await store.claimAutoRunForDate('whatsapp_morning', '2026-12-04')).toBe(true);
+    expect(await store.claimAutoRunForDate('whatsapp_morning', '2026-12-04')).toBe(false);
+    await store.releaseAutoRunForDate('whatsapp_morning', '2026-12-04');
+    expect(await store.claimAutoRunForDate('whatsapp_morning', '2026-12-04')).toBe(true);
   });
 });
 

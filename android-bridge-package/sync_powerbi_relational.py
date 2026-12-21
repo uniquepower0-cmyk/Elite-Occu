@@ -527,8 +527,247 @@ OR_TRANSFER_WATCHER_STATE_FILE: Final[str] = os.getenv(
 _in_memory_or_sightings: dict[str, dict[str, Any]] = {}
 _in_memory_inpatient_rooms: dict[str, dict[str, Any]] = {}
 _in_memory_or_watcher_sent_at: dict[str, int] = {}
+_in_memory_vip_cases_text: str = ""
 _or_watcher_state_loaded: bool = False
 _or_watcher_busy: bool = False
+
+_ARABIC_VIP_TITLES: Final[set[str]] = {
+    "الافندي", "افندي", "الدكتور", "دكتور", "الدكتوره", "دكتوره",
+    "الاستاذ", "استاذ", "المهندس", "مهندس", "الشيخ", "شيخ",
+    "الحاج", "حاج", "السيد", "سيد",
+}
+
+
+def extract_vip_names_local(text: str) -> list[str]:
+    """Mirrors src/logic/vip.ts extractVipNames for local Bridge VIP pre-filtering."""
+    if not text:
+        return []
+    names: list[str] = []
+    for raw_line in str(text).splitlines():
+        line = re.sub(r"^\s*\*+.*?\*+\s*$", "", raw_line).strip()
+        if not line:
+            continue
+        line = re.sub(r"^.*?\]\s*[^:]*:\s*", "", line)
+        line = re.sub(r"^[a-zA-Z\s\d.-]+:\s*", "", line)
+        line = re.sub(r"^(وصول|دخول)?\s*(حاله|حالة)\s*[:\\/\-\s]*", "", line)
+        line = re.sub(r"^New Patient Admission\s*(-\s*)?", "", line, flags=re.IGNORECASE)
+        line = re.sub(r"^\d+[\s\-.)]*", "", line).strip()
+        if ".." in line:
+            parts = re.split(r"\.{2,}", line)
+            if parts and parts[0].strip():
+                line = parts[0].strip()
+        line = re.sub(r"[\"'»«()]", "", line).strip()
+        if len(line) > 2:
+            names.append(line)
+    return names
+
+
+def is_local_vip_candidate(patient_name: str, vip_text: str = "") -> bool:
+    """Fast local VIP pre-filter mirroring server.ts isPatientVip.
+
+    Used strictly to avoid waking Vercel for ordinary (non-VIP) admissions/discharges;
+    Vercel /api/whatsapp/vip-sync-events still runs the authoritative isPatientVip check.
+    """
+    p_name = str(patient_name or "").strip()
+    source_text = vip_text if vip_text else _in_memory_vip_cases_text
+    if not p_name or not source_text or not source_text.strip():
+        return False
+
+    vip_names = extract_vip_names_local(source_text)
+    if not vip_names:
+        return False
+
+    def _vip_words(n: str) -> list[str]:
+        norm = normalize_arabic_name(n)
+        norm = re.sub(r"^(ابن|ابنه|بنت|طفل|طفله|حاله|حالة)\s+", "", norm).strip()
+        words = [w for w in norm.split() if len(w) >= 2]
+        while len(words) > 1 and words[0] in _ARABIC_VIP_TITLES:
+            words.pop(0)
+        return [w[2:] if (w.startswith("ال") and len(w) > 3) else w for w in words]
+
+    p_words = _vip_words(p_name)
+    if not p_words:
+        return False
+    p_set = set(p_words)
+
+    for v_name in vip_names:
+        if is_name_match(p_name, v_name):
+            return True
+        v_words = _vip_words(v_name)
+        if not v_words:
+            continue
+        if len(v_words) >= 2 and len(p_words) >= 2:
+            if v_words[0] == p_words[0] and len(p_set.intersection(v_words)) >= 2:
+                return True
+    return False
+
+
+def _build_local_vip_dedup_key(kind: str, mrn: str, name: str) -> str:
+    clean_m = clean_mrn_str(str(mrn or ""))
+    if clean_m.startswith("UNKNOWN-"):
+        clean_m = ""
+    norm_n = normalize_arabic_name(str(name or ""))
+    ident = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+    if not ident or ident == "name:":
+        return ""
+    return f"vip_{kind}:{ident}"
+
+
+def detect_fast_vip_admissions_and_discharges(
+    records: list[Any],
+    prev_inpatient_rooms: Any,
+    prev_sightings: Any,
+    vip_cases_text: str,
+    hmis_pending_cases: Optional[list[dict[str, str]]] = None,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Detects VIP Admissions and VIP Discharges locally on 3-min watcher ticks.
+
+    - Admissions: VIP patients newly present in an inpatient bed (not in prev_inpatient_rooms
+      and not returning from OR sightings). Only active once prev_inpatient_rooms is seeded.
+    - Discharges (Power BI): VIP patients in prev_inpatient_rooms who disappeared from ALL
+      current Power BI rows (including OR/Recovery), guarded by a >=60% snapshot sanity floor.
+    - Discharges (HMIS Pending): VIP patients with HMIS AdmissionStatus == FinancialDischarge.
+    """
+    if not vip_cases_text or not vip_cases_text.strip():
+        return [], []
+
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    prev_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
+    or_map = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+
+    all_present_keys: set[str] = set()
+    all_present_names: list[str] = []
+    curr_inpatients: dict[str, Any] = {}
+
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name:
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if not p_key or p_key == "name:":
+            continue
+
+        all_present_keys.add(p_key)
+        all_present_names.append(name)
+
+        if (
+            is_or_or_recovery_bed(bed)
+            or is_companion_bed(bed)
+            or is_procedure_or_temporary_room(bed)
+            or is_excluded_from_inpatient_census(bed, "", str(getattr(rec, "contractor", "") or ""), "", name)
+        ):
+            continue
+        curr_inpatients[p_key] = rec
+
+    admissions: list[dict[str, Any]] = []
+    discharges: list[dict[str, Any]] = []
+    seen_disc_keys: set[str] = set()
+
+    # Only run snapshot diffing once baseline prev_map is seeded (prevents startup floods)
+    if prev_map:
+        prev_names = [str(v.get("name") or "").strip() for v in prev_map.values() if str(v.get("name") or "").strip()]
+        or_names = [str(v.get("name") or "").strip() for v in or_map.values() if str(v.get("name") or "").strip()]
+
+        # 1. VIP Admissions
+        for p_key, rec in curr_inpatients.items():
+            name = str(getattr(rec, "name", "") or "").strip()
+            if not is_local_vip_candidate(name, vip_cases_text):
+                continue
+            was_prev = (p_key in prev_map) or any(is_name_match(name, pn) for pn in prev_names)
+            was_in_or = (p_key in or_map) or any(is_name_match(name, on) for on in or_names)
+            if not was_prev and not was_in_or:
+                admissions.append({
+                    "name": name,
+                    "room": clean_room_str(getattr(rec, "bed", "") or ""),
+                    "mrn": str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "").strip(),
+                    "physician": str(getattr(rec, "physician", "") or "").strip(),
+                    "contractor": str(getattr(rec, "contractor", "") or "").strip(),
+                })
+
+        # 2. VIP Discharges from Power BI drop (guarded against partial/glitched exports)
+        prev_eligible = [
+            (pk, pv) for pk, pv in prev_map.items()
+            if pv.get("room")
+            and not is_or_or_recovery_bed(str(pv.get("room") or ""))
+            and not is_companion_bed(str(pv.get("room") or ""))
+            and not is_procedure_or_temporary_room(str(pv.get("room") or ""))
+            and not is_excluded_from_inpatient_census(
+                str(pv.get("room") or ""), "", str(pv.get("contractor") or ""), "", str(pv.get("name") or "")
+            )
+        ]
+        min_healthy_count = max(5, int(len(prev_eligible) * 0.6)) if len(prev_eligible) >= 5 else 0
+        snapshot_healthy = len(curr_inpatients) >= min_healthy_count
+
+        if snapshot_healthy:
+            for pk, pv in prev_eligible:
+                p_name = str(pv.get("name") or "").strip()
+                if not p_name or not is_local_vip_candidate(p_name, vip_cases_text):
+                    continue
+                still_present = (pk in all_present_keys) or any(is_name_match(p_name, cn) for cn in all_present_names)
+                if not still_present:
+                    dk = _build_local_vip_dedup_key("disc", str(pv.get("mrn") or ""), p_name)
+                    if dk and dk not in seen_disc_keys:
+                        seen_disc_keys.add(dk)
+                        discharges.append({
+                            "name": p_name,
+                            "room": clean_room_str(str(pv.get("room") or "")),
+                            "mrn": str(pv.get("mrn") or "").strip(),
+                            "contractor": str(pv.get("contractor") or "").strip(),
+                            "dischargeType": "auto",
+                            "source": "powerbi_fast_watcher",
+                        })
+
+    # 3. VIP Discharges from HMIS Pending Financial Discharges (immediate, independent of snapshot ratio)
+    for hc in hmis_pending_cases or []:
+        if not isinstance(hc, dict):
+            continue
+        h_name = str(hc.get("name") or "").strip()
+        h_mrn = clean_mrn_str(str(hc.get("mrn") or ""))
+        if h_mrn.startswith("UNKNOWN-"):
+            h_mrn = ""
+        if not h_name or not is_local_vip_candidate(h_name, vip_cases_text):
+            continue
+        h_room = clean_room_str(str(hc.get("room") or ""))
+        h_contractor = str(hc.get("contractor") or "").strip()
+
+        # Enrich room / contractor from current records or prev_map when available
+        h_key = f"mrn:{h_mrn}" if h_mrn else f"name:{normalize_arabic_name(h_name)}"
+        matched_rec = curr_inpatients.get(h_key)
+        if matched_rec is not None:
+            if not h_room:
+                h_room = clean_room_str(getattr(matched_rec, "bed", "") or "")
+            if not h_contractor:
+                h_contractor = str(getattr(matched_rec, "contractor", "") or "").strip()
+        elif h_key in prev_map:
+            pv = prev_map[h_key]
+            if not h_room:
+                h_room = clean_room_str(str(pv.get("room") or ""))
+            if not h_contractor:
+                h_contractor = str(pv.get("contractor") or "").strip()
+
+        if h_room and (is_companion_bed(h_room) or is_procedure_or_temporary_room(h_room)):
+            continue
+
+        dk = _build_local_vip_dedup_key("disc", h_mrn, h_name)
+        if dk and dk not in seen_disc_keys:
+            seen_disc_keys.add(dk)
+            discharges.append({
+                "name": h_name,
+                "room": h_room,
+                "mrn": h_mrn,
+                "contractor": h_contractor,
+                "dischargeType": "auto",
+                "source": "hmis_pending_discharge",
+            })
+
+    return admissions, discharges
 
 
 def prune_rolling_dedup_map(
@@ -814,8 +1053,8 @@ def detect_room_to_or_transfers(
 
 
 def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
-    """Hydrates local OR/inpatient sightings and 24h sent dedup map from disk (0 cloud calls)."""
-    global _or_watcher_state_loaded
+    """Hydrates local OR/inpatient sightings, cached VIP list, and 24h sent dedup map from disk (0 cloud calls)."""
+    global _or_watcher_state_loaded, _in_memory_vip_cases_text
     if _or_watcher_state_loaded:
         return
     _or_watcher_state_loaded = True
@@ -830,12 +1069,14 @@ def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
         _in_memory_or_sightings.update(_prune_or_sightings(raw.get("orSightings"), now_ms=now_ms))
         _in_memory_inpatient_rooms.update(_prune_or_sightings(raw.get("inpatientRooms"), now_ms=now_ms))
         _in_memory_or_watcher_sent_at.update(prune_rolling_dedup_map(raw.get("sentAt"), now_ms=now_ms))
+        if isinstance(raw.get("vipCasesText"), str) and raw.get("vipCasesText").strip() and not _in_memory_vip_cases_text:
+            _in_memory_vip_cases_text = raw["vipCasesText"]
     except Exception as exc:
         log(f"[OR Transfer Watcher] Non-fatal error loading local state: {exc}", level="warning")
 
 
 def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
-    """Persists compact local OR/inpatient sightings and 24h dedup map to disk (atomic write)."""
+    """Persists compact local OR/inpatient sightings, cached VIP list, and 24h dedup map to disk (atomic write)."""
     try:
         if not state_file:
             return
@@ -844,6 +1085,7 @@ def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
             "orSightings": _prune_or_sightings(_in_memory_or_sightings, now_ms=now_ms),
             "inpatientRooms": _prune_or_sightings(_in_memory_inpatient_rooms, now_ms=now_ms),
             "sentAt": prune_rolling_dedup_map(_in_memory_or_watcher_sent_at, now_ms=now_ms),
+            "vipCasesText": _in_memory_vip_cases_text,
             "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         tmp_path = f"{state_file}.tmp"
@@ -937,13 +1179,15 @@ def parse_lightweight_or_watcher_records(df: Any) -> list[Any]:
 def run_fast_or_transfer_watcher(
     fetch_df_fn: Optional[Any] = None,
     dispatch_fn: Optional[Any] = None,
+    fetch_hmis_pending_fn: Optional[Any] = None,
+    dispatch_vip_fn: Optional[Any] = None,
     now_ms: Optional[int] = None,
     state_file: str = OR_TRANSFER_WATCHER_STATE_FILE,
 ) -> list[dict[str, Any]]:
-    """Lightweight local Power BI watcher (every 3 min) for Room <-> OR movements.
+    """Lightweight local Power BI + HMIS watcher (every 3 min) for Room <-> OR movements & VIP Admissions/Discharges.
 
-    Performs ZERO Supabase reads/writes and ZERO Vercel calls when no movement occurred.
-    Only dispatches to Vercel `/api/whatsapp/or-transfer-events` when 1+ new transition is detected.
+    Performs ZERO Supabase reads/writes and ZERO Vercel calls when no movement or VIP admission/discharge occurred.
+    Only dispatches to Vercel when 1+ new transition or VIP event is detected.
     """
     global _or_watcher_busy
     if _or_watcher_busy or not OR_TRANSFER_WHATSAPP_ENABLED or not OR_TRANSFER_FAST_WATCHER_ENABLED:
@@ -987,17 +1231,49 @@ def run_fast_or_transfer_watcher(
         if not records:
             return []
 
+        prev_inpatient_snapshot = dict(_in_memory_inpatient_rooms)
+        prev_or_snapshot = dict(_in_memory_or_sightings)
+
         room_to_or, updated_inpatient = detect_room_to_or_transfers(
             records=records,
-            prev_inpatient_rooms=_in_memory_inpatient_rooms,
-            prev_sightings=_in_memory_or_sightings,
+            prev_inpatient_rooms=prev_inpatient_snapshot,
+            prev_sightings=prev_or_snapshot,
             now_ms=cur_ms,
         )
         or_to_room, updated_sightings = detect_or_to_room_transfers(
             records=records,
-            prev_sightings=_in_memory_or_sightings,
+            prev_sightings=prev_or_snapshot,
             now_ms=cur_ms,
         )
+
+        # Bonus optimization: when local VIP list is cached, only dispatch Room->OR for VIP patients
+        if _in_memory_vip_cases_text.strip():
+            room_to_or = [t for t in room_to_or if is_local_vip_candidate(str(t.get("name") or ""), _in_memory_vip_cases_text)]
+
+        # VIP Admissions & Discharges (Power BI drops + HMIS Pending Financial Discharges)
+        vip_admissions: list[dict[str, Any]] = []
+        vip_discharges: list[dict[str, Any]] = []
+        if _in_memory_vip_cases_text.strip():
+            hmis_pending: list[dict[str, str]] = []
+            if fetch_hmis_pending_fn is not None:
+                try:
+                    hmis_pending = fetch_hmis_pending_fn() or []
+                except Exception as hmis_err:
+                    log(f"[OR Transfer Watcher] Non-fatal HMIS pending fetch error: {hmis_err}", level="warning")
+            elif HMIS_PENDING_ENABLED and fetch_df_fn is None:
+                try:
+                    hmis_pending = fetch_hmis_pending_discharges()
+                except Exception as hmis_err:
+                    log(f"[OR Transfer Watcher] Non-fatal HMIS pending fetch error: {hmis_err}", level="warning")
+
+            vip_admissions, vip_discharges = detect_fast_vip_admissions_and_discharges(
+                records=records,
+                prev_inpatient_rooms=prev_inpatient_snapshot,
+                prev_sightings=prev_or_snapshot,
+                vip_cases_text=_in_memory_vip_cases_text,
+                hmis_pending_cases=hmis_pending,
+                now_ms=cur_ms,
+            )
 
         _in_memory_or_sightings.clear()
         _in_memory_or_sightings.update(updated_sightings)
@@ -1022,6 +1298,34 @@ def run_fast_or_transfer_watcher(
             if ok:
                 for t in fresh:
                     dk = _build_local_or_transfer_dedup_key(t)
+                    if dk:
+                        _in_memory_or_watcher_sent_at[dk] = cur_ms
+
+        fresh_vip_adm = [
+            a for a in vip_admissions
+            if _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
+            and _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or "")) not in _in_memory_or_watcher_sent_at
+        ]
+        fresh_vip_disc = [
+            d for d in vip_discharges
+            if _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+            and _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or "")) not in _in_memory_or_watcher_sent_at
+        ]
+
+        if fresh_vip_adm or fresh_vip_disc:
+            log(
+                f"[OR Transfer Watcher] Detected {len(fresh_vip_adm)} VIP admission(s) and {len(fresh_vip_disc)} VIP discharge(s) "
+                "on 3-min local poll; dispatching to Vercel..."
+            )
+            vip_sender = dispatch_vip_fn or dispatch_vip_sync_events_to_vercel
+            vip_ok = vip_sender(discharges=fresh_vip_disc, admissions=fresh_vip_adm)
+            if vip_ok:
+                for a in fresh_vip_adm:
+                    dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
+                    if dk:
+                        _in_memory_or_watcher_sent_at[dk] = cur_ms
+                for d in fresh_vip_disc:
+                    dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
                     if dk:
                         _in_memory_or_watcher_sent_at[dk] = cur_ms
 
@@ -1913,7 +2217,7 @@ def fetch_existing_supabase_state(
         cairo_date_str = get_cairo_now().strftime("%Y-%m-%d")
 
     node_batches = (
-        "state/metadata,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index",
+        "state/metadata,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index,settings/vip_cases",
         "state/occupancy,state/registry",
     )
     all_paths_csv = ",".join(node_batches)
@@ -2207,6 +2511,12 @@ def fetch_existing_supabase_state(
         raw_or_to_room_transfers = []
     or_to_room_transfers = [t for t in raw_or_to_room_transfers if isinstance(t, dict)]
 
+    vip_cases_node = state_map.get("settings/vip_cases")
+    vip_cases_text = str(vip_cases_node.get("text") or "") if isinstance(vip_cases_node, dict) else ""
+    if vip_cases_text.strip():
+        global _in_memory_vip_cases_text
+        _in_memory_vip_cases_text = vip_cases_text
+
     return {
         "fetch_ok": True,
         "fetch_error": "",
@@ -2227,6 +2537,7 @@ def fetch_existing_supabase_state(
         "vip_admission_notified": vip_admission_notified,
         "vip_discharge_notified_at": vip_discharge_notified_at,
         "vip_admission_notified_at": vip_admission_notified_at,
+        "vip_cases_text": vip_cases_text,
         "or_transfer_notified_at": or_transfer_notified_at,
         "or_recent_sightings": or_recent_sightings,
         "or_transfer_automation_paused": or_transfer_automation_paused,
@@ -4166,10 +4477,21 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     and not existing.get("is_new_day")
                     and not existing.get("is_system_reset")
                 ):
-                    dispatch_vip_sync_events_to_vercel(
+                    now_ms_vip = int(time.time() * 1000)
+                    vip_ok = dispatch_vip_sync_events_to_vercel(
                         discharges=powerbi_vip_discharge_candidates,
                         admissions=powerbi_vip_admission_candidates,
                     )
+                    if vip_ok:
+                        for a in powerbi_vip_admission_candidates:
+                            dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
+                            if dk:
+                                _in_memory_or_watcher_sent_at[dk] = now_ms_vip
+                        for d in powerbi_vip_discharge_candidates:
+                            dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+                            if dk:
+                                _in_memory_or_watcher_sent_at[dk] = now_ms_vip
+                        save_local_or_watcher_state()
                 if (
                     OR_TRANSFER_WHATSAPP_ENABLED
                     and or_transfer_candidates
@@ -7863,7 +8185,7 @@ if __name__ == "__main__":
     if OR_TRANSFER_WHATSAPP_ENABLED and OR_TRANSFER_FAST_WATCHER_ENABLED:
         schedule.every(OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN).minutes.do(run_fast_or_transfer_watcher)
         log(
-            f"[OR Transfer Watcher] Fast local Power BI Room<->OR watcher enabled "
+            f"[OR Transfer Watcher] Fast local Power BI Room<->OR & VIP watcher enabled "
             f"(every {OR_TRANSFER_FAST_WATCHER_INTERVAL_MIN} min; 0 cloud calls when idle)."
         )
 

@@ -22535,9 +22535,13 @@ async function executeScheduledWhatsAppReports(params: {
     params.jobKey === 'whatsapp_night' ||
     params.jobKey === 'whatsapp_vip_sbar_midnight';
 
+  const nodeLabel = resolveDeploymentNodeLabel();
+  const commitSha = String(process.env.VERCEL_GIT_COMMIT_SHA || '').trim().slice(0, 7) || undefined;
+  let claimedAutoSlot = false;
+
   if (isScheduledAuto && !params.force) {
-    const alreadyRan = await cronMonitorHistoryStore.hasAutoRunForDate(params.jobKey, cairoToday);
-    if (alreadyRan) {
+    claimedAutoSlot = await cronMonitorHistoryStore.claimAutoRunForDate(params.jobKey, cairoToday);
+    if (!claimedAutoSlot) {
       return {
         statusCode: 200,
         success: true,
@@ -22554,6 +22558,9 @@ async function executeScheduledWhatsAppReports(params: {
   }
 
   if (!greenApiSenderService.hasCredentials()) {
+    if (claimedAutoSlot) {
+      await cronMonitorHistoryStore.releaseAutoRunForDate(params.jobKey, cairoToday);
+    }
     const errMsg = 'Green API sender is not configured (missing GREEN_API_SENDER_INSTANCE_ID or GREEN_API_SENDER_TOKEN).';
     await cronMonitorHistoryStore.recordRun({
       id: `${params.jobKey}_${Date.now()}`,
@@ -22569,6 +22576,8 @@ async function executeScheduledWhatsAppReports(params: {
       sentTexts: 0,
       skippedCount: 0,
       summary: errMsg,
+      node: nodeLabel,
+      commitSha,
       errors: [errMsg],
     });
     return {
@@ -23223,6 +23232,10 @@ async function executeScheduledWhatsAppReports(params: {
     void notifyTelegramOwnersExecutiveBriefing(briefTitle).catch(() => {});
   }
 
+  if (claimedAutoSlot && status === 'error' && totalDelivered === 0) {
+    await cronMonitorHistoryStore.releaseAutoRunForDate(params.jobKey, cairoToday);
+  }
+
   await cronMonitorHistoryStore.recordRun(
     {
       id: `${params.jobKey}_${Date.now()}`,
@@ -23239,6 +23252,8 @@ async function executeScheduledWhatsAppReports(params: {
       skippedCount,
       summary,
       deliveredChannels: deliveredChannels.length > 0 ? deliveredChannels : undefined,
+      node: nodeLabel,
+      commitSha,
       items: outcomes,
       errors: errors.length > 0 ? errors : undefined,
     },

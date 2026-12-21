@@ -348,6 +348,146 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
                 bridge._in_memory_or_watcher_sent_at.update(old_sent)
                 bridge._or_watcher_state_loaded = old_loaded
 
+    def test_fast_watcher_vip_admissions_and_discharges_powerbi_and_hmis(self):
+        import tempfile
+        import pandas as pd
+
+        t0 = 1_765_670_000_000
+        vip_text = "وصول حالة : أحمد محمد علي .. غرفة 305\n2- منى حسن إبراهيم"
+        self.assertTrue(bridge.is_local_vip_candidate("أحمد محمد علي", vip_text))
+        self.assertTrue(bridge.is_local_vip_candidate("منى حسن إبراهيم", vip_text))
+        self.assertFalse(bridge.is_local_vip_candidate("مريض عادي جدا", vip_text))
+
+        or_dispatched = []
+        vip_dispatched = []
+
+        def fake_or_dispatch(transfers):
+            or_dispatched.append(list(transfers))
+            return True
+
+        def fake_vip_dispatch(discharges=None, admissions=None):
+            vip_dispatched.append({"discharges": list(discharges or []), "admissions": list(admissions or [])})
+            return True
+
+        def make_df(rows):
+            return pd.DataFrame(
+                [["Bed#", "MRN", "Patient Name", "Treating Physician", "Contractor"]] + rows,
+                columns=["Unnamed: 1", "Unnamed: 2", "Unnamed: 3", "Unnamed: 22", "Unnamed: 12"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "watcher_vip_state.json")
+            old_or = dict(bridge._in_memory_or_sightings)
+            old_inp = dict(bridge._in_memory_inpatient_rooms)
+            old_sent = dict(bridge._in_memory_or_watcher_sent_at)
+            old_vip = bridge._in_memory_vip_cases_text
+            old_loaded = bridge._or_watcher_state_loaded
+            try:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._in_memory_vip_cases_text = vip_text
+                bridge._or_watcher_state_loaded = False
+
+                # Tick 1 (seed baseline): 5 patients including VIP Ahmed -> 0 dispatches on startup
+                base_rows = [
+                    ["301", "1001", "مريض عادي واحد", "Dr. A", "Cash"],
+                    ["302", "1002", "مريض عادي اتنين", "Dr. A", "Cash"],
+                    ["303", "1003", "مريض عادي تلاته", "Dr. A", "Cash"],
+                    ["304", "1004", "مريض عادي اربعه", "Dr. A", "Cash"],
+                    ["305", "5001", "أحمد محمد علي", "Dr. Khaled", "Bupa"],
+                ]
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(base_rows),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatched), 0)
+                self.assertEqual(len(or_dispatched), 0)
+
+                # Tick 2: Ordinary patient admitted + VIP Mona admitted -> ONLY VIP Mona dispatched!
+                tick2_rows = base_rows + [
+                    ["306", "1006", "مريض عادي جديد", "Dr. B", "Cash"],
+                    ["307", "5002", "منى حسن إبراهيم", "Dr. Tarek", "AXA"],
+                ]
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(tick2_rows),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0 + 180_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatched), 1)
+                self.assertEqual(len(vip_dispatched[0]["admissions"]), 1)
+                self.assertEqual(vip_dispatched[0]["admissions"][0]["name"], "منى حسن إبراهيم")
+                self.assertEqual(vip_dispatched[0]["discharges"], [])
+
+                # Tick 3: VIP Ahmed moves Room 305 -> OR-2 -> OR dispatch ONLY, NOT a VIP discharge!
+                tick3_rows = [r for r in tick2_rows if r[1] != "5001"] + [
+                    ["OR-2", "5001", "أحمد محمد علي", "Dr. Khaled", "Bupa"],
+                ]
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(tick3_rows),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0 + 360_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(or_dispatched), 1)
+                self.assertEqual(or_dispatched[0][0]["direction"], "room_to_or")
+                self.assertEqual(len(vip_dispatched), 1)  # no false discharge!
+
+                # Tick 4: Partial/glitched Power BI snapshot (only 1 row out of 6) -> sanity guard blocks false discharge!
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["301", "1001", "مريض عادي واحد", "Dr. A", "Cash"]]),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0 + 540_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatched), 1)  # still 1, no false discharge!
+
+                # Tick 5: HMIS marks FinancialDischarge for VIP Mona while still in Power BI -> immediate VIP discharge!
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(tick2_rows),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [{"mrn": "5002", "name": "منى حسن إبراهيم", "room": "307"}],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0 + 720_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatched), 2)
+                self.assertEqual(len(vip_dispatched[1]["discharges"]), 1)
+                self.assertEqual(vip_dispatched[1]["discharges"][0]["name"], "منى حسن إبراهيم")
+                self.assertEqual(vip_dispatched[1]["discharges"][0]["source"], "hmis_pending_discharge")
+
+                # Tick 6: Power BI later drops VIP Mona -> deduplicated, 0 duplicate dispatches!
+                tick6_rows = [r for r in tick2_rows if r[1] != "5002"]
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(tick6_rows),
+                    dispatch_fn=fake_or_dispatch,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t0 + 900_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatched), 2)  # deduplicated!
+            finally:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_or_sightings.update(old_or)
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_inpatient_rooms.update(old_inp)
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._in_memory_or_watcher_sent_at.update(old_sent)
+                bridge._in_memory_vip_cases_text = old_vip
+                bridge._or_watcher_state_loaded = old_loaded
+
     def test_all_three_bridge_copies_are_in_sync(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         main_script = os.path.join(root, "sync_powerbi_relational.py")

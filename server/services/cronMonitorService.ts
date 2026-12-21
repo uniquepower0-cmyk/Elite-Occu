@@ -64,6 +64,8 @@ export interface CronRunRecord {
   skippedCount: number;
   summary: string;
   deliveredChannels?: WhatsAppRecipientChannel[];
+  node?: string;
+  commitSha?: string;
   items?: CronRunItemOutcome[];
   errors?: string[];
 }
@@ -394,6 +396,81 @@ export class CronMonitorHistoryStore {
     return state.lastAutoRunByJob[jobKey] === cairoDateStr;
   }
 
+  /**
+   * Claims today's auto-run slot BEFORE generating images or sending WhatsApp messages.
+   * Eliminates the 15-40s Primary/Mirror or scheduler-retry race window.
+   */
+  public async claimAutoRunForDate(jobKey: CronJobKey, cairoDateStr: string): Promise<boolean> {
+    const current = await this.read(true);
+    if (current.lastAutoRunByJob[jobKey] === cairoDateStr) {
+      return false;
+    }
+
+    const nextPayload: CronMonitorStorePayload = {
+      runs: current.runs,
+      lastAutoRunByJob: {
+        ...current.lastAutoRunByJob,
+        [jobKey]: cairoDateStr,
+      },
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.cache = { payload: nextPayload, fetchedAt: Date.now() };
+
+    if (this.supabase) {
+      try {
+        const { error } = await this.supabase.from('rtdb_nodes').upsert({
+          path: CRON_HISTORY_NODE_PATH,
+          data: nextPayload,
+          updated_at: nextPayload.updatedAt,
+        });
+        if (error) {
+          console.warn('[CronMonitor] Non-fatal claim upsert warning:', error.message || error);
+        }
+      } catch (err: any) {
+        console.warn('[CronMonitor] Non-fatal claim upsert exception:', err?.message || err);
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Releases a previously claimed auto-run slot if the run failed completely with 0 messages sent.
+   */
+  public async releaseAutoRunForDate(jobKey: CronJobKey, cairoDateStr: string): Promise<void> {
+    const current = await this.read(true);
+    if (current.lastAutoRunByJob[jobKey] !== cairoDateStr) {
+      return;
+    }
+
+    const nextAutoMap = { ...current.lastAutoRunByJob };
+    delete nextAutoMap[jobKey];
+
+    const nextPayload: CronMonitorStorePayload = {
+      runs: current.runs,
+      lastAutoRunByJob: nextAutoMap,
+      updatedAt: new Date().toISOString(),
+    };
+
+    this.cache = { payload: nextPayload, fetchedAt: Date.now() };
+
+    if (this.supabase) {
+      try {
+        const { error } = await this.supabase.from('rtdb_nodes').upsert({
+          path: CRON_HISTORY_NODE_PATH,
+          data: nextPayload,
+          updated_at: nextPayload.updatedAt,
+        });
+        if (error) {
+          console.warn('[CronMonitor] Non-fatal release upsert warning:', error.message || error);
+        }
+      } catch (err: any) {
+        console.warn('[CronMonitor] Non-fatal release upsert exception:', err?.message || err);
+      }
+    }
+  }
+
   public async recordRun(
     record: CronRunRecord,
     autoRunDateKey?: string
@@ -404,6 +481,8 @@ export class CronMonitorHistoryStore {
     const compactRecord: CronRunRecord = {
       ...record,
       summary: String(record.summary || '').slice(0, 240),
+      node: record.node ? String(record.node).slice(0, 24) : undefined,
+      commitSha: record.commitSha ? String(record.commitSha).slice(0, 12) : undefined,
       errors: Array.isArray(record.errors) && record.errors.length > 0
         ? record.errors.slice(0, 6).map((e) => String(e).slice(0, 200))
         : undefined,
@@ -424,7 +503,8 @@ export class CronMonitorHistoryStore {
         : undefined,
     };
 
-    const nextRuns = [compactRecord, ...current.runs].slice(0, MAX_CRON_HISTORY_RUNS);
+    const existingWithoutDup = current.runs.filter((r) => r.id !== compactRecord.id);
+    const nextRuns = [compactRecord, ...existingWithoutDup].slice(0, MAX_CRON_HISTORY_RUNS);
     const nextAutoMap = { ...current.lastAutoRunByJob };
     if (autoRunDateKey && (record.status === 'success' || record.status === 'partial')) {
       nextAutoMap[record.jobKey] = autoRunDateKey;
