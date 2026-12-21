@@ -6,6 +6,23 @@ import multer from 'multer';
 import type ExcelJS from 'exceljs';
 import dotenv from 'dotenv';
 import fs from 'fs';
+import crypto from 'crypto';
+import {
+  ALL_HMIS_CATEGORIES,
+  buildDatePickerView,
+  buildEpisodePickerView,
+  buildHmisPdfButtonMarkup,
+  buildPatientPickerView,
+  buildPreviewView,
+  defaultSelectedTypesFromCounts,
+  generateShortId,
+  HmisCrawlerStore,
+  parseHmisDateInput,
+  totalInventoryCount,
+  type HmisCategoryKey,
+  type HmisCrawlerSession,
+  type HmisDateMode,
+} from './server/services/hmisCrawlerService.js';
 import {
   greenApiService,
   greenApiSenderService,
@@ -494,7 +511,8 @@ app.use(express.json({
     if (
       req.originalUrl &&
       (req.originalUrl.startsWith('/api/whatsapp/vip-sync-events') ||
-        req.originalUrl.startsWith('/api/whatsapp/or-transfer-events'))
+        req.originalUrl.startsWith('/api/whatsapp/or-transfer-events') ||
+        req.originalUrl.startsWith('/api/internal/hmis-crawler-callback'))
     ) {
       req.rawBody = buf.toString('utf8');
     }
@@ -21240,7 +21258,336 @@ const telegramBotHandlers: TelegramBotHandlers = {
       replyMarkup: buildPatient360InlineKeyboard(card.primaryName || query, card.isVip, isOwner),
     };
   },
-  onCallbackQuery: async (chatId, data, isOwner) => {
+  onHmisCommand: async (chatId, query, _isOwner) => {
+    const store = new HmisCrawlerStore(supabaseAdmin);
+    if (!supabaseAdmin) {
+      return { replyText: 'Supabase is not configured on this server; HMIS crawler is unavailable.' };
+    }
+    const nowIso = new Date().toISOString();
+    const cleanQuery = (query || '').trim();
+    const session: HmisCrawlerSession = {
+      sessionId: generateShortId('s'),
+      chatId: String(chatId),
+      step: cleanQuery ? 'pick_patient' : 'awaiting_query',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      query: cleanQuery || undefined,
+      selectedTypes: [],
+      dateMode: 'all',
+    };
+    await store.saveSession(session);
+    if (!cleanQuery) {
+      return {
+        replyText: '🔎 Enter the Patient Name (Arabic/English) or MRN to search Cybernetics HMIS:\n(Example: 31550 or احمد محمد)',
+        replyMarkup: {
+          inline_keyboard: [[{ text: '❌ Cancel', callback_data: `cc:hmis_x:${session.sessionId}` }]],
+        },
+      };
+    }
+    let offlineHint = '';
+    try {
+      const hs = await syncSupervisor.getRunnerHealthSummary();
+      const runners = Array.isArray(hs?.runners) ? hs.runners : [];
+      const hasOnline = runners.some((r: any) => {
+        const ts = Date.parse(r?.lastHeartbeatAt || '');
+        return Number.isFinite(ts) && Date.now() - ts < 3 * 60 * 1000;
+      });
+      if (!hasOnline && runners.length > 0) {
+        offlineHint = '\n⚠️ Note: The on-prem Android bridge heartbeat looks stale — your request is queued and will run when it reconnects.';
+      }
+    } catch {
+      // Non-fatal health hint
+    }
+    await store.enqueueJob({
+      action: 'search',
+      sessionId: session.sessionId,
+      chatId: String(chatId),
+      payload: { query: cleanQuery },
+    });
+    return {
+      replyText: `🔎 Searching Cybernetics HMIS on-premises for "${cleanQuery}"...${offlineHint}`,
+    };
+  },
+  onHmisPendingReply: async (chatId, text, _isOwner) => {
+    if (!supabaseAdmin) return null;
+    const store = new HmisCrawlerStore(supabaseAdmin);
+    const active = await store.getActiveChatSession(chatId);
+    if (!active) return null;
+    if (active.step === 'awaiting_query') {
+      const q = String(text || '').trim();
+      if (!q) return null;
+      await store.saveSession({ ...active, step: 'pick_patient', query: q });
+      await store.enqueueJob({
+        action: 'search',
+        sessionId: active.sessionId,
+        chatId: String(chatId),
+        payload: { query: q },
+      });
+      return { replyText: `🔎 Searching Cybernetics HMIS on-premises for "${q}"...` };
+    }
+    if (active.step === 'awaiting_date') {
+      const parsedDate = parseHmisDateInput(text);
+      if (!parsedDate) {
+        return {
+          replyText: 'Invalid date format. Please enter YYYY-MM-DD (e.g. 2026-12-21) or DD/MM/YYYY:',
+          replyMarkup: {
+            inline_keyboard: [[{ text: '⬅️ Back to Preview', callback_data: `cc:hmis_bp:${active.sessionId}` }]],
+          },
+        };
+      }
+      const next: HmisCrawlerSession = {
+        ...active,
+        step: 'preview',
+        dateMode: 'specific',
+        targetDate: parsedDate,
+      };
+      await store.saveSession(next);
+      const episodes = next.episodes || [];
+      const epSlice =
+        next.selectedEpisodeIdx === 'all' || next.selectedEpisodeIdx === undefined
+          ? episodes
+          : episodes[next.selectedEpisodeIdx]
+          ? [episodes[next.selectedEpisodeIdx]]
+          : episodes;
+      await store.enqueueJob({
+        action: 'preview',
+        sessionId: next.sessionId,
+        chatId: String(chatId),
+        payload: {
+          patient: next.selectedPatient,
+          episodes: epSlice,
+          dateMode: next.dateMode,
+          targetDate: next.targetDate,
+        },
+      });
+      return { replyText: `🔍 Rescanning HMIS for date ${parsedDate}...` };
+    }
+    return null;
+  },
+  onCallbackQuery: async (chatId, data, isOwner, context) => {
+    if (data === 'cc:hmis_pdf') {
+      const doc = context?.document;
+      if (!doc?.file_id) {
+        return {
+          replyText: 'Could not find the HTML document attached to this message.',
+          callbackToast: 'Missing file',
+        };
+      }
+      try {
+        const downloaded = await telegramBotService.downloadTelegramFile(doc.file_id);
+        const htmlContent = downloaded.buffer.toString('utf8');
+        const originalName = doc.file_name || 'hmis_document.html';
+        const pdfName = originalName.replace(/\.html?$/i, '') + '.pdf';
+        const secret = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '').trim();
+        const rawBody = JSON.stringify({ html: htmlContent, fileName: pdfName });
+        const tsSec = Math.floor(Date.now() / 1000);
+        const sig = crypto
+          .createHmac('sha256', secret)
+          .update(`${tsSec}.${rawBody}`)
+          .digest('hex');
+
+        const baseUrl = (
+          process.env.APP_URL ||
+          (process.env.VERCEL_PROJECT_PRODUCTION_URL
+            ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+            : process.env.VERCEL_URL
+            ? `https://${process.env.VERCEL_URL}`
+            : 'https://elite-occu.vercel.app')
+        ).replace(/\/+$/, '');
+
+        const pdfResp = await fetch(`${baseUrl}/api/render-pdf`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-VIP-Alert-Timestamp': String(tsSec),
+            'X-VIP-Alert-Signature': sig,
+          },
+          body: rawBody,
+        });
+        if (!pdfResp.ok) {
+          const errText = await pdfResp.text().catch(() => '');
+          throw new Error(`PDF renderer HTTP ${pdfResp.status}: ${errText.slice(0, 180)}`);
+        }
+        const pdfBuf = Buffer.from(await pdfResp.arrayBuffer());
+        await telegramBotService.sendDocument({
+          chatId,
+          fileBuffer: pdfBuf,
+          fileName: pdfName,
+          caption: `📄 A4 PDF — ${pdfName}`,
+          mimeType: 'application/pdf',
+          replyToMessageId: context?.messageId,
+        });
+        return { callbackToast: 'PDF ready!' };
+      } catch (err: any) {
+        return {
+          replyText: `⚠️ Could not convert to PDF right now (${err?.message || 'renderer error'}). You can still open the .html file above in any browser and use Print → Save as PDF.`,
+          callbackToast: 'PDF failed',
+        };
+      }
+    }
+    if (data.startsWith('cc:hmis_')) {
+      if (!supabaseAdmin) {
+        return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
+      }
+      const store = new HmisCrawlerStore(supabaseAdmin);
+      const parts = data.split(':'); // ['cc', 'hmis_<op>', sessionId, arg?]
+      const op = parts[1];
+      const sid = parts[2] || '';
+      const arg = parts.slice(3).join(':');
+      const session = sid ? await store.getSession(sid) : null;
+      if (!session) {
+        return {
+          replyText: 'This HMIS session expired. Send /hmis <name or MRN> to start a new search.',
+          callbackToast: 'Session expired',
+        };
+      }
+      if (op === 'hmis_x') {
+        await store.deleteSession(sid);
+        return { replyText: 'HMIS search cancelled.', callbackToast: 'Cancelled' };
+      }
+      if (op === 'hmis_p') {
+        const idx = Number(arg);
+        const patient = session.patients?.[idx];
+        if (!patient) return { replyText: 'Patient selection not found.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, selectedPatient: patient, step: 'pick_episode' });
+        await store.enqueueJob({
+          action: 'episodes',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { patient },
+        });
+        return {
+          replyText: `Loading episodes for ${patient.name} (MRN: ${patient.mrn})...`,
+          callbackToast: 'Loading episodes',
+        };
+      }
+      if (op === 'hmis_ep') {
+        const next = await store.saveSession({ ...session, step: 'pick_episode' });
+        const view = buildEpisodePickerView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Episodes' };
+      }
+      if (op === 'hmis_e') {
+        const episodes = session.episodes || [];
+        const selIdx: 'all' | number = arg === 'all' ? 'all' : Number(arg);
+        const epSlice = selIdx === 'all' ? episodes : episodes[selIdx] ? [episodes[selIdx]] : episodes;
+        await store.saveSession({ ...session, selectedEpisodeIdx: selIdx, step: 'preview' });
+        await store.enqueueJob({
+          action: 'preview',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            patient: session.selectedPatient,
+            episodes: epSlice,
+            dateMode: session.dateMode || 'all',
+            targetDate: session.targetDate || null,
+          },
+        });
+        return {
+          replyText: `🔍 Scanning available HMIS documents for ${session.selectedPatient?.name || 'patient'}...`,
+          callbackToast: 'Scanning...',
+        };
+      }
+      if (op === 'hmis_t') {
+        const key = arg as HmisCategoryKey;
+        if (ALL_HMIS_CATEGORIES.includes(key)) {
+          const exists = session.selectedTypes.includes(key);
+          const nextTypes = exists
+            ? session.selectedTypes.filter((k) => k !== key)
+            : [...session.selectedTypes, key];
+          const updated = await store.saveSession({ ...session, selectedTypes: nextTypes });
+          const view = buildPreviewView(updated);
+          return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: exists ? 'Removed' : 'Selected' };
+        }
+      }
+      if (op === 'hmis_dm') {
+        const view = buildDatePickerView(session);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Date filter' };
+      }
+      if (op === 'hmis_bp') {
+        const updated = await store.saveSession({ ...session, step: 'preview' });
+        const view = buildPreviewView(updated);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Preview' };
+      }
+      if (op === 'hmis_d') {
+        const mode = arg as HmisDateMode;
+        if (mode === 'specific') {
+          await store.saveSession({ ...session, step: 'awaiting_date' });
+          return {
+            replyText: '✏️ Reply with the target date (YYYY-MM-DD, e.g. 2026-12-21, or DD/MM/YYYY):',
+            replyMarkup: {
+              inline_keyboard: [[{ text: '⬅️ Back to Preview', callback_data: `cc:hmis_bp:${sid}` }]],
+            },
+            callbackToast: 'Enter date',
+          };
+        }
+        const updated = await store.saveSession({
+          ...session,
+          step: 'preview',
+          dateMode: mode === 'today' || mode === 'last_7d' ? mode : 'all',
+          targetDate: undefined,
+        });
+        const episodes = updated.episodes || [];
+        const epSlice =
+          updated.selectedEpisodeIdx === 'all' || updated.selectedEpisodeIdx === undefined
+            ? episodes
+            : episodes[updated.selectedEpisodeIdx]
+            ? [episodes[updated.selectedEpisodeIdx]]
+            : episodes;
+        await store.enqueueJob({
+          action: 'preview',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            patient: updated.selectedPatient,
+            episodes: epSlice,
+            dateMode: updated.dateMode,
+            targetDate: null,
+          },
+        });
+        return { replyText: `🔍 Rescanning HMIS with date filter: ${mode}...`, callbackToast: 'Rescanning...' };
+      }
+      if (op === 'hmis_fa' || op === 'hmis_go') {
+        const counts = session.inventoryCounts || {
+          radiology: 0,
+          lab: 0,
+          medical_reports: 0,
+          invoice_inpatient: 0,
+          invoice_er: 0,
+        };
+        const chosenTypes =
+          op === 'hmis_fa' ? defaultSelectedTypesFromCounts(counts) : session.selectedTypes;
+        if (chosenTypes.length === 0) {
+          return {
+            replyText: 'Please select at least one document category before fetching.',
+            callbackToast: 'Select a category',
+          };
+        }
+        const episodes = session.episodes || [];
+        const epSlice =
+          session.selectedEpisodeIdx === 'all' || session.selectedEpisodeIdx === undefined
+            ? episodes
+            : episodes[session.selectedEpisodeIdx]
+            ? [episodes[session.selectedEpisodeIdx]]
+            : episodes;
+        await store.saveSession({ ...session, selectedTypes: chosenTypes, step: 'fetching' });
+        await store.enqueueJob({
+          action: 'fetch',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            patient: session.selectedPatient,
+            episodes: epSlice,
+            selectedTypes: chosenTypes,
+            dateMode: session.dateMode || 'all',
+            targetDate: session.targetDate || null,
+          },
+        });
+        return {
+          replyText: `⏳ Fetching ${chosenTypes.length} category file(s) from HMIS on-premises for ${session.selectedPatient?.name || 'patient'}...\nFiles will arrive here shortly as combined A4 HTML documents.`,
+          callbackToast: 'Fetch started',
+        };
+      }
+    }
     if (data === 'cc:cancel') {
       return { replyText: 'Cancelled.', callbackToast: 'Cancelled' };
     }
@@ -21959,6 +22306,224 @@ const handleSetupTelegramWebhook = async (req: express.Request, res: express.Res
     });
   }
 };
+
+// HMAC-signed internal callback from the on-premises Android HMIS Patient Crawler bridge
+app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
+  try {
+    const signingSecret = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '').trim();
+    const rawBody = typeof req.rawBody === 'string' ? req.rawBody : JSON.stringify(req.body || {});
+    const auth = verifyVipSyncEventRequest({
+      rawBody,
+      timestampHeader: req.header('x-vip-alert-timestamp'),
+      signatureHeader: req.header('x-vip-alert-signature'),
+      secret: signingSecret,
+    });
+    if (!auth.ok) {
+      return res.status(401).json({ success: false, error: auth.error || 'Unauthorized' });
+    }
+
+    const body = req.body || {};
+    const event = String(body.event || '').trim();
+    const sessionId = String(body.sessionId || '').trim();
+    const chatId = String(body.chatId || '').trim();
+    if (!event || !chatId) {
+      return res.status(400).json({ success: false, error: 'Missing event or chatId.' });
+    }
+
+    const store = new HmisCrawlerStore(supabaseAdmin);
+    const session = sessionId ? await store.getSession(sessionId) : null;
+
+    if (event === 'search_results') {
+      const patients = Array.isArray(body.patients) ? body.patients : [];
+      if (patients.length === 0) {
+        if (session) await store.deleteSession(sessionId);
+        await telegramBotService.sendMessage(
+          chatId,
+          `No patients found in HMIS matching "${body.query || session?.query || ''}".\nTry a shorter Arabic/English name or exact MRN.`
+        );
+        return res.json({ success: true, event });
+      }
+
+      if (patients.length === 1) {
+        const onlyPatient = patients[0];
+        const episodes = Array.isArray(body.episodes) ? body.episodes : [];
+        if (episodes.length === 1 && body.inventoryCounts) {
+          const counts = body.inventoryCounts;
+          const next: HmisCrawlerSession = {
+            ...(session || {
+              sessionId,
+              chatId,
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              dateMode: 'all',
+            }),
+            step: 'preview',
+            patients,
+            selectedPatient: onlyPatient,
+            episodes,
+            selectedEpisodeIdx: 'all',
+            inventoryCounts: counts,
+            inventoryDateRange: body.dateRange || {},
+            selectedTypes: defaultSelectedTypesFromCounts(counts),
+          };
+          await store.saveSession(next);
+          const view = buildPreviewView(next);
+          await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+          return res.json({ success: true, event, autoStep: 'preview' });
+        }
+
+        const next: HmisCrawlerSession = {
+          ...(session || {
+            sessionId,
+            chatId,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            dateMode: 'all',
+          }),
+          step: 'pick_episode',
+          patients,
+          selectedPatient: onlyPatient,
+          episodes,
+          selectedTypes: [],
+        };
+        await store.saveSession(next);
+        if (episodes.length === 0) {
+          await telegramBotService.sendMessage(
+            chatId,
+            `Found ${onlyPatient.name} (MRN: ${onlyPatient.mrn}), but no episodes/visits were recorded in HMIS.`
+          );
+          await store.deleteSession(sessionId);
+          return res.json({ success: true, event, episodes: 0 });
+        }
+        const view = buildEpisodePickerView(next);
+        await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+        return res.json({ success: true, event, autoStep: 'pick_episode' });
+      }
+
+      const next: HmisCrawlerSession = {
+        ...(session || {
+          sessionId,
+          chatId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          dateMode: 'all',
+        }),
+        step: 'pick_patient',
+        patients,
+        query: body.query || session?.query,
+        selectedTypes: [],
+      };
+      await store.saveSession(next);
+      const view = buildPatientPickerView(next);
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'episodes_loaded') {
+      const episodes = Array.isArray(body.episodes) ? body.episodes : [];
+      if (episodes.length === 0) {
+        await telegramBotService.sendMessage(
+          chatId,
+          `No episodes/visits found in HMIS for ${session?.selectedPatient?.name || 'this patient'}.`
+        );
+        if (session) await store.deleteSession(sessionId);
+        return res.json({ success: true, event, episodes: 0 });
+      }
+      if (episodes.length === 1 && body.inventoryCounts && session) {
+        const counts = body.inventoryCounts;
+        const next: HmisCrawlerSession = {
+          ...session,
+          step: 'preview',
+          episodes,
+          selectedEpisodeIdx: 'all',
+          inventoryCounts: counts,
+          inventoryDateRange: body.dateRange || {},
+          selectedTypes: defaultSelectedTypesFromCounts(counts),
+        };
+        await store.saveSession(next);
+        const view = buildPreviewView(next);
+        await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+        return res.json({ success: true, event, autoStep: 'preview' });
+      }
+      if (session) {
+        const next: HmisCrawlerSession = { ...session, step: 'pick_episode', episodes };
+        await store.saveSession(next);
+        const view = buildEpisodePickerView(next);
+        await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      }
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'preview_ready') {
+      const counts = body.inventoryCounts || {
+        radiology: 0,
+        lab: 0,
+        medical_reports: 0,
+        invoice_inpatient: 0,
+        invoice_er: 0,
+      };
+      if (session) {
+        const next: HmisCrawlerSession = {
+          ...session,
+          step: 'preview',
+          inventoryCounts: counts,
+          inventoryDateRange: body.dateRange || {},
+          selectedTypes: defaultSelectedTypesFromCounts(counts),
+        };
+        await store.saveSession(next);
+        const view = buildPreviewView(next);
+        await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      }
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'document') {
+      const fileName = String(body.fileName || 'hmis_report.html').trim();
+      const htmlContent = String(body.htmlContent || '');
+      const caption = String(body.caption || fileName).slice(0, 950);
+      if (!htmlContent) {
+        return res.status(400).json({ success: false, error: 'Missing htmlContent.' });
+      }
+      const htmlBuf = Buffer.from(htmlContent, 'utf8');
+      await telegramBotService.sendDocument({
+        chatId,
+        fileBuffer: htmlBuf,
+        fileName,
+        caption,
+        mimeType: 'text/html',
+        replyMarkup: buildHmisPdfButtonMarkup(),
+      });
+      return res.json({ success: true, event, fileName });
+    }
+
+    if (event === 'complete') {
+      const c = body.counts || {};
+      const lines = [
+        `✅ HMIS Crawl Complete — ${body.patientName || session?.selectedPatient?.name || 'Patient'} (MRN: ${body.mrn || session?.selectedPatient?.mrn || 'N/A'})`,
+        `• Delivered ${body.filesSent || 0} combined A4 HTML file(s)`,
+        `• Items included: Rad ${c.radiology || 0} · Lab ${c.lab || 0} · Med Rep ${c.medical_reports || 0} · IP Inv ${c.invoice_inpatient || 0} · ER Inv ${c.invoice_er || 0}`,
+        'Tap "📄 Convert to PDF" below any file if you need an A4 PDF.',
+      ];
+      await telegramBotService.sendMessage(chatId, lines.join('\n'));
+      if (session) await store.deleteSession(sessionId);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'error') {
+      await telegramBotService.sendMessage(
+        chatId,
+        `⚠️ HMIS Crawler error: ${body.message || 'Unknown on-premises error.'}`
+      );
+      if (session && body.fatal !== false) await store.deleteSession(sessionId);
+      return res.json({ success: true, event });
+    }
+
+    return res.status(400).json({ success: false, error: `Unsupported event: ${event}` });
+  } catch (err: any) {
+    console.error('[HMIS Crawler Callback] Error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Callback processing failed' });
+  }
+});
 
 app.get('/api/telegram/setup-webhook', handleSetupTelegramWebhook);
 app.post('/api/telegram/setup-webhook', handleSetupTelegramWebhook);

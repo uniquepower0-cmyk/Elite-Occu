@@ -1,0 +1,183 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  buildDatePickerView,
+  buildEpisodePickerView,
+  buildHmisPdfButtonMarkup,
+  buildPatientPickerView,
+  buildPreviewView,
+  defaultSelectedTypesFromCounts,
+  extractHmisCommandQuery,
+  HMIS_PDF_CALLBACK_DATA,
+  normalizeHmisDigits,
+  parseHmisDateInput,
+  pruneHmisJobs,
+  totalInventoryCount,
+  type HmisCrawlerSession,
+} from './services/hmisCrawlerService';
+import { TelegramBotService, type TelegramUpdate } from './services/telegramBotService';
+
+describe('hmisCrawlerService helpers', () => {
+  it('parses /hmis command queries and normalizes Arabic-Indic digits & dates', () => {
+    expect(extractHmisCommandQuery('/hmis')).toBe('');
+    expect(extractHmisCommandQuery('/hmis 31550')).toBe('31550');
+    expect(extractHmisCommandQuery('/hmis@EliteBot احمد محمد')).toBe('احمد محمد');
+    expect(extractHmisCommandQuery('/summary')).toBeNull();
+
+    expect(normalizeHmisDigits('٣١٥٥٠')).toBe('31550');
+    expect(parseHmisDateInput('2026-12-21')).toBe('2026-12-21');
+    expect(parseHmisDateInput('21/12/2026')).toBe('2026-12-21');
+    expect(parseHmisDateInput('٢١/١٢/٢٠٢٦')).toBe('2026-12-21');
+    expect(parseHmisDateInput('not-a-date')).toBeNull();
+  });
+
+  it('builds preview-first keyboards with counts and category defaults', () => {
+    const counts = {
+      radiology: 2,
+      lab: 5,
+      medical_reports: 1,
+      invoice_inpatient: 1,
+      invoice_er: 0,
+    };
+    expect(totalInventoryCount(counts)).toBe(9);
+    expect(defaultSelectedTypesFromCounts(counts)).toEqual([
+      'radiology',
+      'lab',
+      'medical_reports',
+      'invoice_inpatient',
+    ]);
+
+    const session: HmisCrawlerSession = {
+      sessionId: 's_1234',
+      chatId: '999',
+      step: 'preview',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      selectedPatient: { patientGuid: 'p1', name: 'Ahmed Ali', mrn: '0000031550' },
+      episodes: [
+        { visitGuid: 'v1', conditionGuid: 'c1', date: '2026-12-20', type: 'Inpatient', clinic: 'ICU' },
+      ],
+      selectedEpisodeIdx: 'all',
+      inventoryCounts: counts,
+      inventoryDateRange: { from: '2026-12-20', to: '2026-12-21' },
+      selectedTypes: ['radiology', 'lab'],
+      dateMode: 'all',
+    };
+
+    const preview = buildPreviewView(session);
+    expect(preview.text).toContain('Rad 2');
+    expect(preview.text).toContain('Lab 5');
+    expect(preview.text).toContain('IP Inv 1');
+    const flatCallbacks = preview.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(flatCallbacks).toContain('cc:hmis_fa:s_1234');
+    expect(flatCallbacks).toContain('cc:hmis_t:s_1234:radiology');
+    expect(flatCallbacks).toContain('cc:hmis_dm:s_1234');
+    expect(flatCallbacks).toContain('cc:hmis_go:s_1234');
+
+    const dateView = buildDatePickerView(session);
+    expect(dateView.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data)).toContain(
+      'cc:hmis_d:s_1234:last_7d'
+    );
+
+    const patientView = buildPatientPickerView({
+      ...session,
+      query: 'Ahmed',
+      patients: [{ patientGuid: 'p1', name: 'Ahmed Ali', mrn: '0000031550' }],
+    });
+    expect(patientView.replyMarkup.inline_keyboard[0][0].callback_data).toBe('cc:hmis_p:s_1234:0');
+
+    const epView = buildEpisodePickerView(session);
+    expect(epView.replyMarkup.inline_keyboard[0][0].callback_data).toBe('cc:hmis_e:s_1234:all');
+    expect(buildHmisPdfButtonMarkup().inline_keyboard[0][0].callback_data).toBe(HMIS_PDF_CALLBACK_DATA);
+  });
+
+  it('prunes expired jobs from queue', () => {
+    const now = Date.now();
+    const kept = pruneHmisJobs(
+      [
+        { jobId: 'old', action: 'search', sessionId: 's1', chatId: '1', createdAt: new Date(now - 20 * 60_000).toISOString(), payload: {} },
+        { jobId: 'new', action: 'search', sessionId: 's2', chatId: '1', createdAt: new Date(now - 60_000).toISOString(), payload: {} },
+      ],
+      now
+    );
+    expect(kept.map((j) => j.jobId)).toEqual(['new']);
+  });
+});
+
+describe('TelegramBotService /hmis and document callback context', () => {
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+
+  beforeEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_TOKEN';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: 1 } }),
+      })
+    );
+  });
+
+  afterEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    vi.unstubAllGlobals();
+  });
+
+  it('routes /hmis before AI router and passes document file_id on callback', async () => {
+    const bot = new TelegramBotService();
+    const onHmisCommand = vi.fn().mockResolvedValue({ replyText: 'Searching HMIS...' });
+    const onCallbackQuery = vi.fn().mockResolvedValue({ callbackToast: 'PDF ready!' });
+    const onNaturalLanguage = vi.fn();
+
+    const baseHandlers = {
+      onRefined: vi.fn(),
+      onDuty: vi.fn(),
+      onWhatsapp: vi.fn(),
+      onImage: vi.fn(),
+      onHmisCommand,
+      onCallbackQuery,
+      onNaturalLanguage,
+    };
+
+    const cmdUpdate: TelegramUpdate = {
+      update_id: 1,
+      message: {
+        message_id: 10,
+        chat: { id: 42, type: 'private' },
+        text: '/hmis 31550',
+      },
+    };
+    const res1 = await bot.handleUpdate(cmdUpdate, baseHandlers);
+    expect(res1).toEqual({ handled: true, command: 'hmis' });
+    expect(onHmisCommand).toHaveBeenCalledWith(42, '31550', true);
+    expect(onNaturalLanguage).not.toHaveBeenCalled();
+
+    const cbUpdate: TelegramUpdate = {
+      update_id: 2,
+      callback_query: {
+        id: 'cq-1',
+        from: { id: 42 },
+        data: HMIS_PDF_CALLBACK_DATA,
+        message: {
+          message_id: 11,
+          chat: { id: 42, type: 'private' },
+          document: { file_id: 'DOC_FILE_123', file_name: 'Lab_Orders_Ahmed_31550.html', mime_type: 'text/html' },
+        },
+      },
+    };
+    const res2 = await bot.handleUpdate(cbUpdate, baseHandlers);
+    expect(res2.handled).toBe(true);
+    expect(onCallbackQuery).toHaveBeenCalledWith(
+      42,
+      HMIS_PDF_CALLBACK_DATA,
+      true,
+      expect.objectContaining({
+        messageId: 11,
+        document: expect.objectContaining({
+          file_id: 'DOC_FILE_123',
+          file_name: 'Lab_Orders_Ahmed_31550.html',
+        }),
+      })
+    );
+  });
+});

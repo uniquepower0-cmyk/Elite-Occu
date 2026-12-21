@@ -61,8 +61,24 @@ export interface TelegramUpdate {
         id: number;
         type?: string;
       };
+      document?: {
+        file_id: string;
+        file_name?: string;
+        mime_type?: string;
+        file_size?: number;
+      };
     };
     data?: string;
+  };
+}
+
+export interface TelegramCallbackContext {
+  messageId?: number;
+  document?: {
+    file_id: string;
+    file_name?: string;
+    mime_type?: string;
+    file_size?: number;
   };
 }
 
@@ -83,6 +99,8 @@ export interface TelegramRichReply {
     buffer: Buffer;
     fileName: string;
     caption?: string;
+    mimeType?: string;
+    replyMarkup?: TelegramReplyMarkup;
   }>;
   callbackToast?: string;
 }
@@ -108,6 +126,8 @@ export interface TelegramNaturalLanguageResult {
     buffer: Buffer;
     fileName: string;
     caption?: string;
+    mimeType?: string;
+    replyMarkup?: TelegramReplyMarkup;
   }>;
 }
 
@@ -133,6 +153,17 @@ export interface TelegramBotHandlers {
   onCallbackQuery?: (
     chatId: number | string,
     data: string,
+    isOwner: boolean,
+    context?: TelegramCallbackContext
+  ) => Promise<TelegramRichReply | null>;
+  onHmisCommand?: (
+    chatId: number | string,
+    query: string,
+    isOwner: boolean
+  ) => Promise<TelegramRichReply | null>;
+  onHmisPendingReply?: (
+    chatId: number | string,
+    text: string,
     isOwner: boolean
   ) => Promise<TelegramRichReply | null>;
   onMultimodal?: (
@@ -153,6 +184,7 @@ export interface SendDocumentOptions {
   caption?: string;
   replyToMessageId?: number;
   mimeType?: string;
+  replyMarkup?: TelegramReplyMarkup;
 }
 
 export interface SendPhotoOptions {
@@ -273,6 +305,7 @@ export class TelegramBotService {
         { command: 'vips', description: 'Active Admitted VIP Cases' },
         { command: 'vacant', description: 'Vacant Rooms by Category & Floor' },
         { command: 'handover', description: 'Duty Manager Shift Handover Brief' },
+        { command: 'hmis', description: 'Crawl Patient HMIS Docs (Rad, Lab, Invoices, Reports)' },
         { command: 'reports', description: 'One-Tap Excel Reports Menu' },
         { command: 'admin', description: 'Owner Admin & Sync Bridge Controls' },
         { command: 'myid', description: 'Show your Telegram Chat ID' },
@@ -353,6 +386,9 @@ export class TelegramBotService {
         'reply_parameters',
         JSON.stringify({ message_id: options.replyToMessageId })
       );
+    }
+    if (options.replyMarkup) {
+      formData.append('reply_markup', JSON.stringify(options.replyMarkup));
     }
     if (options.replyMarkup) {
       formData.append('reply_markup', JSON.stringify(options.replyMarkup));
@@ -442,6 +478,8 @@ export class TelegramBotService {
           fileBuffer: doc.buffer,
           fileName: doc.fileName,
           caption: doc.caption,
+          mimeType: doc.mimeType,
+          replyMarkup: doc.replyMarkup,
           replyToMessageId,
         });
       }
@@ -506,6 +544,9 @@ export class TelegramBotService {
         JSON.stringify({ message_id: options.replyToMessageId })
       );
     }
+    if (options.replyMarkup) {
+      formData.append('reply_markup', JSON.stringify(options.replyMarkup));
+    }
 
     const response = await fetch(url, {
       method: 'POST',
@@ -548,7 +589,12 @@ export class TelegramBotService {
       const isOwner = !ownerRestricted || isTelegramOwner(chatId);
       try {
         if (handlers.onCallbackQuery) {
-          const reply = await handlers.onCallbackQuery(chatId, data, isOwner);
+          const reply = cq.message?.document
+            ? await handlers.onCallbackQuery(chatId, data, isOwner, {
+                messageId: cq.message?.message_id,
+                document: cq.message.document,
+              })
+            : await handlers.onCallbackQuery(chatId, data, isOwner);
           await this.answerCallbackQuery(cq.id, reply?.callbackToast);
           if (reply) {
             await this.deliverRichReply(chatId, reply);
@@ -623,7 +669,29 @@ export class TelegramBotService {
     const userLang = detectUserLanguage(rawText);
 
     try {
-      // 3. Zero-token Command Center Menu Buttons & /myid
+      // 3. Zero-token /hmis Patient Crawler command & pending prompt replies
+      const hmisMatch = /^\/hmis(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?$/i.exec(rawText);
+      if (hmisMatch && handlers.onHmisCommand) {
+        await this.sendChatAction(chatId, 'typing');
+        const hmisQuery = (hmisMatch[1] || '').trim();
+        const hmisReply = await handlers.onHmisCommand(chatId, hmisQuery, isOwner);
+        if (hmisReply) {
+          await this.deliverRichReply(chatId, hmisReply, messageId);
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'hmis:command', durationMs: Date.now() - startedAt }));
+          return { handled: true, command: 'hmis' };
+        }
+      }
+
+      if (!rawText.startsWith('/') && handlers.onHmisPendingReply) {
+        const pendingReply = await handlers.onHmisPendingReply(chatId, rawText, isOwner);
+        if (pendingReply) {
+          await this.deliverRichReply(chatId, pendingReply, messageId);
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'hmis:pending_reply', durationMs: Date.now() - startedAt }));
+          return { handled: true, command: 'hmis_reply' };
+        }
+      }
+
+      // 3b. Zero-token Command Center Menu Buttons & /myid
       const menuAction = matchZeroTokenMenuAction(rawText);
       if (menuAction === 'myid') {
         const roleLabel = ownerRestricted

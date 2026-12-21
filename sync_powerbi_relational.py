@@ -23,13 +23,17 @@ import time
 import uuid
 import json
 import hmac
+import gzip
+import html as html_lib
 import hashlib
 import signal
 import logging
+import threading
 import datetime
 import zoneinfo
 import platform
 import socket
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Final, Optional
@@ -8104,6 +8108,1107 @@ def maybe_run_scheduled_elite_comply_slot(now_cairo: Optional[datetime.datetime]
     return ok
 
 
+# ===========================================================================
+# ON-PREMISES HMIS PATIENT CRAWLER (TELEGRAM OTA — PREVIEW-FIRST & COMBINED)
+# ===========================================================================
+
+HMIS_CRAWLER_QUEUE_PATH: Final[str] = "settings/hmis_crawler_queue"
+HMIS_CRAWLER_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_POLL_SEC", "5.0"))
+HMIS_DEFAULT_PHYS_ID: Final[str] = "5cf2c183-c610-4f46-ad75-6416522b5bb4"
+HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
+    "medicalreport",
+    "ermedicalreport",
+    "medicalreporthandover",
+    "dischargesummary",
+    "dischargecard",
+}
+_HMIS_ARABIC_INDIC_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+_hmis_cached_token: str = ""
+_hmis_cached_logo_uri: Optional[str] = None
+_hmis_last_queue_updated_at: str = ""
+_hmis_processed_job_ids: set[str] = set()
+_hmis_worker_started: bool = False
+_hmis_lock = threading.Lock()
+
+
+def hmis_normalize_digits(text: Any) -> str:
+    return str(text or "").translate(_HMIS_ARABIC_INDIC_TRANS).strip()
+
+
+def hmis_normalize_mrn_core(mrn: Any) -> str:
+    s = hmis_normalize_digits(mrn)
+    if not s.isdigit():
+        return s.lower()
+    return s.lstrip("0") or "0"
+
+
+def hmis_sanitize_filename(text: str, max_len: int = 60) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(text or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._")
+    return (cleaned[:max_len] or "Document").replace(" ", "_")
+
+
+def hmis_format_dt(dt_str: Any) -> str:
+    s = str(dt_str or "").strip()
+    return s.replace("T", " ").split(".")[0] if s else ""
+
+
+def hmis_format_money(val: Any) -> str:
+    try:
+        return f"{float(val or 0):,.2f}"
+    except (TypeError, ValueError):
+        return "0.00"
+
+
+def hmis_extract_iso_date(dt_str: Any) -> str:
+    s = str(dt_str or "").strip()
+    m = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+    if m:
+        return m.group(1)
+    m2 = re.search(r"(\d{2})[/-](\d{2})[/-](\d{4})", s)
+    if m2:
+        return f"{m2.group(3)}-{m2.group(2)}-{m2.group(1)}"
+    return ""
+
+
+def hmis_resolve_date_bounds(
+    date_mode: str,
+    target_date: Optional[str] = None,
+    today_date: Optional[datetime.date] = None,
+) -> tuple[str, str]:
+    """Returns inclusive (from_iso, to_iso) bounds for HMIS queries & client-side filtering."""
+    mode = str(date_mode or "all").strip().lower()
+    today = today_date or get_cairo_now().date()
+    if mode == "today":
+        iso = today.strftime("%Y-%m-%d")
+        return iso, iso
+    if mode == "last_7d":
+        start = (today - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
+        return start, today.strftime("%Y-%m-%d")
+    if mode == "specific" and target_date:
+        day = hmis_extract_iso_date(target_date)
+        if day:
+            return day, day
+    return "2018-01-01", "2035-01-01"
+
+
+def hmis_matches_date_filter(
+    item_dt: Any,
+    date_mode: str,
+    target_date: Optional[str] = None,
+    today_date: Optional[datetime.date] = None,
+) -> bool:
+    mode = str(date_mode or "all").strip().lower()
+    if mode == "all":
+        return True
+    item_day = hmis_extract_iso_date(item_dt)
+    if not item_day:
+        return False
+    d_from, d_to = hmis_resolve_date_bounds(mode, target_date, today_date=today_date)
+    return d_from <= item_day <= d_to
+
+
+def _hmis_get_token(force_refresh: bool = False) -> str:
+    global _hmis_cached_token
+    if _hmis_cached_token and not force_refresh:
+        return _hmis_cached_token
+    if not HMIS_USER or not HMIS_PASS:
+        raise RuntimeError("Missing ELITE_USER / ELITE_PASS in bridge .env")
+    res = requests.post(
+        f"{HMIS_BASE_URL}/Elite/api/Token",
+        data={"grant_type": "password", "username": HMIS_USER, "password": HMIS_PASS},
+        timeout=20,
+    )
+    res.raise_for_status()
+    tok = str((res.json() or {}).get("access_token") or "").strip()
+    if not tok:
+        raise RuntimeError("HMIS /Elite/api/Token returned no access_token")
+    _hmis_cached_token = tok
+    return tok
+
+
+def _hmis_get_json(rel_path: str, params: Optional[dict[str, Any]] = None, timeout: int = 45) -> Any:
+    url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
+    tok = _hmis_get_token(force_refresh=False)
+    res = requests.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    if res.status_code == 401:
+        tok = _hmis_get_token(force_refresh=True)
+        res = requests.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    res.raise_for_status()
+    return res.json()
+
+
+def _hmis_post_json(rel_path: str, payload: dict[str, Any], timeout: int = 30) -> Any:
+    url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
+    tok = _hmis_get_token(force_refresh=False)
+    res = requests.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    if res.status_code == 401:
+        tok = _hmis_get_token(force_refresh=True)
+        res = requests.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    res.raise_for_status()
+    return res.json()
+
+
+def _hmis_fetch_logo_data_uri() -> str:
+    global _hmis_cached_logo_uri
+    if _hmis_cached_logo_uri is not None:
+        return _hmis_cached_logo_uri
+    try:
+        res = requests.get(
+            f"{HMIS_BASE_URL}/MedicalModuleFinal/App_Client/Components/A0_SheetHeader/A0_SheetHeader.html",
+            timeout=15,
+        )
+        res.raise_for_status()
+        m = re.search(r"(data:image/png;base64,[A-Za-z0-9+/=]+)", res.text)
+        _hmis_cached_logo_uri = m.group(1) if m else ""
+    except Exception:
+        _hmis_cached_logo_uri = ""
+    return _hmis_cached_logo_uri
+
+
+def hmis_search_patients(query: str) -> list[dict[str, Any]]:
+    raw = hmis_normalize_digits(query)
+    if not raw:
+        return []
+    is_numeric = raw.isdigit()
+    core = (raw.lstrip("0") or "0") if is_numeric else ""
+    candidates: list[str] = []
+    if is_numeric:
+        for c in (core.zfill(10), raw, core):
+            if c and c not in candidates:
+                candidates.append(c)
+    else:
+        candidates.append(raw)
+
+    seen_guids: set[str] = set()
+    results: list[dict[str, Any]] = []
+    for cand in candidates:
+        rows = _hmis_post_json(
+            "MedicalModuleFinal/api/PatientList/GetAllPatientsBy",
+            {
+                "Search": cand.strip(),
+                "Type": "All",
+                "PhysID": HMIS_DEFAULT_PHYS_ID,
+                "pageIndex": 1,
+                "From": "2018-01-01",
+                "To": "2035-01-01",
+                "AdmissionType": "",
+                "Status": "",
+            },
+            timeout=30,
+        )
+        if isinstance(rows, list):
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                pg = str(r.get("PatientGUID") or "").strip()
+                if pg and pg not in seen_guids:
+                    seen_guids.add(pg)
+                    results.append(r)
+        if is_numeric and any(
+            hmis_normalize_mrn_core(r.get("PatientBarcode") or r.get("PatientID")) == core
+            for r in results
+        ):
+            break
+
+    if is_numeric and results:
+        exact = [
+            r for r in results
+            if hmis_normalize_mrn_core(r.get("PatientBarcode") or r.get("PatientID")) == core
+        ]
+        if exact:
+            return exact
+    return results
+
+
+def _hmis_compact_patient(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "patientGuid": str(row.get("PatientGUID") or "").strip(),
+        "name": str(row.get("ArabicFullName") or row.get("EnglishFullName") or "Unknown").strip(),
+        "mrn": str(row.get("PatientBarcode") or row.get("PatientID") or "").strip(),
+        "age": str(row.get("PatientAgeDBComputed") or "").strip(),
+        "gender": str(row.get("GenderGUID") or row.get("FLGenderName") or "").strip(),
+    }
+
+
+def hmis_get_patient_episodes(patient_guid: str) -> list[dict[str, Any]]:
+    conds = _hmis_get_json(
+        "MedicalModuleFinal/api/PhysicianPortal/GetConditionsFor",
+        params={"patientGUID": patient_guid},
+        timeout=45,
+    )
+    if not isinstance(conds, list):
+        return []
+    conds.sort(key=lambda c: str(c.get("CreatedAtDate") or c.get("CreationDatetime") or ""), reverse=True)
+    return conds
+
+
+def _hmis_compact_episode(ep: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "visitGuid": str(ep.get("VisitGUID") or ep.get("PatientAdmissionGUID") or "").strip(),
+        "conditionGuid": str(ep.get("ConditionGUID") or "").strip(),
+        "date": hmis_extract_iso_date(ep.get("CreatedAtDate") or ep.get("CreationDatetime")),
+        "type": str(ep.get("AdmissionTypeGUID") or "Visit").strip(),
+        "clinic": str(ep.get("FLClinicName") or "").strip(),
+        "title": str(ep.get("ConditionTitle") or "").strip(),
+    }
+
+
+def _hmis_split_investigation_label(raw_html: str) -> tuple[str, str]:
+    s = raw_html or ""
+    labels = re.findall(r"<label[^>]*>(.*?)</label>", s, flags=re.I | re.S)
+    if labels:
+        name = re.sub(r"<[^>]+>", "", html_lib.unescape(labels[0])).strip()
+        note = re.sub(r"<[^>]+>", "", html_lib.unescape(labels[1])).strip() if len(labels) > 1 else ""
+        return name or "Radiology Report", note
+    plain = re.sub(r"<[^>]+>", " ", html_lib.unescape(s))
+    plain = re.sub(r"\s+", " ", plain).strip()
+    return plain or "Radiology Report", ""
+
+
+def _hmis_clean_rad_html(raw: str) -> str:
+    rad_html = raw or ""
+    if "&lt;" in rad_html or "&gt;" in rad_html:
+        rad_html = rad_html.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    for pat in (
+        r"<!--[\s\S]*?-->",
+        r"<xml[^>]*>[\s\S]*?</xml>",
+        r"<style[^>]*>[\s\S]*?</style>",
+        r"<head[^>]*>[\s\S]*?</head>",
+        r"@font-face\s*\{[^}]*\}",
+        r"@page\s+[^{]*\{[^}]*\}",
+        r"@list\s+[^{]*\{[^}]*\}",
+        r"/\*\s*(?:Font|Style|List)\s+Definitions\s*\*/",
+        r"(?:p|li|div|span|\.Mso)[a-zA-Z0-9\._\-]*\s*\{[^}]*\}",
+        r"<\?xml[^>]*\?>",
+        r"<!DOCTYPE[^>]*>",
+        r"<meta[^>]*\/?>",
+        r"<link[^>]*\/?>",
+    ):
+        rad_html = re.sub(pat, "", rad_html, flags=re.I)
+    return rad_html.strip()
+
+
+_HMIS_BASE_CSS: Final[str] = """
+  @page { size: A4; margin: 12mm 14mm 14mm 14mm; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Geeza Pro", "Tahoma", sans-serif; color: #111827; font-size: 12px; line-height: 1.5; margin: 0; padding: 0; }
+  .doc-page-break { page-break-before: always; break-before: page; }
+  .cover-box { border: 2px solid #1e3a8a; border-radius: 6px; padding: 14px 16px; margin-bottom: 14px; background: #f8fafc; }
+  .cover-title { font-size: 18px; font-weight: 700; color: #1e3a8a; margin: 0 0 6px 0; }
+  .toc-list { margin: 8px 0 0 18px; padding: 0; font-size: 11.5px; }
+  .toc-list li { margin: 3px 0; }
+  .header-box { border: 2px solid #1f2937; border-radius: 4px; padding: 10px 14px; margin-bottom: 14px; }
+  .header-top { display: flex; align-items: center; border-bottom: 1.5px solid #d1d5db; padding-bottom: 8px; margin-bottom: 10px; gap: 16px; }
+  .logo-col { padding-right: 14px; border-right: 3px double #374151; display: flex; align-items: center; justify-content: center; }
+  .brand-col h1 { margin: 0; font-size: 20px; color: #0f172a; }
+  .brand-col .subtitle { font-size: 12px; color: #374151; margin-top: 2px; }
+  .brand-col .dept { font-size: 15px; font-weight: 700; color: #1e3a8a; margin-top: 6px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
+  .field { flex: 1 1 22%; min-width: 110px; }
+  .field-wide { flex: 2 1 44%; }
+  .lbl { display: block; font-size: 10px; font-weight: 600; color: #4b5563; text-transform: uppercase; margin-bottom: 2px; }
+  .val { border: 1px solid #d1d5db; background: #f9fafb; border-radius: 3px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #111827; min-height: 18px; }
+  .banner { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 4px solid #1d4ed8; border-radius: 4px; padding: 8px 12px; margin-bottom: 12px; }
+  .banner-title { font-size: 15px; font-weight: 700; color: #1e3a8a; margin: 0 0 4px 0; }
+  .banner-meta { font-size: 11px; color: #374151; display: flex; flex-wrap: wrap; gap: 14px; }
+  .clinical-note { margin-top: 6px; font-size: 11px; color: #374151; font-style: italic; }
+  .section { margin-bottom: 12px; border: 1px solid #e5e7eb; border-radius: 4px; overflow: hidden; page-break-inside: avoid; }
+  .section-head { background: #f3f4f6; border-bottom: 1px solid #e5e7eb; padding: 5px 10px; font-size: 12px; font-weight: 700; color: #1e3a8a; }
+  .section-body { padding: 8px 10px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+  .report-body { padding: 6px 4px; font-size: 12.5px; line-height: 1.6; }
+  table.data-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 11px; }
+  table.data-table th { background: #1e3a8a; color: #ffffff; text-align: left; padding: 5px 7px; font-weight: 600; }
+  table.data-table th.num, table.data-table td.num { text-align: right; white-space: nowrap; }
+  table.data-table td { border-bottom: 1px solid #e5e7eb; padding: 4px 7px; vertical-align: top; }
+  table.data-table tr.group-row td { background: #eff6ff; color: #1e3a8a; font-weight: 700; border-top: 1.5px solid #93c5fd; border-bottom: 1px solid #bfdbfe; }
+  table.data-table tr.subtotal-row td { background: #f8fafc; font-weight: 700; color: #1f2937; border-top: 1px solid #cbd5e1; border-bottom: 1.5px solid #cbd5e1; }
+  table.data-table tr.abnormal td.val-cell { color: #b91c1c; font-weight: 700; }
+  .badge-high { display: inline-block; background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; border-radius: 3px; padding: 1px 5px; font-size: 10px; font-weight: 700; }
+  .badge-ok { display: inline-block; background: #dcfce7; color: #166534; border-radius: 3px; padding: 1px 5px; font-size: 10px; }
+  .summary-box { border: 1.5px solid #1e3a8a; border-radius: 4px; background: #f8fafc; padding: 10px 14px; margin-top: 12px; page-break-inside: avoid; }
+  .summary-title { font-size: 13px; font-weight: 700; color: #1e3a8a; margin-bottom: 8px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
+  .summary-grid { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+  .summary-item { flex: 1 1 28%; display: flex; justify-content: space-between; border-bottom: 1px dashed #d1d5db; padding: 3px 0; font-size: 11.5px; }
+  .summary-item.total { font-weight: 700; color: #0f172a; font-size: 12.5px; }
+  .footer { margin-top: 18px; padding-top: 8px; border-top: 1px solid #d1d5db; font-size: 10px; color: #6b7280; display: flex; justify-content: space-between; }
+"""
+
+_HMIS_FIELD_LABELS: Final[dict[str, str]] = {
+    "ReasonForAdmission": "Reason for Admission / Chief Complaint",
+    "DiagnosisNotes": "Diagnosis",
+    "Symptoms": "Symptoms & Clinical Examination",
+    "Comorbidities": "Comorbidities / Past Medical History",
+    "HospitalCourse": "Hospital Course",
+    "SignificantLabResults": "Significant Lab Results",
+    "SignificantRadResults": "Significant Radiology Results",
+    "SignificantProcedures": "Significant Procedures / Surgeries",
+    "SignificantConsultations": "Significant Consultations",
+    "ProgressNotes": "Progress Notes",
+    "TreatmentGiven": "Treatment & Medications",
+    "DischargeCondition": "Condition at Discharge",
+    "FollowupInstructions": "Follow-up & Discharge Instructions",
+    "Recommendations": "Recommendations",
+}
+
+
+def _hmis_build_header_html(logo_uri: str, dept_title: str, pinfo: dict[str, Any]) -> str:
+    episode_id = html_lib.escape(str(pinfo.get("PatientAdmissionCode") or ""))
+    patient_id = html_lib.escape(str(pinfo.get("PatientBarcode") or pinfo.get("PatientID") or pinfo.get("mrn") or ""))
+    patient_name = html_lib.escape(str(pinfo.get("ArabicFullName") or pinfo.get("EnglishFullName") or pinfo.get("name") or ""))
+    age = html_lib.escape(str(pinfo.get("PatientAgeDBComputed") or pinfo.get("age") or ""))
+    gender = html_lib.escape(str(pinfo.get("GenderGUID") or pinfo.get("FLGenderName") or pinfo.get("gender") or ""))
+    fin_status = str(pinfo.get("FinancialStatusGUID") or "")
+    inv_type = "Cash (نقدي)" if fin_status == "Cash" else ("Credit (تعاقد)" if fin_status else "")
+    contractor = html_lib.escape(str(pinfo.get("ContractorName") or ""))
+    logo_html = f'<img src="{logo_uri}" style="width:92px;height:102px;object-fit:contain;" />' if logo_uri else ""
+    contractor_block = (
+        f'<div class="field field-wide"><span class="lbl">Contractor Name</span><div class="val">{contractor}</div></div>'
+        if contractor else ""
+    )
+    return (
+        f'<div class="header-box"><div class="header-top"><div class="logo-col">{logo_html}</div>'
+        f'<div class="brand-col"><h1>Elite Hospital</h1><div class="subtitle">Integrated Centers of Excellence</div>'
+        f'<div class="dept">{html_lib.escape(dept_title)}</div></div></div>'
+        f'<div class="grid"><div class="field"><span class="lbl">Episode ID</span><div class="val">{episode_id}</div></div>'
+        f'<div class="field"><span class="lbl">Patient ID (MRN)</span><div class="val">{patient_id}</div></div>'
+        f'<div class="field field-wide"><span class="lbl">Patient</span><div class="val" dir="auto">{patient_name}</div></div></div>'
+        f'<div class="grid"><div class="field"><span class="lbl">Age</span><div class="val">{age}</div></div>'
+        f'<div class="field"><span class="lbl">Gender</span><div class="val">{gender}</div></div>'
+        f'<div class="field"><span class="lbl">Invoice Type (نوع الفاتورة)</span><div class="val">{inv_type}</div></div>'
+        f'{contractor_block}</div></div>'
+    )
+
+
+def hmis_combine_category_html(title: str, category_label: str, patient_name: str, mrn: str, sections: list[tuple[str, str]]) -> str:
+    """Combines multiple chronological A4 HTML document sections into a single printable HTML file."""
+    body_parts: list[str] = []
+    if len(sections) > 1:
+        toc_items = "".join(f"<li>{html_lib.escape(lbl)}</li>" for lbl, _ in sections)
+        body_parts.append(
+            f'<div class="cover-box">'
+            f'<div class="cover-title">{html_lib.escape(category_label)} — Combined Report ({len(sections)} items)</div>'
+            f'<div><strong>Patient:</strong> <span dir="auto">{html_lib.escape(patient_name)}</span> &nbsp;|&nbsp; <strong>MRN:</strong> {html_lib.escape(mrn)}</div>'
+            f'<ol class="toc-list">{toc_items}</ol>'
+            f'</div>'
+        )
+    for idx, (_lbl, sec_html) in enumerate(sections):
+        cls = "doc-page-break" if (idx > 0 or len(sections) > 1) else ""
+        body_parts.append(f'<div class="{cls}">{sec_html}</div>')
+    return (
+        f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" />'
+        f'<title>{html_lib.escape(title)}</title><style>{_HMIS_BASE_CSS}</style></head>'
+        f'<body>{"".join(body_parts)}</body></html>'
+    )
+
+
+def _hmis_format_sheet_value(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                parts.append(f"• {item.strip()}")
+            elif isinstance(item, dict):
+                vals = [f"{k}: {v}" for k, v in item.items() if v not in (None, "", [], {}) and not k.endswith("GUID")]
+                if vals:
+                    parts.append("• " + " | ".join(vals))
+        return "\n".join(parts)
+    if isinstance(val, dict):
+        return "\n".join(f"{k}: {v}" for k, v in val.items() if v not in (None, "", [], {}))
+    return str(val).strip()
+
+
+def _hmis_build_rad_section(logo_uri: str, pinfo: dict[str, Any], order: dict[str, Any], inv_name: str, note: str, cleaned_body: str) -> str:
+    order_dt = html_lib.escape(hmis_format_dt(order.get("CreationDatetime")))
+    physician = html_lib.escape(str(order.get("PhysicianName") or ""))
+    seq_id = html_lib.escape(str(order.get("SeqID") or ""))
+    status = html_lib.escape(str(order.get("StatusGUID") or ""))
+    note_block = f'<div class="clinical-note"><strong>Clinical Indication:</strong> {html_lib.escape(note)}</div>' if note else ""
+    return (
+        f'{_hmis_build_header_html(logo_uri, "Radiology Center", pinfo)}'
+        f'<div class="banner"><div class="banner-title">{html_lib.escape(inv_name)}</div>'
+        f'<div class="banner-meta"><span><strong>Date:</strong> {order_dt}</span>'
+        f'<span><strong>Accession:</strong> {seq_id}</span><span><strong>Physician:</strong> {physician}</span>'
+        f'<span><strong>Status:</strong> {status}</span></div>{note_block}</div>'
+        f'<div class="report-body">{cleaned_body}</div>'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Radiology Report</span><span>Accession #{seq_id}</span></div>'
+    )
+
+
+def _hmis_build_lab_section(logo_uri: str, pinfo: dict[str, Any], lab_order_guid: str, master_info: dict[str, Any], details: list[dict[str, Any]]) -> str:
+    order_dt = html_lib.escape(hmis_format_dt(master_info.get("CreationDatetime") or (details[0].get("CreationDate") if details else "")))
+    collected_dt = html_lib.escape(hmis_format_dt(master_info.get("CollectedDate")))
+    confirmed_dt = html_lib.escape(hmis_format_dt(master_info.get("ConfirmedDate")))
+    physician = html_lib.escape(str(master_info.get("PhysicianName") or master_info.get("EmployeeName") or ""))
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for row in details:
+        inv = str(row.get("InvestigationName") or row.get("PrintGroupName") or "Laboratory Test").strip()
+        grouped.setdefault(inv, []).append(row)
+    rows_html: list[str] = []
+    for inv_name, items in grouped.items():
+        rows_html.append(f'<tr class="group-row"><td colspan="5">{html_lib.escape(inv_name)}</td></tr>')
+        for it in items:
+            comp = html_lib.escape(str(it.get("ComponentName") or inv_name).strip())
+            val = html_lib.escape(str(it.get("Value") if it.get("Value") is not None else "").strip())
+            unit = html_lib.escape(re.sub(r"\s+", " ", str(it.get("Unit") or "")).strip())
+            norm = str(it.get("NormalRange") or "").strip()
+            if not norm:
+                rf, rt = it.get("RangeFrom"), it.get("RangeTo")
+                if rf not in (None, "", 0, 0.0) or rt not in (None, "", 0, 0.0):
+                    norm = f"{rf} - {rt}"
+            panic = str(it.get("PanicType") or "").strip()
+            is_abn = bool(it.get("IsUpNormal")) or panic.lower() in ("highrisk", "critical", "panic", "high", "low")
+            tr_cls = ' class="abnormal"' if is_abn else ""
+            if panic and panic.lower() != "acceptable":
+                flag_html = f'<span class="badge-high">{html_lib.escape(panic)}</span>'
+            elif it.get("IsUpNormal"):
+                flag_html = '<span class="badge-high">Abnormal</span>'
+            elif panic.lower() == "acceptable":
+                flag_html = '<span class="badge-ok">Normal</span>'
+            else:
+                flag_html = ""
+            rows_html.append(f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td><td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>")
+    summary = ", ".join(list(grouped.keys())[:4]) + (f" (+{len(grouped) - 4} more)" if len(grouped) > 4 else "")
+    return (
+        f'{_hmis_build_header_html(logo_uri, "Laboratory Center", pinfo)}'
+        f'<div class="banner"><div class="banner-title">Laboratory Report — {html_lib.escape(summary)}</div>'
+        f'<div class="banner-meta"><span><strong>Order Date:</strong> {order_dt}</span>'
+        f'{f"<span><strong>Collected:</strong> {collected_dt}</span>" if collected_dt else ""}'
+        f'{f"<span><strong>Confirmed:</strong> {confirmed_dt}</span>" if confirmed_dt else ""}'
+        f'{f"<span><strong>Physician:</strong> {physician}</span>" if physician else ""}</div></div>'
+        f'<table class="data-table"><thead><tr><th style="width:34%">Investigation / Component</th>'
+        f'<th style="width:16%">Result</th><th style="width:14%">Unit</th><th style="width:24%">Reference Range</th>'
+        f'<th style="width:12%">Flag</th></tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Laboratory Report</span><span>Order {html_lib.escape(lab_order_guid[:8])}</span></div>'
+    )
+
+
+def _hmis_build_med_report_section(logo_uri: str, pinfo: dict[str, Any], sheet_meta: dict[str, Any], sheet_full: dict[str, Any]) -> str:
+    title_raw = str(sheet_meta.get("Title") or sheet_full.get("SheetTypGUID") or "Medical Report").strip()
+    pretty_title = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", title_raw)
+    created_dt = html_lib.escape(hmis_format_dt(sheet_full.get("CreationDate") or sheet_meta.get("CreationDate")))
+    author = html_lib.escape(str(sheet_meta.get("EnglishFullName") or ""))
+    seq_id = html_lib.escape(str(sheet_full.get("SeqID") or ""))
+    raw_json = sheet_full.get("SheetJson")
+    parsed: dict[str, Any] = {}
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            obj = json.loads(raw_json)
+            if isinstance(obj, dict):
+                parsed = obj
+        except Exception:
+            parsed = {"Report": raw_json}
+    elif isinstance(raw_json, dict):
+        parsed = raw_json
+    skip_keys = {"ID", "Components", "UserName", "Password", "HasEdit", "IsRemoved"}
+    ordered_keys = [k for k in _HMIS_FIELD_LABELS if k in parsed] + [k for k in parsed if k not in _HMIS_FIELD_LABELS and k not in skip_keys]
+    sections_html: list[str] = []
+    for key in ordered_keys:
+        text = _hmis_format_sheet_value(parsed.get(key))
+        if not text:
+            continue
+        label = _HMIS_FIELD_LABELS.get(key, re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key))
+        content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
+        sections_html.append(f'<div class="section"><div class="section-head">{html_lib.escape(label)}</div><div class="section-body" dir="auto">{content_html}</div></div>')
+    if not sections_html:
+        sections_html.append('<div class="section"><div class="section-body">No structured report content recorded.</div></div>')
+    return (
+        f'{_hmis_build_header_html(logo_uri, pretty_title, pinfo)}'
+        f'<div class="banner"><div class="banner-title">{html_lib.escape(pretty_title)}</div>'
+        f'<div class="banner-meta"><span><strong>Date:</strong> {created_dt}</span>'
+        f'{f"<span><strong>Prepared By:</strong> {author}</span>" if author else ""}'
+        f'{f"<span><strong>SeqID:</strong> {seq_id}</span>" if seq_id else ""}</div></div>'
+        f'{"".join(sections_html)}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(pretty_title)}</span><span>Report #{seq_id or str(sheet_meta.get("ID") or "")[:8]}</span></div>'
+    )
+
+
+def _hmis_build_invoice_section(logo_uri: str, pinfo: dict[str, Any], inv_kind: str, inv_header: dict[str, Any], lines: list[dict[str, Any]], date_note: str = "") -> str:
+    dept_title = "Inpatient Invoice" if inv_kind == "inpatient" else "Emergency (ER) Invoice"
+    inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or ""))
+    date_from = html_lib.escape(hmis_format_dt(inv_header.get("DateFrom")))
+    close_date = html_lib.escape(hmis_format_dt(inv_header.get("CloseDate")))
+    inv_status = html_lib.escape(str(inv_header.get("InvoiceStatus") or ""))
+    location = html_lib.escape(str(inv_header.get("LocationName") or inv_header.get("ClinicName") or ""))
+    merged_pinfo = dict(pinfo)
+    if not merged_pinfo.get("ContractorName") and inv_header.get("ContractorName"):
+        merged_pinfo["ContractorName"] = inv_header.get("ContractorName")
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for ln in sorted(lines, key=lambda x: (str(x.get("GroupName") or ""), str(x.get("LineDate") or ""))):
+        gname = str(ln.get("GroupName") or ln.get("GroupLineName") or ln.get("LineTypeGUID") or "Services").strip()
+        grouped.setdefault(gname, []).append(ln)
+    rows_html: list[str] = []
+    f_net = f_pat = f_comp = 0.0
+    for gname, g_items in grouped.items():
+        rows_html.append(f'<tr class="group-row"><td colspan="7">{html_lib.escape(gname)} ({len(g_items)})</td></tr>')
+        gn = gp = gc = 0.0
+        for it in g_items:
+            ldate = html_lib.escape(hmis_extract_iso_date(it.get("LineDate") or it.get("CreationDateTime")))
+            en = str(it.get("LineName") or "").strip()
+            ar = str(it.get("LineNameAR") or "").strip()
+            disp = f"{html_lib.escape(en)}<br/><span style='color:#4b5563;font-size:10px' dir='rtl'>{html_lib.escape(ar)}</span>" if (en and ar and en.lower() != ar.lower()) else html_lib.escape(en or ar or "Item")
+            qty = float(it.get("LineQuantity") or 0)
+            up = float(it.get("LinePrice") or 0)
+            disc = float(it.get("ContractDiscount") or 0) + float(it.get("TotalOtherDiscountValue") or 0)
+            net = float(it.get("NetAmount") or 0)
+            ps = float(it.get("PatientShare") or 0)
+            cs = float(it.get("CompanyShare") or 0)
+            gn += net; gp += ps; gc += cs
+            rows_html.append(f'<tr><td>{ldate}</td><td>{disp}</td><td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td><td class="num">{hmis_format_money(disc)}</td><td class="num">{hmis_format_money(net)}</td><td class="num">{hmis_format_money(ps)} / {hmis_format_money(cs)}</td></tr>')
+        f_net += gn; f_pat += gp; f_comp += gc
+        rows_html.append(f'<tr class="subtotal-row"><td colspan="5">Subtotal — {html_lib.escape(gname)}</td><td class="num">{hmis_format_money(gn)}</td><td class="num">{hmis_format_money(gp)} / {hmis_format_money(gc)}</td></tr>')
+    if not rows_html:
+        rows_html.append('<tr><td colspan="7" style="text-align:center;color:#6b7280">No line items recorded.</td></tr>')
+    note_html = f'<div class="clinical-note">{html_lib.escape(date_note)}</div>' if date_note else ""
+    return (
+        f'{_hmis_build_header_html(logo_uri, dept_title, merged_pinfo)}'
+        f'<div class="banner"><div class="banner-title">{dept_title} — {inv_code or "Draft / Open"}</div>'
+        f'<div class="banner-meta">{f"<span><strong>From:</strong> {date_from}</span>" if date_from else ""}'
+        f'{f"<span><strong>Close:</strong> {close_date}</span>" if close_date else ""}'
+        f'{f"<span><strong>Status:</strong> {inv_status}</span>" if inv_status else ""}'
+        f'{f"<span><strong>Location:</strong> {location}</span>" if location else ""}'
+        f'<span><strong>Lines:</strong> {len(lines)}</span></div>{note_html}</div>'
+        f'<table class="data-table"><thead><tr><th style="width:11%">Date</th><th style="width:35%">Service / Item</th>'
+        f'<th class="num" style="width:6%">Qty</th><th class="num" style="width:11%">Unit Price</th>'
+        f'<th class="num" style="width:10%">Discount</th><th class="num" style="width:11%">Net (EGP)</th>'
+        f'<th class="num" style="width:16%">Patient / Company</th></tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
+        f'<div class="summary-box"><div class="summary-title">Invoice Financial Summary (EGP)</div><div class="summary-grid">'
+        f'<div class="summary-item"><span>Gross Total</span><span>{hmis_format_money(inv_header.get("InvoiceTotal") or inv_header.get("OriginalTotal") or f_net)}</span></div>'
+        f'<div class="summary-item"><span>Contract Discount</span><span>{hmis_format_money(inv_header.get("TotalContractDiscount") or 0)}</span></div>'
+        f'<div class="summary-item"><span>Service Fees</span><span>{hmis_format_money(inv_header.get("ServiceFeesAfterDiscount") or inv_header.get("ServiceFees") or 0)}</span></div>'
+        f'<div class="summary-item"><span>Medical Stamp</span><span>{hmis_format_money(inv_header.get("MedicalStamp") or 0)}</span></div>'
+        f'<div class="summary-item total"><span>Net Invoice Total</span><span>{hmis_format_money(inv_header.get("InvoiceNetAmount") or inv_header.get("TotalNetAmount") or f_net)}</span></div>'
+        f'<div class="summary-item"><span>Company Share</span><span>{hmis_format_money(inv_header.get("CompanyShareAfterDiscount") or inv_header.get("CompanyShare") or f_comp)}</span></div>'
+        f'<div class="summary-item"><span>Patient Share</span><span>{hmis_format_money(inv_header.get("PatientShareAfterDiscount") or inv_header.get("PatientShare") or f_pat)}</span></div>'
+        f'<div class="summary-item"><span>Total Paid</span><span>{hmis_format_money(inv_header.get("TotalPayments") or inv_header.get("PaidAmount") or 0)}</span></div>'
+        f'<div class="summary-item total"><span>Remaining Balance</span><span>{hmis_format_money(inv_header.get("CurrentRemaining") or inv_header.get("TotalRemainingPaid") or 0)}</span></div>'
+        f'</div></div><div class="footer"><span>Elite Hospital — Cybernetics HMIS {dept_title}</span><span>Invoice {inv_code}</span></div>'
+    )
+
+
+def _hmis_is_medical_report_sheet(sh: dict[str, Any]) -> bool:
+    if not isinstance(sh, dict) or sh.get("IsRemoved"):
+        return False
+    title_low = str(sh.get("Title") or "").lower()
+    title_compact = title_low.replace(" ", "")
+    return title_compact in HMIS_MEDICAL_REPORT_TITLES or "medicalreport" in title_compact or "discharge" in title_low
+
+
+def hmis_scan_patient_inventory(
+    patient_guid: str,
+    episodes: list[dict[str, Any]],
+    date_mode: str = "all",
+    target_date: Optional[str] = None,
+) -> tuple[dict[str, int], dict[str, str]]:
+    """Fast metadata-only scan returning exact available counts without fetching heavy sheet/lab bodies."""
+    counts = {"radiology": 0, "lab": 0, "medical_reports": 0, "invoice_inpatient": 0, "invoice_er": 0}
+    seen_med: set[str] = set()
+    seen_rad: set[str] = set()
+    seen_lab: set[str] = set()
+    seen_inv: set[str] = set()
+    dates_found: list[str] = []
+    q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
+
+    for ep in episodes:
+        vid = str(ep.get("visitGuid") or ep.get("VisitGUID") or ep.get("PatientAdmissionGUID") or "").strip()
+        cid = str(ep.get("conditionGuid") or ep.get("ConditionGUID") or "").strip()
+        ep_type_low = str(ep.get("type") or ep.get("AdmissionTypeGUID") or "").lower()
+        ep_date = hmis_extract_iso_date(ep.get("date") or ep.get("CreatedAtDate") or ep.get("CreationDatetime"))
+        if ep_date:
+            dates_found.append(ep_date)
+
+        # Medical reports metadata
+        try:
+            sheets = _hmis_get_json(
+                "MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets",
+                params={"from": q_from, "to": q_to, "episode": vid, "conditionGUID": cid},
+                timeout=30,
+            ) or []
+            if isinstance(sheets, list):
+                for sh in sheets:
+                    if not _hmis_is_medical_report_sheet(sh):
+                        continue
+                    sh_id = str(sh.get("ID") or "").strip()
+                    sh_dt = sh.get("CreationDate") or sh.get("DateOnly")
+                    if not sh_id or sh_id in seen_med or not hmis_matches_date_filter(sh_dt, date_mode, target_date):
+                        continue
+                    seen_med.add(sh_id)
+                    counts["medical_reports"] += 1
+                    d = hmis_extract_iso_date(sh_dt)
+                    if d:
+                        dates_found.append(d)
+        except Exception as exc:
+            log(f"[HMIS Scan] GetClinicalSheets warn: {exc}", level="warning")
+
+        # Radiology & Lab metadata
+        try:
+            orders = _hmis_get_json(
+                "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
+                params={"patienId": patient_guid, "condition": cid, "episodeGUID": vid, "datefrom": q_from, "dateTo": q_to},
+                timeout=45,
+            ) or {}
+            if isinstance(orders, dict):
+                for ro in (orders.get("RadOrders") or []):
+                    if not isinstance(ro, dict):
+                        continue
+                    rid = str(ro.get("PatientMIOrderDetailGUID") or ro.get("SeqID") or "").strip()
+                    if (rid and rid in seen_rad) or not hmis_matches_date_filter(ro.get("CreationDatetime"), date_mode, target_date):
+                        continue
+                    if not ((ro.get("ReportHTML") or "").strip() or (ro.get("Report") or "").strip()):
+                        continue
+                    if rid:
+                        seen_rad.add(rid)
+                    counts["radiology"] += 1
+                    d = hmis_extract_iso_date(ro.get("CreationDatetime"))
+                    if d:
+                        dates_found.append(d)
+                for lo in (orders.get("LabOrders") or []):
+                    if not isinstance(lo, dict):
+                        continue
+                    lg = str(lo.get("PatientLabOrderGUID") or "").strip()
+                    if not lg or lg in seen_lab or not hmis_matches_date_filter(lo.get("CreationDatetime"), date_mode, target_date):
+                        continue
+                    seen_lab.add(lg)
+                    counts["lab"] += 1
+                    d = hmis_extract_iso_date(lo.get("CreationDatetime"))
+                    if d:
+                        dates_found.append(d)
+        except Exception as exc:
+            log(f"[HMIS Scan] GetMedicalOrdersMaster warn: {exc}", level="warning")
+
+        # Invoice header metadata
+        inv_kind = "inpatient" if "inpatient" in ep_type_low else ("er" if ("emergency" in ep_type_low or ep_type_low == "er") else "")
+        if inv_kind and vid and vid not in seen_inv:
+            try:
+                inv_hdr = _hmis_get_json(
+                    "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                    params={"admissionGUID": vid},
+                    timeout=30,
+                )
+                if isinstance(inv_hdr, dict) and (inv_hdr.get("PatientInvoiceGUID") or inv_hdr.get("InvoiceDetails")):
+                    all_lines = [ln for ln in (inv_hdr.get("InvoiceDetails") or []) if isinstance(ln, dict) and not ln.get("IsRemoved")]
+                    if date_mode != "all":
+                        day_lines = [ln for ln in all_lines if hmis_matches_date_filter(ln.get("LineDate") or ln.get("CreationDateTime"), date_mode, target_date)]
+                        hdr_match = (
+                            hmis_matches_date_filter(inv_hdr.get("DateFrom"), date_mode, target_date)
+                            or hmis_matches_date_filter(inv_hdr.get("CloseDate"), date_mode, target_date)
+                            or hmis_matches_date_filter(ep_date, date_mode, target_date)
+                        )
+                        if not day_lines and not hdr_match:
+                            continue
+                    seen_inv.add(vid)
+                    counts[f"invoice_{inv_kind}"] += 1
+            except Exception as exc:
+                log(f"[HMIS Scan] Invoice header warn: {exc}", level="warning")
+
+    dates_found.sort()
+    date_range = {"from": dates_found[0], "to": dates_found[-1]} if dates_found else {}
+    return counts, date_range
+
+
+def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) -> bool:
+    secret = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or SUPABASE_KEY or "").strip()
+    if not secret:
+        log("[HMIS Crawler] Missing SUPABASE_KEY; cannot sign callback.", level="warning")
+        return False
+    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw_bytes = raw_body.encode("utf-8")
+    ts_sec = int(time.time())
+    sig = sign_vip_sync_events_payload(raw_body, ts_sec, secret)
+    headers = {
+        "Content-Type": "application/json",
+        "X-VIP-Alert-Timestamp": str(ts_sec),
+        "X-VIP-Alert-Signature": sig,
+    }
+    send_bytes = raw_bytes
+    if len(raw_bytes) > 256 * 1024:
+        send_bytes = gzip.compress(raw_bytes)
+        headers["Content-Encoding"] = "gzip"
+
+    poster = post_fn or requests.post
+    for base in get_app_base_urls():
+        url = f"{base}/api/internal/hmis-crawler-callback"
+        try:
+            res = poster(url, data=send_bytes, headers=headers, timeout=45)
+            if 200 <= getattr(res, "status_code", 0) < 300:
+                return True
+            log(f"[HMIS Crawler] Callback {url} HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:160]}", level="warning")
+        except Exception as exc:
+            log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
+    return False
+
+
+def _hmis_process_job(job: dict[str, Any]) -> None:
+    action = str(job.get("action") or "").strip().lower()
+    session_id = str(job.get("sessionId") or "").strip()
+    chat_id = str(job.get("chatId") or "").strip()
+    payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
+    if not action or not chat_id:
+        return
+
+    try:
+        if action == "search":
+            query = str(payload.get("query") or "").strip()
+            matches = hmis_search_patients(query)
+            compact_patients = [_hmis_compact_patient(m) for m in matches[:15]]
+            cb: dict[str, Any] = {
+                "event": "search_results",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "query": query,
+                "patients": compact_patients,
+            }
+            if len(compact_patients) == 1:
+                raw_eps = hmis_get_patient_episodes(compact_patients[0]["patientGuid"])
+                compact_eps = [_hmis_compact_episode(e) for e in raw_eps]
+                cb["episodes"] = compact_eps
+                if len(compact_eps) == 1:
+                    inv_counts, date_range = hmis_scan_patient_inventory(
+                        compact_patients[0]["patientGuid"], compact_eps, "all", None
+                    )
+                    cb["inventoryCounts"] = inv_counts
+                    cb["dateRange"] = date_range
+            _hmis_post_callback(cb)
+            return
+
+        if action == "episodes":
+            patient = payload.get("patient") or {}
+            pguid = str(patient.get("patientGuid") or "").strip()
+            raw_eps = hmis_get_patient_episodes(pguid)
+            compact_eps = [_hmis_compact_episode(e) for e in raw_eps]
+            cb = {
+                "event": "episodes_loaded",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "episodes": compact_eps,
+            }
+            if len(compact_eps) == 1:
+                inv_counts, date_range = hmis_scan_patient_inventory(pguid, compact_eps, "all", None)
+                cb["inventoryCounts"] = inv_counts
+                cb["dateRange"] = date_range
+            _hmis_post_callback(cb)
+            return
+
+        if action == "preview":
+            patient = payload.get("patient") or {}
+            pguid = str(patient.get("patientGuid") or "").strip()
+            episodes = payload.get("episodes") if isinstance(payload.get("episodes"), list) else []
+            date_mode = str(payload.get("dateMode") or "all")
+            target_date = payload.get("targetDate")
+            inv_counts, date_range = hmis_scan_patient_inventory(pguid, episodes, date_mode, target_date)
+            _hmis_post_callback({
+                "event": "preview_ready",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "inventoryCounts": inv_counts,
+                "dateRange": date_range,
+            })
+            return
+
+        if action == "fetch":
+            patient = payload.get("patient") or {}
+            pguid = str(patient.get("patientGuid") or "").strip()
+            pname = str(patient.get("name") or "Patient").strip()
+            mrn = str(patient.get("mrn") or "UnknownMRN").strip()
+            episodes = payload.get("episodes") if isinstance(payload.get("episodes"), list) else []
+            selected = set(payload.get("selectedTypes") or [])
+            date_mode = str(payload.get("dateMode") or "all")
+            target_date = payload.get("targetDate")
+            q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
+            logo_uri = _hmis_fetch_logo_data_uri()
+            slug = hmis_sanitize_filename(f"{pname}_{mrn}", max_len=45)
+
+            med_sections: list[tuple[str, str]] = []
+            rad_sections: list[tuple[str, str]] = []
+            lab_sections: list[tuple[str, str]] = []
+            inv_ip_sections: list[tuple[str, str]] = []
+            inv_er_sections: list[tuple[str, str]] = []
+
+            seen_med: set[str] = set()
+            seen_rad: set[str] = set()
+            seen_lab: set[str] = set()
+            seen_inv: set[str] = set()
+
+            for ep in episodes:
+                vid = str(ep.get("visitGuid") or ep.get("VisitGUID") or "").strip()
+                cid = str(ep.get("conditionGuid") or ep.get("ConditionGUID") or "").strip()
+                ep_type_low = str(ep.get("type") or ep.get("AdmissionTypeGUID") or "").lower()
+                ep_date = hmis_extract_iso_date(ep.get("date") or ep.get("CreatedAtDate"))
+
+                try:
+                    pinfo = _hmis_get_json(
+                        "MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy",
+                        params={"pid": pguid, "episodeGUID": vid},
+                        timeout=30,
+                    )
+                    if not isinstance(pinfo, dict):
+                        pinfo = dict(patient)
+                except Exception:
+                    pinfo = dict(patient)
+
+                if "medical_reports" in selected:
+                    try:
+                        sheets = _hmis_get_json(
+                            "MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets",
+                            params={"from": q_from, "to": q_to, "episode": vid, "conditionGUID": cid},
+                            timeout=45,
+                        ) or []
+                        if isinstance(sheets, list):
+                            med_sheets = sorted(
+                                [s for s in sheets if _hmis_is_medical_report_sheet(s)],
+                                key=lambda x: str(x.get("CreationDate") or ""),
+                            )
+                            for sh in med_sheets:
+                                sh_id = str(sh.get("ID") or "").strip()
+                                sh_dt = sh.get("CreationDate") or sh.get("DateOnly")
+                                if not sh_id or sh_id in seen_med or not hmis_matches_date_filter(sh_dt, date_mode, target_date):
+                                    continue
+                                seen_med.add(sh_id)
+                                try:
+                                    full_sh = _hmis_get_json(
+                                        "ClinicalSheets/api/JsonClinicalSheets/GetSheetByID",
+                                        params={"sheetid": sh_id},
+                                        timeout=30,
+                                    ) or {}
+                                    lbl = f"{hmis_extract_iso_date(sh_dt)} — {sh.get('Title') or 'Medical Report'}"
+                                    med_sections.append((lbl, _hmis_build_med_report_section(logo_uri, pinfo, sh, full_sh)))
+                                except Exception:
+                                    continue
+                    except Exception as exc:
+                        log(f"[HMIS Fetch] Med reports warn: {exc}", level="warning")
+
+                if "radiology" in selected or "lab" in selected:
+                    try:
+                        orders = _hmis_get_json(
+                            "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
+                            params={"patienId": pguid, "condition": cid, "episodeGUID": vid, "datefrom": q_from, "dateTo": q_to},
+                            timeout=60,
+                        ) or {}
+                    except Exception:
+                        orders = {}
+
+                    if "radiology" in selected and isinstance(orders, dict):
+                        rad_orders = sorted(
+                            [o for o in (orders.get("RadOrders") or []) if isinstance(o, dict)],
+                            key=lambda o: (str(o.get("CreationDatetime") or ""), int(o.get("SeqID") or 0)),
+                        )
+                        for ro in rad_orders:
+                            rid = str(ro.get("PatientMIOrderDetailGUID") or ro.get("SeqID") or "").strip()
+                            if (rid and rid in seen_rad) or not hmis_matches_date_filter(ro.get("CreationDatetime"), date_mode, target_date):
+                                continue
+                            raw_rep = (ro.get("ReportHTML") or "").strip() or (ro.get("Report") or "").strip()
+                            if not raw_rep:
+                                continue
+                            if rid:
+                                seen_rad.add(rid)
+                            inv_name, note = _hmis_split_investigation_label(ro.get("MIInvestigationName") or "")
+                            lbl = f"{hmis_extract_iso_date(ro.get('CreationDatetime'))} — {inv_name}"
+                            rad_sections.append((lbl, _hmis_build_rad_section(logo_uri, pinfo, ro, inv_name, note, _hmis_clean_rad_html(raw_rep))))
+
+                    if "lab" in selected and isinstance(orders, dict):
+                        lab_groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+                        for lo in sorted([o for o in (orders.get("LabOrders") or []) if isinstance(o, dict)], key=lambda x: str(x.get("CreationDatetime") or "")):
+                            lg = str(lo.get("PatientLabOrderGUID") or "").strip()
+                            if not lg or lg in seen_lab or not hmis_matches_date_filter(lo.get("CreationDatetime"), date_mode, target_date):
+                                continue
+                            lab_groups.setdefault(lg, lo)
+                        for lg, lo_meta in lab_groups.items():
+                            seen_lab.add(lg)
+                            try:
+                                details = _hmis_get_json(
+                                    "LaboratoryModule/api/LabResult/GetLabResultPrintDetails",
+                                    params={"LabOrderGUID": lg, "LabInvestigationGUID": ""},
+                                    timeout=45,
+                                ) or []
+                                valid = [d for d in details if isinstance(d, dict) and str(d.get("Value") or "").strip() != ""] if isinstance(details, list) else []
+                                if not valid:
+                                    continue
+                                master_info = dict(lo_meta)
+                                try:
+                                    m_res = _hmis_get_json(
+                                        "LaboratoryModule/api/LabResult/GetLabResultPrintMaster",
+                                        params={"LabOrderGUID": lg},
+                                        timeout=30,
+                                    )
+                                    if isinstance(m_res, list) and m_res and isinstance(m_res[0], dict):
+                                        master_info.update(m_res[0])
+                                    elif isinstance(m_res, dict):
+                                        master_info.update(m_res)
+                                except Exception:
+                                    pass
+                                lbl = f"{hmis_extract_iso_date(lo_meta.get('CreationDatetime'))} — {valid[0].get('InvestigationName') or 'Lab Order'}"
+                                lab_sections.append((lbl, _hmis_build_lab_section(logo_uri, pinfo, lg, master_info, valid)))
+                            except Exception:
+                                continue
+
+                want_ip = "invoice_inpatient" in selected and "inpatient" in ep_type_low
+                want_er = "invoice_er" in selected and ("emergency" in ep_type_low or ep_type_low == "er")
+                if (want_ip or want_er) and vid and vid not in seen_inv:
+                    inv_kind = "inpatient" if want_ip else "er"
+                    try:
+                        inv_hdr = _hmis_get_json(
+                            "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                            params={"admissionGUID": vid},
+                            timeout=60,
+                        )
+                    except Exception:
+                        inv_hdr = None
+                    if isinstance(inv_hdr, dict) and (inv_hdr.get("PatientInvoiceGUID") or inv_hdr.get("InvoiceDetails")):
+                        all_lines = [ln for ln in (inv_hdr.get("InvoiceDetails") or []) if isinstance(ln, dict) and not ln.get("IsRemoved")]
+                        date_note = ""
+                        if date_mode != "all":
+                            day_lines = [ln for ln in all_lines if hmis_matches_date_filter(ln.get("LineDate") or ln.get("CreationDateTime"), date_mode, target_date)]
+                            hdr_match = (
+                                hmis_matches_date_filter(inv_hdr.get("DateFrom"), date_mode, target_date)
+                                or hmis_matches_date_filter(inv_hdr.get("CloseDate"), date_mode, target_date)
+                                or hmis_matches_date_filter(ep_date, date_mode, target_date)
+                            )
+                            if day_lines:
+                                render_lines = day_lines
+                                date_note = f"Filtered to {len(day_lines)} of {len(all_lines)} line items for selected date range."
+                            elif hdr_match:
+                                render_lines = all_lines
+                            else:
+                                continue
+                        else:
+                            render_lines = all_lines
+                        seen_inv.add(vid)
+                        lbl = f"{hmis_extract_iso_date(inv_hdr.get('DateFrom')) or ep_date} — Invoice {inv_hdr.get('PatientInvoiceCode') or vid[:8]}"
+                        sec_html = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
+                        if inv_kind == "inpatient":
+                            inv_ip_sections.append((lbl, sec_html))
+                        else:
+                            inv_er_sections.append((lbl, sec_html))
+
+            categories = [
+                ("Medical_Reports", "Medical Reports", med_sections),
+                ("Radiology", "Radiology Reports", rad_sections),
+                ("Lab_Orders", "Laboratory Reports", lab_sections),
+                ("Inpatient_Invoice", "Inpatient Invoice", inv_ip_sections),
+                ("ER_Invoice", "ER Invoice", inv_er_sections),
+            ]
+            files_sent = 0
+            for file_prefix, cat_label, secs in categories:
+                if not secs:
+                    continue
+                fname = f"{file_prefix}_{slug}.html"
+                combined_html = hmis_combine_category_html(
+                    f"{cat_label} - {pname}", cat_label, pname, mrn, secs
+                )
+                ok = _hmis_post_callback({
+                    "event": "document",
+                    "sessionId": session_id,
+                    "chatId": chat_id,
+                    "fileName": fname,
+                    "category": cat_label,
+                    "caption": f"{cat_label} ({len(secs)} item(s)) — {pname} ({mrn})",
+                    "htmlContent": combined_html,
+                })
+                if ok:
+                    files_sent += 1
+
+            _hmis_post_callback({
+                "event": "complete",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "patientName": pname,
+                "mrn": mrn,
+                "filesSent": files_sent,
+                "counts": {
+                    "medical_reports": len(med_sections),
+                    "radiology": len(rad_sections),
+                    "lab": len(lab_sections),
+                    "invoice_inpatient": len(inv_ip_sections),
+                    "invoice_er": len(inv_er_sections),
+                },
+            })
+    except Exception as exc:
+        log(f"[HMIS Crawler] Job {action} failed: {exc}", level="error")
+        _hmis_post_callback({
+            "event": "error",
+            "sessionId": session_id,
+            "chatId": chat_id,
+            "message": str(exc)[:300],
+            "fatal": True,
+        })
+
+
+def _hmis_poll_queue_once() -> None:
+    global _hmis_last_queue_updated_at
+    if not SUPABASE_KEY or not HMIS_USER or not HMIS_PASS:
+        return
+    try:
+        session = get_supabase_session()
+        if _hmis_last_queue_updated_at:
+            meta = session.get(
+                f"{SUPABASE_REST_URL}?path=eq.{HMIS_CRAWLER_QUEUE_PATH}&select=updated_at",
+                timeout=8,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+            if meta.status_code == 200 and meta.json():
+                remote_ts = str(meta.json()[0].get("updated_at") or "")
+                if remote_ts and remote_ts == _hmis_last_queue_updated_at:
+                    return
+        res = session.get(
+            f"{SUPABASE_REST_URL}?path=eq.{HMIS_CRAWLER_QUEUE_PATH}&select=data,updated_at",
+            timeout=10,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if res.status_code != 200 or not res.json():
+            return
+        row0 = res.json()[0]
+        if row0.get("updated_at"):
+            _hmis_last_queue_updated_at = str(row0.get("updated_at"))
+        data_obj = row0.get("data") or {}
+        jobs = data_obj.get("jobs") if isinstance(data_obj, dict) else []
+        if not isinstance(jobs, list) or not jobs:
+            return
+
+        pending = [j for j in jobs if isinstance(j, dict) and j.get("jobId") and j["jobId"] not in _hmis_processed_job_ids]
+        if not pending:
+            return
+
+        for job in pending:
+            jid = str(job["jobId"])
+            _hmis_processed_job_ids.add(jid)
+            log(f"[HMIS Crawler] Running job {jid} (action={job.get('action')})")
+            _hmis_process_job(job)
+
+        # Prune processed jobs from Supabase queue
+        remaining = [j for j in jobs if isinstance(j, dict) and j.get("jobId") not in _hmis_processed_job_ids]
+        if len(remaining) != len(jobs):
+            session.post(
+                SUPABASE_REST_URL,
+                headers={**session.headers, "Prefer": "resolution=merge-duplicates"},
+                json={"path": HMIS_CRAWLER_QUEUE_PATH, "data": {"jobs": remaining}, "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+                timeout=10,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+    except Exception:
+        pass
+
+
+def _hmis_crawler_worker_loop() -> None:
+    log(f"[HMIS Crawler] Background queue worker started (poll every {HMIS_CRAWLER_POLL_SEC:.0f}s).")
+    while True:
+        _hmis_poll_queue_once()
+        time.sleep(max(2.0, HMIS_CRAWLER_POLL_SEC))
+
+
+def _start_hmis_crawler_worker() -> None:
+    global _hmis_worker_started
+    with _hmis_lock:
+        if _hmis_worker_started:
+            return
+        _hmis_worker_started = True
+    t = threading.Thread(target=_hmis_crawler_worker_loop, name="hmis-crawler-worker", daemon=True)
+    t.start()
+
+
 def handle_shutdown(signum: int, frame: Any) -> None:
     """Graceful termination handler."""
     log(f"Received exit signal ({signum}). Shutting down sync service cleanly.")
@@ -8191,6 +9296,7 @@ if __name__ == "__main__":
 
     _last_hb_ts = time.time()
     _last_ctrl_ts = time.time()
+    _start_hmis_crawler_worker()
 
     while True:
         check_cairo_day_rollover()

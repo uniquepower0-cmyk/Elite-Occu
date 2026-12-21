@@ -11,6 +11,10 @@
       "memory": 1024,
       "maxDuration": 60,
       "includeFiles": "fonts/**,header_bg.webp,header_bg.png,node_modules/sharp/**,node_modules/@img/**"
+    },
+    "api/render-pdf.ts": {
+      "memory": 1024,
+      "maxDuration": 30
     }
   },
   "crons": [
@@ -44,6 +48,6 @@
     }
   ],
   "rewrites": [
-    { "source": "/api/((?!ping$).*)", "destination": "/api/index" }
+    { "source": "/api/((?!ping$|render-pdf$).*)", "destination": "/api/index" }
   ]
 }
