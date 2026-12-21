@@ -7,6 +7,7 @@ import type ExcelJS from 'exceljs';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import {
   ALL_HMIS_CATEGORIES,
   buildDatePickerView,
@@ -22479,12 +22480,15 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
 
     if (event === 'document') {
       const fileName = String(body.fileName || 'hmis_report.html').trim();
-      const htmlContent = String(body.htmlContent || '');
       const caption = String(body.caption || fileName).slice(0, 950);
-      if (!htmlContent) {
-        return res.status(400).json({ success: false, error: 'Missing htmlContent.' });
+      let htmlBuf: Buffer;
+      if (typeof body.htmlGzipBase64 === 'string' && body.htmlGzipBase64.trim()) {
+        htmlBuf = zlib.gunzipSync(Buffer.from(body.htmlGzipBase64, 'base64'));
+      } else if (typeof body.htmlContent === 'string' && body.htmlContent) {
+        htmlBuf = Buffer.from(body.htmlContent, 'utf8');
+      } else {
+        return res.status(400).json({ success: false, error: 'Missing htmlContent or htmlGzipBase64.' });
       }
-      const htmlBuf = Buffer.from(htmlContent, 'utf8');
       await telegramBotService.sendDocument({
         chatId,
         fileBuffer: htmlBuf,
@@ -22498,10 +22502,12 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
 
     if (event === 'complete') {
       const c = body.counts || {};
+      const deliveryErrors = Array.isArray(body.deliveryErrors) ? body.deliveryErrors.filter(Boolean) : [];
       const lines = [
         `✅ HMIS Crawl Complete — ${body.patientName || session?.selectedPatient?.name || 'Patient'} (MRN: ${body.mrn || session?.selectedPatient?.mrn || 'N/A'})`,
         `• Delivered ${body.filesSent || 0} combined A4 HTML file(s)`,
         `• Items included: Rad ${c.radiology || 0} · Lab ${c.lab || 0} · Med Rep ${c.medical_reports || 0} · IP Inv ${c.invoice_inpatient || 0} · ER Inv ${c.invoice_er || 0}`,
+        ...(deliveryErrors.length > 0 ? [`⚠️ Delivery warnings: ${deliveryErrors.slice(0, 3).join(' | ')}`] : []),
         'Tap "📄 Convert to PDF" below any file if you need an A4 PDF.',
       ];
       await telegramBotService.sendMessage(chatId, lines.join('\n'));

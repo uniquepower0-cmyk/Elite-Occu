@@ -92,6 +92,7 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertIn("2026-12-21 — Chemistry", html_multi)
 
     def test_callback_signs_hmac_and_gzips_large_payload(self) -> None:
+        import base64
         captured = {}
 
         def fake_post(url: str, data=None, headers=None, timeout=45):
@@ -105,14 +106,18 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             patch.dict("os.environ", {"SUPABASE_KEY": "test-secret"}),
             patch.object(bridge, "get_app_base_urls", return_value=["https://elite-occu.vercel.app"]),
         ):
-            ok = bridge._hmis_post_callback({"event": "document", "htmlContent": big_html}, post_fn=fake_post)
+            ok, err = bridge._hmis_post_callback({"event": "document", "htmlContent": big_html}, post_fn=fake_post)
 
         self.assertTrue(ok)
+        self.assertEqual(err, "")
         self.assertEqual(captured["url"], "https://elite-occu.vercel.app/api/internal/hmis-crawler-callback")
-        self.assertEqual(captured["headers"].get("Content-Encoding"), "gzip")
+        self.assertNotIn("Content-Encoding", captured["headers"])
         self.assertIn("X-VIP-Alert-Signature", captured["headers"])
-        decompressed = json.loads(gzip.decompress(captured["data"]).decode("utf-8"))
-        self.assertEqual(len(decompressed["htmlContent"]), len(big_html))
+        body_json = json.loads(captured["data"].decode("utf-8"))
+        self.assertIn("htmlGzipBase64", body_json)
+        self.assertNotIn("htmlContent", body_json)
+        decompressed = gzip.decompress(base64.b64decode(body_json["htmlGzipBase64"])).decode("utf-8")
+        self.assertEqual(len(decompressed), len(big_html))
 
 
 if __name__ == "__main__":

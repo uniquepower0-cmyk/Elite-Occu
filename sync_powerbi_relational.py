@@ -24,6 +24,7 @@ import uuid
 import json
 import hmac
 import gzip
+import base64
 import html as html_lib
 import hashlib
 import signal
@@ -8810,12 +8811,19 @@ def hmis_scan_patient_inventory(
     return counts, date_range
 
 
-def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) -> bool:
+def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) -> tuple[bool, str]:
     secret = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or SUPABASE_KEY or "").strip()
     if not secret:
         log("[HMIS Crawler] Missing SUPABASE_KEY; cannot sign callback.", level="warning")
-        return False
-    raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return False, "Missing SUPABASE_KEY"
+    # Always send plain application/json (no Content-Encoding: gzip) so Vercel proxy & Express rawBody HMAC match 100%.
+    # Compress large htmlContent inside JSON as htmlGzipBase64 (~15-20x smaller).
+    outbound = dict(payload)
+    if isinstance(outbound.get("htmlContent"), str) and len(outbound["htmlContent"].encode("utf-8")) > 64 * 1024:
+        gz_bytes = gzip.compress(outbound["htmlContent"].encode("utf-8"))
+        outbound["htmlGzipBase64"] = base64.b64encode(gz_bytes).decode("ascii")
+        del outbound["htmlContent"]
+    raw_body = json.dumps(outbound, ensure_ascii=False, separators=(",", ":"))
     raw_bytes = raw_body.encode("utf-8")
     ts_sec = int(time.time())
     sig = sign_vip_sync_events_payload(raw_body, ts_sec, secret)
@@ -8824,22 +8832,21 @@ def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) 
         "X-VIP-Alert-Timestamp": str(ts_sec),
         "X-VIP-Alert-Signature": sig,
     }
-    send_bytes = raw_bytes
-    if len(raw_bytes) > 256 * 1024:
-        send_bytes = gzip.compress(raw_bytes)
-        headers["Content-Encoding"] = "gzip"
 
     poster = post_fn or requests.post
+    last_err = "no app URLs"
     for base in get_app_base_urls():
         url = f"{base}/api/internal/hmis-crawler-callback"
         try:
-            res = poster(url, data=send_bytes, headers=headers, timeout=45)
+            res = poster(url, data=raw_bytes, headers=headers, timeout=45)
             if 200 <= getattr(res, "status_code", 0) < 300:
-                return True
-            log(f"[HMIS Crawler] Callback {url} HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:160]}", level="warning")
+                return True, ""
+            last_err = f"HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:120]}"
+            log(f"[HMIS Crawler] Callback {url} {last_err}", level="warning")
         except Exception as exc:
+            last_err = str(exc)[:120]
             log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
-    return False
+    return False, last_err
 
 
 def _hmis_process_job(job: dict[str, Any]) -> None:
@@ -9092,6 +9099,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 ("ER_Invoice", "ER Invoice", inv_er_sections),
             ]
             files_sent = 0
+            delivery_errors: list[str] = []
             for file_prefix, cat_label, secs in categories:
                 if not secs:
                     continue
@@ -9099,7 +9107,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 combined_html = hmis_combine_category_html(
                     f"{cat_label} - {pname}", cat_label, pname, mrn, secs
                 )
-                ok = _hmis_post_callback({
+                ok, err_msg = _hmis_post_callback({
                     "event": "document",
                     "sessionId": session_id,
                     "chatId": chat_id,
@@ -9110,6 +9118,8 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 })
                 if ok:
                     files_sent += 1
+                else:
+                    delivery_errors.append(f"{cat_label}: {err_msg}")
 
             _hmis_post_callback({
                 "event": "complete",
@@ -9118,6 +9128,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 "patientName": pname,
                 "mrn": mrn,
                 "filesSent": files_sent,
+                "deliveryErrors": delivery_errors,
                 "counts": {
                     "medical_reports": len(med_sections),
                     "radiology": len(rad_sections),
