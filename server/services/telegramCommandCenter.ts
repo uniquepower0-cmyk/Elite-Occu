@@ -255,6 +255,9 @@ export function buildAdminInlineKeyboard(): TelegramInlineKeyboardMarkup {
         { text: 'WhatsApp Excel (Confirm)', callback_data: 'cc:wa_ask:combined_excel' },
         { text: 'WhatsApp Images (Confirm)', callback_data: 'cc:wa_ask:refined_images' },
       ],
+      [
+        { text: '🏥 Nurse Discharge (HMIS)', callback_data: 'cc:nd_open' },
+      ],
     ],
   };
 }

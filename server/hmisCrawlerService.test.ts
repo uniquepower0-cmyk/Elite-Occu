@@ -3,11 +3,15 @@ import {
   buildDatePickerView,
   buildEpisodePickerView,
   buildHmisPdfButtonMarkup,
+  buildNurseDischargeCaseView,
+  buildNurseDischargeConfirmView,
+  buildNurseDischargeListView,
   buildPatientPickerView,
   buildPreviewView,
   defaultSelectedTypesFromCounts,
   extractHmisCommandQuery,
   formatInvoiceModeLabel,
+  getAllowedDischargeActions,
   HMIS_PDF_CALLBACK_DATA,
   nextInvoiceMode,
   normalizeHmisDigits,
@@ -16,9 +20,10 @@ import {
   pruneHmisJobs,
   totalInventoryCount,
   type HmisCrawlerSession,
+  type HmisNurseDischargeCase,
 } from './services/hmisCrawlerService';
 import { TelegramBotService, type TelegramUpdate } from './services/telegramBotService';
-import { buildPatient360InlineKeyboard } from './services/telegramCommandCenter';
+import { buildAdminInlineKeyboard, buildPatient360InlineKeyboard } from './services/telegramCommandCenter';
 
 describe('hmisCrawlerService helpers', () => {
   it('parses /hmis command queries and normalizes Arabic-Indic digits & dates', () => {
@@ -150,6 +155,70 @@ describe('hmisCrawlerService helpers', () => {
       now
     );
     expect(kept.map((j) => j.jobId)).toEqual(['new']);
+  });
+
+  it('builds Nurse Portal discharge list, case, and confirm views with valid callbacks <= 64 bytes', () => {
+    const adminKb = buildAdminInlineKeyboard();
+    const adminCallbacks = adminKb.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(adminCallbacks).toContain('cc:nd_open');
+
+    const medCase: HmisNurseDischargeCase = {
+      episodeGuid: 'ep-med',
+      bedGuid: 'bed-1',
+      patientGuid: 'pat-1',
+      mrn: '31550',
+      name: 'Ahmed Ali',
+      bed: 'Bed 401',
+      structure: 'Floor 4',
+      admissionStatus: 'MedicalDischarge',
+      hasDischargeRequest: false,
+    };
+    const finCaseNoReq: HmisNurseDischargeCase = {
+      ...medCase,
+      episodeGuid: 'ep-fin-1',
+      bed: 'Bed 402',
+      admissionStatus: 'FinancialDischarge',
+      hasDischargeRequest: false,
+    };
+    const finCaseReq: HmisNurseDischargeCase = {
+      ...finCaseNoReq,
+      episodeGuid: 'ep-fin-2',
+      bed: 'Bed 403',
+      hasDischargeRequest: true,
+    };
+
+    expect(getAllowedDischargeActions(medCase)).toEqual(['cancel_medical']);
+    expect(getAllowedDischargeActions(finCaseNoReq)).toEqual(['cancel_financial']);
+    expect(getAllowedDischargeActions(finCaseReq)).toEqual(['physical_discharge', 'cancel_financial']);
+
+    const session: HmisCrawlerSession = {
+      sessionId: 'nd_abcd1234',
+      chatId: '999',
+      step: 'nd_list',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      selectedTypes: [],
+      dateMode: 'all',
+      nurseDischargeCases: [medCase, finCaseReq],
+      selectedDischargeIdx: 1,
+      pendingDischargeAction: 'physical_discharge',
+    };
+
+    const listView = buildNurseDischargeListView(session);
+    const caseView = buildNurseDischargeCaseView(session);
+    const confirmView = buildNurseDischargeConfirmView(session);
+
+    expect(listView.text).toContain('Medical Discharge: 1');
+    expect(listView.text).toContain('Financial Discharge: 1');
+    expect(caseView.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data)).toContain(
+      'cc:nd_a:nd_abcd1234:physical_discharge'
+    );
+    expect(confirmView.text).toContain('No patient SMS will be sent');
+    for (const view of [listView, caseView, confirmView]) {
+      for (const b of view.replyMarkup.inline_keyboard.flat()) {
+        expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
+    }
   });
 });
 

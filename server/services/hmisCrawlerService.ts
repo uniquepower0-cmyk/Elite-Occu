@@ -12,6 +12,27 @@ export type HmisDateMode = 'all' | 'today' | 'last_7d' | 'specific';
 
 export type HmisInvoiceMode = 'detailed_date' | 'summarized' | 'both';
 
+export type HmisNurseDischargeStatus = 'MedicalDischarge' | 'FinancialDischarge';
+
+export type HmisNurseDischargeAction =
+  | 'cancel_medical'
+  | 'cancel_financial'
+  | 'physical_discharge';
+
+export interface HmisNurseDischargeCase {
+  episodeGuid: string;
+  bedGuid: string;
+  patientGuid: string;
+  mrn: string;
+  name: string;
+  nameEn?: string;
+  bed: string;
+  structure?: string;
+  admissionStatus: HmisNurseDischargeStatus;
+  hasDischargeRequest: boolean;
+  admissionDate?: string;
+}
+
 export interface HmisPatientSummary {
   patientGuid: string;
   name: string;
@@ -47,7 +68,11 @@ export interface HmisCrawlerSession {
     | 'preview'
     | 'awaiting_date'
     | 'fetching'
-    | 'done';
+    | 'done'
+    | 'nd_list'
+    | 'nd_case'
+    | 'nd_confirm'
+    | 'awaiting_nd_search';
   createdAt: string;
   updatedAt: string;
   query?: string;
@@ -62,11 +87,22 @@ export interface HmisCrawlerSession {
   targetDate?: string;
   invoiceMode?: HmisInvoiceMode;
   statusMessageId?: number;
+  nurseDischargeCases?: HmisNurseDischargeCase[];
+  nurseDischargeSearch?: string;
+  selectedDischargeIdx?: number;
+  pendingDischargeAction?: HmisNurseDischargeAction;
 }
 
 export interface HmisCrawlerJob {
   jobId: string;
-  action: 'search' | 'episodes' | 'preview' | 'fetch' | 'quick_fetch';
+  action:
+    | 'search'
+    | 'episodes'
+    | 'preview'
+    | 'fetch'
+    | 'quick_fetch'
+    | 'nurse_discharge_list'
+    | 'nurse_discharge_exec';
   sessionId: string;
   chatId: string;
   createdAt: string;
@@ -508,7 +544,13 @@ export class HmisCrawlerStore {
     const map = await this.getSessions();
     const target = String(chatId);
     const matching = Object.values(map)
-      .filter((s) => String(s.chatId) === target && (s.step === 'awaiting_query' || s.step === 'awaiting_date'))
+      .filter(
+        (s) =>
+          String(s.chatId) === target &&
+          (s.step === 'awaiting_query' ||
+            s.step === 'awaiting_date' ||
+            s.step === 'awaiting_nd_search')
+      )
       .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''));
     return matching[0] || null;
   }
@@ -546,4 +588,144 @@ export class HmisCrawlerStore {
     await this.writeNode(HMIS_QUEUE_PATH, { jobs });
     return newJob;
   }
+}
+
+export function getAllowedDischargeActions(
+  item: HmisNurseDischargeCase
+): HmisNurseDischargeAction[] {
+  if (item.admissionStatus === 'MedicalDischarge') {
+    return ['cancel_medical'];
+  }
+  if (item.admissionStatus === 'FinancialDischarge') {
+    return item.hasDischargeRequest
+      ? ['physical_discharge', 'cancel_financial']
+      : ['cancel_financial'];
+  }
+  return [];
+}
+
+export function formatNurseDischargeActionLabel(action: HmisNurseDischargeAction): string {
+  switch (action) {
+    case 'cancel_medical':
+      return '↩️ Cancel Medical Discharge';
+    case 'cancel_financial':
+      return '↩️ Cancel Financial Discharge';
+    case 'physical_discharge':
+      return '🚪 Physical Discharge';
+  }
+}
+
+export function buildNurseDischargeListView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const cases = session.nurseDischargeCases || [];
+  const medCount = cases.filter((c) => c.admissionStatus === 'MedicalDischarge').length;
+  const finCount = cases.filter((c) => c.admissionStatus === 'FinancialDischarge').length;
+  const searchNote = session.nurseDischargeSearch
+    ? `\n• Filter: "${session.nurseDischargeSearch}"`
+    : '';
+  const lines = [
+    `🏥 HMIS Nurse Portal — Discharge Cases (${cases.length})${searchNote}`,
+    `• 🟡 Medical Discharge: ${medCount} · 🟢 Financial Discharge: ${finCount}`,
+    cases.length > 0
+      ? 'Tap a patient below to see valid discharge actions:'
+      : 'No active Medical/Financial Discharge cases match.',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  cases.slice(0, 12).forEach((c, idx) => {
+    const badge = c.admissionStatus === 'FinancialDischarge' ? '🟢 Fin' : '🟡 Med';
+    const bed = (c.bed || 'Bed').slice(0, 12);
+    const nm = (c.name || c.nameEn || c.mrn || 'Patient').slice(0, 22);
+    rows.push([
+      {
+        text: `${badge} | ${bed} — ${nm}`,
+        callback_data: `cc:nd_p:${sid}:${idx}`,
+      },
+    ]);
+  });
+  rows.push([
+    { text: '🔎 Search Room/MRN', callback_data: `cc:nd_s:${sid}` },
+    { text: '🔄 Refresh', callback_data: `cc:nd_r:${sid}` },
+  ]);
+  rows.push([{ text: '❌ Close', callback_data: `cc:nd_x:${sid}` }]);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildNurseDischargeCaseView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const idx = session.selectedDischargeIdx ?? -1;
+  const c = session.nurseDischargeCases?.[idx];
+  if (!c) {
+    return buildNurseDischargeListView(session);
+  }
+  const allowed = getAllowedDischargeActions(c);
+  const statusBadge =
+    c.admissionStatus === 'FinancialDischarge'
+      ? `🟢 Financial Discharge${c.hasDischargeRequest ? ' (Discharge Request Ready)' : ' (Awaiting Discharge Request)'}`
+      : '🟡 Medical Discharge';
+  const lines = [
+    `🏥 Nurse Portal Case — ${c.bed || 'Bed N/A'}`,
+    `• Patient: ${c.name || c.nameEn || 'Unknown'}`,
+    `• MRN: ${c.mrn || 'N/A'}`,
+    ...(c.structure ? [`• Unit: ${c.structure}`] : []),
+    ...(c.admissionDate ? [`• Admitted: ${c.admissionDate.replace('T', ' ').split('.')[0]}`] : []),
+    `• HMIS Status: ${statusBadge}`,
+    '',
+    'Select an action (confirmation required):',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = allowed.map((act) => [
+    {
+      text: formatNurseDischargeActionLabel(act),
+      callback_data: `cc:nd_a:${sid}:${act}`,
+    },
+  ]);
+  rows.push([
+    { text: '⬅️ Back to List', callback_data: `cc:nd_b:${sid}` },
+    { text: '❌ Close', callback_data: `cc:nd_x:${sid}` },
+  ]);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildNurseDischargeConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const idx = session.selectedDischargeIdx ?? -1;
+  const c = session.nurseDischargeCases?.[idx];
+  const act = session.pendingDischargeAction;
+  if (!c || !act) {
+    return buildNurseDischargeListView(session);
+  }
+  const label = formatNurseDischargeActionLabel(act);
+  const warn =
+    act === 'physical_discharge'
+      ? '\n\n⚠️ This closes the HMIS episode and marks the bed VacantDirty (cannot be undone from Nurse Portal). No patient SMS will be sent.'
+      : '\n\nThis updates the live HMIS Nurse Portal order immediately.';
+  const text = [
+    `⚠️ Confirm ${label}`,
+    `• Patient: ${c.name || c.nameEn || 'Unknown'}`,
+    `• Bed: ${c.bed || 'N/A'} | MRN: ${c.mrn || 'N/A'}`,
+    `• Current Status: ${c.admissionStatus}${warn}`,
+  ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Confirm', callback_data: `cc:nd_c:${sid}:${act}` },
+          { text: '⬅️ Back', callback_data: `cc:nd_p:${sid}:${idx}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:nd_x:${sid}` }],
+      ],
+    },
+  };
 }

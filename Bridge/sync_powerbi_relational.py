@@ -8121,6 +8121,7 @@ HMIS_CRAWLER_BURST_WINDOW_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_BURS
 HMIS_CRAWLER_MAX_WORKERS: Final[int] = max(2, int(os.getenv("HMIS_CRAWLER_MAX_WORKERS", "6")))
 HMIS_EPISODE_CACHE_TTL_SEC: Final[float] = float(os.getenv("HMIS_EPISODE_CACHE_TTL_SEC", "600.0"))
 HMIS_EPISODE_CACHE_MAX_ENTRIES: Final[int] = 120
+HMIS_DISCHARGE_ACTIONS_DRY_RUN: Final[bool] = os.getenv("HMIS_DISCHARGE_ACTIONS_DRY_RUN", "0").lower() in ("1", "true", "yes")
 HMIS_DEFAULT_PHYS_ID: Final[str] = "5cf2c183-c610-4f46-ad75-6416522b5bb4"
 HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
     "medicalreport",
@@ -8132,6 +8133,7 @@ HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
 _HMIS_ARABIC_INDIC_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 _hmis_cached_token: str = ""
+_hmis_cached_uid: str = ""
 _hmis_cached_logo_uri: Optional[str] = None
 _hmis_last_queue_updated_at: str = ""
 _hmis_processed_job_ids: set[str] = set()
@@ -8291,10 +8293,10 @@ def hmis_matches_date_filter(
     return d_from <= item_day <= d_to
 
 
-def _hmis_get_token(force_refresh: bool = False) -> str:
-    global _hmis_cached_token
-    if _hmis_cached_token and not force_refresh:
-        return _hmis_cached_token
+def _hmis_get_token_info(force_refresh: bool = False) -> tuple[str, str]:
+    global _hmis_cached_token, _hmis_cached_uid
+    if _hmis_cached_token and _hmis_cached_uid and not force_refresh:
+        return _hmis_cached_token, _hmis_cached_uid
     if not HMIS_USER or not HMIS_PASS:
         raise RuntimeError("Missing ELITE_USER / ELITE_PASS in bridge .env")
     res = _hmis_get_http_session().post(
@@ -8303,10 +8305,18 @@ def _hmis_get_token(force_refresh: bool = False) -> str:
         timeout=20,
     )
     res.raise_for_status()
-    tok = str((res.json() or {}).get("access_token") or "").strip()
+    tok_json = res.json() or {}
+    tok = str(tok_json.get("access_token") or "").strip()
+    uid = str(tok_json.get("UID") or tok_json.get("userID") or "").strip()
     if not tok:
         raise RuntimeError("HMIS /Elite/api/Token returned no access_token")
     _hmis_cached_token = tok
+    _hmis_cached_uid = uid
+    return tok, uid
+
+
+def _hmis_get_token(force_refresh: bool = False) -> str:
+    tok, _uid = _hmis_get_token_info(force_refresh=force_refresh)
     return tok
 
 
@@ -10236,6 +10246,138 @@ def _hmis_execute_fetch(
     })
 
 
+def hmis_list_nurse_discharge_cases(search: str = "") -> list[dict[str, Any]]:
+    """Lists live Nurse Portal MedicalDischarge & FinancialDischarge cases (excluding companion beds)."""
+    _tok, uid = _hmis_get_token_info(force_refresh=False)
+    beds = _hmis_get_json(
+        "NursingModule/api/Inpatient/GetHospitalStructure_Nurse_Modified",
+        params={
+            "patientSearch": "",
+            "roomSearch": "",
+            "empGUID": uid,
+            "MedicalEntity": HMIS_MEDICAL_ENTITY,
+        },
+        timeout=45,
+    )
+    q = hmis_normalize_digits(search).lower()
+    out: list[dict[str, Any]] = []
+    for b in beds if isinstance(beds, list) else []:
+        if not isinstance(b, dict):
+            continue
+        status = str(b.get("AdmissionStatus") or "").strip()
+        if status not in ("MedicalDischarge", "FinancialDischarge"):
+            continue
+        bed_name = str(b.get("BedName_EN") or "").strip()
+        if b.get("IsForCompanion") is True or b.get("CompanionGUID") or is_companion_bed(bed_name):
+            continue
+        name_ar = str(b.get("EnglishFullName") or b.get("ArabicFullName") or "").strip()
+        name_en = str(b.get("ArabicFullName") or "").strip()
+        mrn = str(b.get("PatientBarcode") or b.get("PatientID") or "").strip()
+        structure = str(b.get("FloorStructureName_EN") or "").strip()
+        if q:
+            haystack = " ".join([bed_name, structure, mrn, hmis_normalize_mrn_core(mrn), name_ar, name_en]).lower()
+            if q not in haystack and hmis_normalize_mrn_core(q) not in hmis_normalize_mrn_core(mrn):
+                continue
+        has_req_raw = b.get("HasDischargeRequest")
+        has_req = has_req_raw is True or str(has_req_raw or "").strip().upper() == "TRUE"
+        out.append({
+            "episodeGuid": str(b.get("EpisodeGUID") or b.get("PatientAdmissionGUID") or "").strip(),
+            "bedGuid": str(b.get("BedGUID") or "").strip(),
+            "patientGuid": str(b.get("PatientGUID") or "").strip(),
+            "mrn": mrn,
+            "name": name_ar,
+            "nameEn": name_en,
+            "bed": bed_name,
+            "structure": structure,
+            "admissionStatus": status,
+            "hasDischargeRequest": has_req,
+            "admissionDate": str(b.get("AdmissionDate") or "").strip(),
+        })
+    out.sort(key=lambda x: (0 if x["admissionStatus"] == "FinancialDischarge" else 1, x["bed"].lower()))
+    return out
+
+
+_HMIS_DISCHARGE_LABELS: Final[dict[str, str]] = {
+    "cancel_medical": "Cancel Medical Discharge",
+    "cancel_financial": "Cancel Financial Discharge",
+    "physical_discharge": "Physical Discharge",
+}
+
+
+def hmis_execute_nurse_discharge_action(
+    case: dict[str, Any],
+    action: str,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Executes Cancel Medical / Cancel Financial / Physical Discharge via exact Nurse Portal endpoints (skips patient SMS)."""
+    act = str(action or "").strip().lower()
+    ep_guid = str(case.get("episodeGuid") or "").strip()
+    bed_guid = str(case.get("bedGuid") or "").strip()
+    pat_guid = str(case.get("patientGuid") or "").strip()
+    mrn = str(case.get("mrn") or "N/A").strip()
+    bed = str(case.get("bed") or "N/A").strip()
+    pname = str(case.get("name") or case.get("nameEn") or mrn).strip()
+    label = _HMIS_DISCHARGE_LABELS.get(act, act)
+
+    if act not in _HMIS_DISCHARGE_LABELS:
+        return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": f"Unsupported action: {act}"}
+    if not ep_guid:
+        return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": "Missing episodeGUID for selected patient."}
+    if act == "physical_discharge" and (not bed_guid or not pat_guid):
+        return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": "Missing bedGUID or patientGUID for Physical Discharge."}
+
+    log(f"[HMIS Discharge] Requested by chat={requested_by} | action={act} | mrn={mrn} | bed={bed} | ep={ep_guid} | dry_run={HMIS_DISCHARGE_ACTIONS_DRY_RUN}")
+    if HMIS_DISCHARGE_ACTIONS_DRY_RUN:
+        msg = f"[DRY-RUN] Would execute {label} for {pname} (Bed {bed}, MRN {mrn}). No HMIS write performed."
+        return {"ok": True, "dryRun": True, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": msg}
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        if act == "cancel_medical":
+            _hmis_get_json(
+                "NursingModule/api/Inpatient/CancelMedicalOrders",
+                params={"episodeGUID": ep_guid, "employeeID": uid},
+                timeout=30,
+            )
+            msg = "Medical Discharge Order Canceled Successfully."
+        elif act == "cancel_financial":
+            res = _hmis_get_json(
+                "NursingModule/api/Inpatient/CancelFinancialOrders",
+                params={"episodeGUID": ep_guid, "employeeID": uid, "patientGUID": pat_guid},
+                timeout=30,
+            )
+            msg = (
+                "Financial Discharge Order Canceled Successfully."
+                if res is True
+                else "Financial Discharge Cancel Request Sent Successfully."
+            )
+        else:
+            # Physical Discharge — updates bed to VacantDirty & closes episode ONLY (skips PhysicalDischargeSMS)
+            _hmis_post_json(
+                "NursingModule/api/Inpatient/ApplyStatusWithPatient_NursePortal",
+                {
+                    "Name": uid,
+                    "ValueString": ep_guid,
+                    "ValueString5": "CloseEpisode",
+                    "ID": bed_guid,
+                    "ValueString4": "PhysicalDischarge",
+                    "Code": "VacantDirty",
+                    "ValueString2": pat_guid,
+                },
+                timeout=30,
+            )
+            msg = "Physical Discharge completed (bed marked VacantDirty, episode closed, no patient SMS sent)."
+
+        log(f"[HMIS Discharge] SUCCESS | action={act} | mrn={mrn} | bed={bed} | {msg}")
+        return {"ok": True, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": msg}
+    except Exception as exc:
+        err_msg = str(exc)[:220]
+        if act == "physical_discharge" and ("400" in err_msg or "500" in err_msg):
+            err_msg = f"Unable to discharge (patient invoice may still be open): {err_msg}"
+        log(f"[HMIS Discharge] FAILED | action={act} | mrn={mrn} | bed={bed} | {err_msg}", level="warning")
+        return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": err_msg}
+
+
 def _hmis_process_job(job: dict[str, Any]) -> None:
     action = str(job.get("action") or "").strip().lower()
     session_id = str(job.get("sessionId") or "").strip()
@@ -10245,6 +10387,33 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
         return
 
     try:
+        if action == "nurse_discharge_list":
+            search = str(payload.get("search") or "").strip()
+            cases = hmis_list_nurse_discharge_cases(search=search)
+            _hmis_post_callback({
+                "event": "nurse_discharge_list",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "search": search,
+                "cases": cases,
+            })
+            return
+
+        if action == "nurse_discharge_exec":
+            case = payload.get("case") if isinstance(payload.get("case"), dict) else {}
+            act = str(payload.get("action") or "").strip()
+            requested_by = str(payload.get("requestedByChatId") or chat_id)
+            result = hmis_execute_nurse_discharge_action(case, act, requested_by=requested_by)
+            _hmis_post_callback({
+                "event": "nurse_discharge_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
         if action == "search":
             query = str(payload.get("query") or "").strip()
             matches = hmis_search_patients(query)

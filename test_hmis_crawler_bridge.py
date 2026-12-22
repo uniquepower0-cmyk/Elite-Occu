@@ -361,6 +361,61 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertTrue(bridge._hmis_is_job_expired({"createdAt": old_iso}, max_age_sec=600.0, now_ts=now))
         self.assertFalse(bridge._hmis_is_job_expired({"createdAt": fresh_iso}, max_age_sec=600.0, now_ts=now))
 
+    def test_nurse_discharge_list_and_actions(self) -> None:
+        raw_beds = [
+            {"AdmissionStatus": "Admitted", "BedName_EN": "Bed 400", "PatientBarcode": "1"},
+            {"AdmissionStatus": "MedicalDischarge", "BedName_EN": "Bed 401", "PatientBarcode": "0000010001", "EnglishFullName": "مريض 1", "EpisodeGUID": "ep-1", "BedGUID": "b-1", "PatientGUID": "p-1"},
+            {"AdmissionStatus": "FinancialDischarge", "BedName_EN": "Bed 402", "PatientBarcode": "0000010002", "EnglishFullName": "مريض 2", "EpisodeGUID": "ep-2", "BedGUID": "b-2", "PatientGUID": "p-2", "HasDischargeRequest": "TRUE"},
+            {"AdmissionStatus": "FinancialDischarge", "BedName_EN": "Bed 405 C", "PatientBarcode": "0000010003", "EnglishFullName": "مرافق", "EpisodeGUID": "ep-3", "BedGUID": "b-3", "PatientGUID": "p-3", "IsForCompanion": True},
+        ]
+        with (
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok", "uid-1")),
+            patch.object(bridge, "_hmis_get_json", return_value=raw_beds),
+        ):
+            cases = bridge.hmis_list_nurse_discharge_cases()
+            self.assertEqual(len(cases), 2)
+            # FinancialDischarge sorted first, companion excluded
+            self.assertEqual(cases[0]["admissionStatus"], "FinancialDischarge")
+            self.assertTrue(cases[0]["hasDischargeRequest"])
+            self.assertEqual(cases[1]["admissionStatus"], "MedicalDischarge")
+
+            filtered = bridge.hmis_list_nurse_discharge_cases(search="401")
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(filtered[0]["bed"], "Bed 401")
+
+        # Execute all 3 actions (mocked, no live HMIS mutation)
+        with (
+            patch.object(bridge, "HMIS_DISCHARGE_ACTIONS_DRY_RUN", False),
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok", "uid-1")),
+            patch.object(bridge, "_hmis_get_json", return_value=True) as mock_get,
+            patch.object(bridge, "_hmis_post_json", return_value={}) as mock_post,
+        ):
+            r_med = bridge.hmis_execute_nurse_discharge_action(cases[1], "cancel_medical", requested_by="42")
+            self.assertTrue(r_med["ok"])
+            self.assertEqual(mock_get.call_args.args[0], "NursingModule/api/Inpatient/CancelMedicalOrders")
+
+            r_fin = bridge.hmis_execute_nurse_discharge_action(cases[0], "cancel_financial", requested_by="42")
+            self.assertTrue(r_fin["ok"])
+            self.assertIn("Canceled Successfully", r_fin["message"])
+            self.assertEqual(mock_get.call_args.args[0], "NursingModule/api/Inpatient/CancelFinancialOrders")
+
+            r_phy = bridge.hmis_execute_nurse_discharge_action(cases[0], "physical_discharge", requested_by="42")
+            self.assertTrue(r_phy["ok"])
+            self.assertEqual(mock_post.call_args.args[0], "NursingModule/api/Inpatient/ApplyStatusWithPatient_NursePortal")
+            self.assertEqual(mock_post.call_args.args[1]["Code"], "VacantDirty")
+            self.assertEqual(mock_post.call_args.args[1]["ValueString4"], "PhysicalDischarge")
+            self.assertEqual(mock_post.call_args.args[1]["ValueString5"], "CloseEpisode")
+
+        # Dry-run kill-switch never calls HMIS write endpoints
+        with (
+            patch.object(bridge, "HMIS_DISCHARGE_ACTIONS_DRY_RUN", True),
+            patch.object(bridge, "_hmis_post_json") as mock_post_dry,
+        ):
+            r_dry = bridge.hmis_execute_nurse_discharge_action(cases[0], "physical_discharge", requested_by="42")
+            self.assertTrue(r_dry["ok"])
+            self.assertTrue(r_dry["dryRun"])
+            mock_post_dry.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

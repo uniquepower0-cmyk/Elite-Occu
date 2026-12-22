@@ -13,11 +13,16 @@ import {
   buildDatePickerView,
   buildEpisodePickerView,
   buildHmisPdfButtonMarkup,
+  buildNurseDischargeCaseView,
+  buildNurseDischargeConfirmView,
+  buildNurseDischargeListView,
   buildPatientPickerView,
   buildPreviewView,
   defaultSelectedTypesFromCounts,
   formatInvoiceModeLabel,
+  formatNurseDischargeActionLabel,
   generateShortId,
+  getAllowedDischargeActions,
   HmisCrawlerStore,
   nextInvoiceMode,
   parseHmisCommandInput,
@@ -27,6 +32,7 @@ import {
   type HmisCrawlerSession,
   type HmisDateMode,
   type HmisInvoiceMode,
+  type HmisNurseDischargeAction,
 } from './server/services/hmisCrawlerService.js';
 import {
   greenApiService,
@@ -21342,6 +21348,22 @@ const telegramBotHandlers: TelegramBotHandlers = {
     const store = new HmisCrawlerStore(supabaseAdmin);
     const active = await store.getActiveChatSession(chatId);
     if (!active) return null;
+    if (active.step === 'awaiting_nd_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Nurse Portal discharge actions.' };
+      }
+      const q = String(text || '').trim();
+      if (!q) return null;
+      await store.saveSession({ ...active, step: 'nd_list', nurseDischargeSearch: q });
+      await store.enqueueJob({
+        action: 'nurse_discharge_list',
+        sessionId: active.sessionId,
+        chatId: String(chatId),
+        payload: { search: q, statusMessageId: active.statusMessageId ?? null },
+      });
+      return { replyText: `🔎 Searching Nurse Portal discharge cases for "${q}"...` };
+    }
     if (active.step === 'awaiting_query') {
       const q = String(text || '').trim();
       if (!q) return null;
@@ -21451,6 +21473,154 @@ const telegramBotHandlers: TelegramBotHandlers = {
         return {
           replyText: `⚠️ Could not convert to PDF right now (${err?.message || 'renderer error'}). You can still open the .html file above in any browser and use Print → Save as PDF.`,
           callbackToast: 'PDF failed',
+        };
+      }
+    }
+    if (data === 'cc:nd_open' || data.startsWith('cc:nd_')) {
+      if (!isOwner) {
+        return {
+          replyText: 'Owner access required for HMIS Nurse Portal discharge actions.',
+          callbackToast: 'Owner only',
+        };
+      }
+      if (!supabaseAdmin) {
+        return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
+      }
+      const store = new HmisCrawlerStore(supabaseAdmin);
+      const msgId = context?.messageId;
+
+      if (data === 'cc:nd_open') {
+        const nowIso = new Date().toISOString();
+        const session: HmisCrawlerSession = {
+          sessionId: generateShortId('nd'),
+          chatId: String(chatId),
+          step: 'nd_list',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          selectedTypes: [],
+          dateMode: 'all',
+          statusMessageId: msgId,
+        };
+        await store.saveSession(session);
+        await store.enqueueJob({
+          action: 'nurse_discharge_list',
+          sessionId: session.sessionId,
+          chatId: String(chatId),
+          payload: { search: '', statusMessageId: msgId ?? null },
+        });
+        return {
+          replyText: '⏳ Loading live Nurse Portal discharge cases from HMIS...',
+          callbackToast: 'Loading cases...',
+          editMessageId: msgId,
+        };
+      }
+
+      const parts = data.split(':'); // ['cc', 'nd_<op>', sid, arg?]
+      const op = parts[1];
+      const sid = parts[2] || '';
+      const arg = parts.slice(3).join(':');
+      const session = sid ? await store.getSession(sid) : null;
+      if (!session) {
+        return {
+          replyText: 'This Nurse Discharge session expired. Tap /admin → Nurse Discharge to reload.',
+          callbackToast: 'Session expired',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'nd_x') {
+        await store.deleteSession(sid);
+        return { replyText: 'Nurse Portal Discharge menu closed.', callbackToast: 'Closed', editMessageId: msgId };
+      }
+      if (op === 'nd_r') {
+        await store.saveSession({ ...session, step: 'nd_list', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_discharge_list',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            search: session.nurseDischargeSearch || '',
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return {
+          replyText: '⏳ Refreshing live Nurse Portal discharge cases from HMIS...',
+          callbackToast: 'Refreshing...',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'nd_s') {
+        await store.saveSession({ ...session, step: 'awaiting_nd_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a Room/Bed number, Patient Name, or MRN to filter Nurse Portal discharge cases:',
+          replyMarkup: {
+            inline_keyboard: [[{ text: '⬅️ Back to List', callback_data: `cc:nd_b:${sid}` }]],
+          },
+          callbackToast: 'Enter Room/MRN',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'nd_b') {
+        const next = await store.saveSession({ ...session, step: 'nd_list', pendingDischargeAction: undefined });
+        const view = buildNurseDischargeListView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'List', editMessageId: msgId };
+      }
+      if (op === 'nd_p') {
+        const idx = Number(arg);
+        const item = session.nurseDischargeCases?.[idx];
+        if (!item) {
+          return { replyText: 'Case not found. Please refresh the list.', callbackToast: 'Invalid' };
+        }
+        const next = await store.saveSession({
+          ...session,
+          step: 'nd_case',
+          selectedDischargeIdx: idx,
+          pendingDischargeAction: undefined,
+        });
+        const view = buildNurseDischargeCaseView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: item.bed || 'Case', editMessageId: msgId };
+      }
+      if (op === 'nd_a') {
+        const act = arg as HmisNurseDischargeAction;
+        const item = session.nurseDischargeCases?.[session.selectedDischargeIdx ?? -1];
+        if (!item || !getAllowedDischargeActions(item).includes(act)) {
+          return {
+            replyText: 'This action is not valid for the patient\'s current HMIS status. Please refresh the list.',
+            callbackToast: 'Action unavailable',
+          };
+        }
+        const next = await store.saveSession({
+          ...session,
+          step: 'nd_confirm',
+          pendingDischargeAction: act,
+        });
+        const view = buildNurseDischargeConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm action', editMessageId: msgId };
+      }
+      if (op === 'nd_c') {
+        const act = arg as HmisNurseDischargeAction;
+        const item = session.nurseDischargeCases?.[session.selectedDischargeIdx ?? -1];
+        if (!item || !getAllowedDischargeActions(item).includes(act)) {
+          return {
+            replyText: 'This action is no longer valid for the selected patient. Please refresh the list.',
+            callbackToast: 'Invalid action',
+          };
+        }
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_discharge_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            case: item,
+            action: act,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return {
+          replyText: `⏳ Executing ${formatNurseDischargeActionLabel(act)} for ${item.name || item.mrn} (${item.bed}) in HMIS Nurse Portal...`,
+          callbackToast: 'Executing...',
+          editMessageId: msgId,
         };
       }
     }
@@ -22631,6 +22801,85 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
       }
       if (session) await store.deleteSession(sessionId);
       return res.json({ success: true, event });
+    }
+
+    if (event === 'nurse_discharge_list') {
+      const cases = Array.isArray(body.cases) ? body.cases : [];
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const next: HmisCrawlerSession = {
+        ...(session || {
+          sessionId,
+          chatId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          selectedTypes: [],
+          dateMode: 'all',
+        }),
+        step: 'nd_list',
+        nurseDischargeCases: cases,
+        nurseDischargeSearch: body.search || undefined,
+      };
+      await store.saveSession(next);
+      const view = buildNurseDischargeListView(next);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event, count: cases.length });
+        } catch {
+          // Fall through to sendMessage
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event, count: cases.length });
+    }
+
+    if (event === 'nurse_discharge_result') {
+      const ok = Boolean(body.ok);
+      const dryRun = Boolean(body.dryRun);
+      const actLabel = String(body.actionLabel || body.action || 'Discharge Action');
+      const patientName = String(body.patientName || 'Patient');
+      const mrn = String(body.mrn || 'N/A');
+      const bed = String(body.bed || 'N/A');
+      const msg = String(body.message || (ok ? 'Completed successfully.' : 'Action failed.'));
+      console.log(
+        JSON.stringify({
+          event: 'telegram_hmis_discharge_action',
+          chatId,
+          action: body.action,
+          mrn,
+          bed,
+          ok,
+          dryRun,
+          message: msg.slice(0, 200),
+          at: new Date().toISOString(),
+        })
+      );
+      const icon = ok ? (dryRun ? '🧪' : '✅') : '❌';
+      const finalText = [
+        `${icon} ${actLabel}`,
+        `• Patient: ${patientName}`,
+        `• Bed: ${bed} | MRN: ${mrn}`,
+        `• Result: ${msg}`,
+      ].join('\n');
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '🔄 Refresh List', callback_data: `cc:nd_r:${sessionId}` },
+            { text: '❌ Close', callback_data: `cc:nd_x:${sessionId}` },
+          ],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, finalText, replyMarkup);
+          return res.json({ success: true, event, ok });
+        } catch {
+          // Fall through to sendMessage
+        }
+      }
+      await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);
+      return res.json({ success: true, event, ok });
     }
 
     if (event === 'error') {
