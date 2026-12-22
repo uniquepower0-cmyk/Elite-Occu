@@ -170,7 +170,7 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertIn("Augmentin 1g", ds_html)
 
     def test_invoice_detailed_date_and_summarized_templates(self) -> None:
-        pinfo = {"ArabicFullName": "أحمد علي", "PatientBarcode": "0000031550", "ContractorName": "Bupa"}
+        pinfo = {"ArabicFullName": "أحمد علي", "PatientBarcode": "0000031550", "ContractorName": "Bupa", "FinancialStatusGUID": "Credit"}
         inv_hdr = {
             "PatientInvoiceCode": "INV-9001",
             "DateFrom": "2026-12-18",
@@ -181,22 +181,51 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             "CompanyShareMedicalStamp": 15.0,
         }
         lines = [
-            {"GroupName": "Laboratory", "GroupLineName": "Laboratory", "GroupLineNameAR": "معمل", "LineDate": "2026-12-18", "LineName": "CBC", "Qty": 1, "LinePrice": 200, "OriginalAmount": 200, "ContractDiscount": 20, "LinePriceAfterContractDiscount": 180, "SubPatientShare": 18, "SubCompanyShare": 162},
-            {"GroupName": "Laboratory", "GroupLineName": "Laboratory", "GroupLineNameAR": "معمل", "LineDate": "2026-12-19", "LineName": "CRP", "Qty": 1, "LinePrice": 150, "OriginalAmount": 150, "ContractDiscount": 15, "LinePriceAfterContractDiscount": 135, "SubPatientShare": 13.5, "SubCompanyShare": 121.5},
+            # Deliberately unsorted order & distinct GroupName vs GroupLineName to verify HMIS grouping & OrderID sorting
+            {"OrderID": 5, "GroupName": "Pharmacy", "GroupLineName": "Medications", "GroupLineNameAR": "الأدوية", "LineDate": "2026-12-19", "LineName": "Ceftriaxone 1g", "Unit": "Vial", "Qty": 2, "LinePrice": 100, "OriginalAmount": 200, "ContractDiscount": 20, "LinePriceAfterContractDiscount": 180, "PatientShare": 15, "PatientMedicalStamp": 1, "PatientServiceFees": 2, "CompanyShare": 150, "CompanyMedicalStamp": 4, "CompanyServiceFees": 8},
+            {"OrderID": 2, "GroupName": "Theatre", "GroupLineName": "Operations", "GroupLineNameAR": "العمليات", "LineDate": "2026-12-18", "LineName": "Appendectomy", "Unit": "Each", "Qty": 1, "LinePrice": 5000, "OriginalAmount": 5000, "ContractDiscount": 500, "LinePriceAfterContractDiscount": 4500, "SubPatientShare": 450, "SubCompanyShare": 4050},
+            {"OrderID": 3, "GroupName": "OR Supplies", "GroupLineName": "Operations Consumables", "GroupLineNameAR": "مستلزمات العمليات", "LineDate": "2026-12-18", "LineName": "Vicryl Suture", "Unit": "Pack", "Qty": 3, "LinePrice": 150, "OriginalAmount": 450, "ContractDiscount": 45, "LinePriceAfterContractDiscount": 405, "SubPatientShare": 40.5, "SubCompanyShare": 364.5},
+            {"OrderID": 6, "GroupName": "Lab Dept", "GroupLineName": "Laboratory", "GroupLineNameAR": "معمل", "LineDate": "2026-12-18", "LineName": "CBC", "Qty": 1, "LinePrice": 200, "OriginalAmount": 200, "ContractDiscount": 20, "LinePriceAfterContractDiscount": 180, "SubPatientShare": 18, "SubCompanyShare": 162},
+            # Zero-price line should be excluded (matches HMIS Price > 0 filter)
+            {"OrderID": 9, "GroupLineName": "Excluded", "LineName": "Zero Item", "Qty": 1, "LinePrice": 0, "OriginalAmount": 0, "NetAmount": 0},
         ]
         det_html = bridge._hmis_build_invoice_section("", pinfo, "inpatient", inv_hdr, lines)
         self.assertIn("Invoice Detailed Statement &amp; Date (Company)", det_html)
-        self.assertIn("2026-12-18", det_html)
-        self.assertIn("CBC", det_html)
-        self.assertIn("Service Fees", det_html)
-        self.assertIn("Medical Stamp", det_html)
+        # Bilingual per-category headers rendered in OrderID order (Operations < Operations Consumables < Medications < Laboratory)
+        pos_ops = det_html.find("Operations (1)")
+        pos_cons = det_html.find("Operations Consumables (1)")
+        pos_meds = det_html.find("Medications (1)")
+        pos_lab = det_html.find("Laboratory (1)")
+        self.assertTrue(0 < pos_ops < pos_cons < pos_meds < pos_lab)
+        self.assertIn('class="inv-cat-header"', det_html)
+        self.assertIn("العمليات", det_html)
+        self.assertIn("مستلزمات العمليات", det_html)
+        self.assertIn("الأدوية", det_html)
+        self.assertIn("Subtotal — Operations Consumables", det_html)
+        # Unit suffix shown for Vial/Pack, omitted for Each
+        self.assertIn("Ceftriaxone 1g (Vial)", det_html)
+        self.assertIn("Vicryl Suture (Pack)", det_html)
+        self.assertNotIn("Appendectomy (Each)", det_html)
+        # Inpatient SubPatientShare (15 + 1 + 2 = 18.00) & SubCompanyShare (150 + 4 + 8 = 162.00)
+        self.assertIn("18.00", det_html)
+        self.assertIn("162.00", det_html)
+        # Zero-price line excluded
+        self.assertNotIn("Zero Item", det_html)
+        # Separate bordered table per category (4 category tables + 1 totals table)
+        self.assertEqual(det_html.count('class="data-table"'), 5)
 
+        # Cash invoice hides Insured columns (Discount / Patient Share / Company Share)
+        cash_pinfo = dict(pinfo, FinancialStatusGUID="Cash")
+        cash_html = bridge._hmis_build_invoice_section("", cash_pinfo, "inpatient", inv_hdr, lines)
+        self.assertIn("Total Amount", cash_html)
+        self.assertNotIn("Company Share</th>", cash_html)
+
+        # Summarized invoice reuses OrderID ordering & GroupLineName/GroupLineNameAR
         sum_html = bridge._hmis_build_invoice_summarized_section("", pinfo, "inpatient", inv_hdr, lines)
         self.assertIn("Invoice Summary For Company", sum_html)
-        self.assertIn("Laboratory", sum_html)
+        self.assertTrue(0 < sum_html.find("Operations") < sum_html.find("Operations Consumables") < sum_html.find("Medications") < sum_html.find("Laboratory"))
         self.assertIn("معمل", sum_html)
-        self.assertIn("350.00", sum_html)
-        self.assertIn("35.00", sum_html)
+        self.assertNotIn("Zero Item", sum_html)
 
     def test_lab_report_print_group_page_breaks_and_micro(self) -> None:
         pinfo = {"ArabicFullName": "أحمد علي", "PatientID": "31550", "GenderGUID": "Male", "PatientAgeDBComputed": "45 Y"}

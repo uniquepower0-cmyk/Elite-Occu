@@ -8443,6 +8443,11 @@ _HMIS_BASE_CSS: Final[str] = """
   table.data-table tr.fees-row td { background: #fefce8; font-weight: 700; color: #713f12; }
   table.data-table tr.grand-total-row td { background: #1e3a8a; color: #ffffff; font-weight: 700; font-size: 10.5px; }
   table.data-table tr.abnormal td.val-cell { color: #b91c1c; font-weight: 700; background: #fef2f2; }
+  /* Exact HMIS per-category invoice blocks (Medications, Operations, Operations Consumables, etc.) */
+  .inv-cat-block { margin-bottom: 11px; page-break-inside: auto; }
+  .inv-cat-header { display: flex; justify-content: space-between; align-items: center; background: #dbeafe; border: 1px solid #1e3a8a; border-bottom: none; padding: 4px 8px; page-break-after: avoid; break-after: avoid; }
+  .inv-cat-en { font-size: 11.5px; font-weight: 700; color: #1e3a8a; text-align: left; }
+  .inv-cat-ar { font-size: 11.5px; font-weight: 700; color: #1e3a8a; text-align: right; direction: rtl; }
   /* LabResultPrint.html exact replica styling */
   .lab-meta-box { border: 1.5px solid #111827; margin-bottom: 6px; background: #fff; }
   table.lab-meta-table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
@@ -9125,6 +9130,90 @@ def _hmis_build_invoice_summary_box(
     )
 
 
+def _hmis_invoice_line_shares(ln: dict[str, Any], inv_kind: str) -> tuple[float, float]:
+    """Computes SubPatientShare / SubCompanyShare matching HMIS PatientInvoice.js formulas."""
+    is_inpatient = inv_kind == "inpatient"
+    if ln.get("SubPatientShare") is not None:
+        ps = float(ln.get("SubPatientShare") or 0)
+    else:
+        net_ps = float(ln.get("NetPatientShare") if ln.get("NetPatientShare") is not None else (ln.get("PatientShare") or 0))
+        if is_inpatient:
+            net_ps += float(ln.get("PatientMedicalStamp") or 0) + float(ln.get("PatientServiceFees") or 0)
+        ps = net_ps
+    if ln.get("SubCompanyShare") is not None:
+        cs = float(ln.get("SubCompanyShare") or 0)
+    else:
+        net_cs = float(ln.get("NetCompanyShare") if ln.get("NetCompanyShare") is not None else (ln.get("CompanyShare") or 0))
+        if is_inpatient:
+            net_cs += float(ln.get("CompanyMedicalStamp") or 0) + float(ln.get("CompanyServiceFees") or 0)
+        cs = net_cs
+    return ps, cs
+
+
+def _hmis_group_invoice_lines_by_hmis_category(
+    lines: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Groups invoice lines by official HMIS GroupLineName/GroupLineNameAR and sorts by OrderID."""
+    buckets: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for ln in lines:
+        if not isinstance(ln, dict):
+            continue
+        price = float(ln.get("LinePrice") or ln.get("Price") or 0)
+        orig = float(ln.get("OriginalAmount") or 0)
+        net = float(ln.get("NetAmount") or 0)
+        if price <= 0 and orig <= 0 and net <= 0:
+            continue
+        line_type = str(ln.get("LineTypeGUID") or "").strip()
+        group_guid = str(ln.get("GroupLineGUID") or "").strip()
+        group_en = str(ln.get("GroupLineName") or ln.get("GroupName") or line_type or "Services").strip()
+        group_ar = str(ln.get("GroupLineNameAR") or ln.get("GroupNameAR") or "").strip()
+        raw_order = ln.get("OrderID")
+        try:
+            order_id = float(raw_order) if raw_order not in (None, "") else 9999.0
+        except (TypeError, ValueError):
+            order_id = 9999.0
+        is_op_rep = bool(ln.get("IsAppearInOperationReport"))
+        key = (line_type, group_guid, group_en, order_id, is_op_rep)
+        b = buckets.setdefault(
+            key,
+            {
+                "line_type": line_type,
+                "group_guid": group_guid,
+                "name_en": group_en,
+                "name_ar": group_ar,
+                "order_id": order_id,
+                "is_op_rep": is_op_rep,
+                "lines": [],
+            },
+        )
+        if group_ar and not b["name_ar"]:
+            b["name_ar"] = group_ar
+        b["lines"].append(ln)
+
+    ordered = sorted(buckets.values(), key=lambda x: (x["order_id"], x["name_en"].lower()))
+    for cat in ordered:
+        cat["lines"].sort(
+            key=lambda x: (
+                hmis_extract_iso_date(x.get("TD") or x.get("LineDate") or x.get("CreationDateTime")),
+                str(x.get("LineName") or "").lower(),
+            )
+        )
+    return ordered
+
+
+def _hmis_format_invoice_item_name(it: dict[str, Any]) -> str:
+    en = str(it.get("LineName") or "").strip()
+    ar = str(it.get("LineNameAR") or "").strip()
+    unit = str(it.get("Unit") or "").strip()
+    unit_suffix = f" ({unit})" if (unit and unit.lower() != "each") else ""
+    if en and ar and en.lower() != ar.lower():
+        return (
+            f"{html_lib.escape(en + unit_suffix)}"
+            f"<br/><span style='color:#4b5563;font-size:9px' dir='rtl'>{html_lib.escape(ar)}</span>"
+        )
+    return html_lib.escape((en or ar or "Item") + unit_suffix)
+
+
 def _hmis_build_invoice_section(
     logo_uri: str,
     pinfo: dict[str, Any],
@@ -9133,87 +9222,137 @@ def _hmis_build_invoice_section(
     lines: list[dict[str, Any]],
     date_note: str = "",
 ) -> str:
-    """Company Detailed Date invoice template (mimics HMIS ShowDetailedStatmentDates + ShowDetailedStatmentCompany)."""
+    """Company Detailed Date invoice template mimicking HMIS ShowDetailedStatmentCompany + ShowDetailedStatmentDates."""
     dept_label = "Inpatient" if inv_kind == "inpatient" else "Emergency (ER)"
     report_title = f"{dept_label} — Invoice Detailed Statement & Date (Company)"
     inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or ""))
-    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
-    for ln in sorted(lines, key=lambda x: (str(x.get("GroupName") or x.get("GroupLineName") or ""), str(x.get("LineDate") or x.get("CreationDateTime") or ""))):
-        gname = str(ln.get("GroupName") or ln.get("GroupLineName") or ln.get("LineTypeGUID") or "Services").strip()
-        grouped.setdefault(gname, []).append(ln)
+    fin_status = str(pinfo.get("FinancialStatusGUID") or inv_header.get("FinancialStatusGUID") or "")
+    is_insured = fin_status.lower() != "cash"
 
-    rows_html: list[str] = []
-    f_before = f_disc = f_after = f_pat = f_comp = 0.0
-    for gname, g_items in grouped.items():
-        rows_html.append(f'<tr class="group-row"><td colspan="9">{html_lib.escape(gname)} ({len(g_items)})</td></tr>')
-        gb = gd = ga = gp = gc = 0.0
+    categories = _hmis_group_invoice_lines_by_hmis_category(lines)
+    cat_blocks_html: list[str] = []
+    f_qty = f_before = f_disc = f_after = f_pat = f_comp = 0.0
+
+    for cat in categories:
+        gname_en = cat["name_en"]
+        gname_ar = cat["name_ar"]
+        g_items = cat["lines"]
+        rows_html: list[str] = []
+        gq = gb = gd = ga = gp = gc = 0.0
         for it in g_items:
             ldate = html_lib.escape(hmis_extract_iso_date(it.get("TD") or it.get("LineDate") or it.get("CreationDateTime")))
-            en = str(it.get("LineName") or "").strip()
-            ar = str(it.get("LineNameAR") or "").strip()
-            disp = f"{html_lib.escape(en)}<br/><span style='color:#4b5563;font-size:9px' dir='rtl'>{html_lib.escape(ar)}</span>" if (en and ar and en.lower() != ar.lower()) else html_lib.escape(en or ar or "Item")
+            disp = _hmis_format_invoice_item_name(it)
             qty = float(it.get("Qty") if it.get("Qty") is not None else (it.get("LineQuantity") or 0))
-            up = float(it.get("LinePrice") or 0)
+            up = float(it.get("LinePrice") or it.get("Price") or 0)
             net_before = float(it.get("OriginalAmount") or it.get("NetAmount") or (qty * up))
             disc = float(it.get("ContractDiscount") or 0) + float(it.get("TotalOtherDiscountValue") or 0)
             after_disc = float(it.get("LinePriceAfterContractDiscount") if it.get("LinePriceAfterContractDiscount") is not None else max(0.0, net_before - disc))
-            ps = float(it.get("SubPatientShare") if it.get("SubPatientShare") is not None else (it.get("PatientShare") or 0))
-            cs = float(it.get("SubCompanyShare") if it.get("SubCompanyShare") is not None else (it.get("CompanyShare") or 0))
+            ps, cs = _hmis_invoice_line_shares(it, inv_kind)
             if up == 0 and qty > 0:
                 up = net_before / qty
-            gb += net_before; gd += disc; ga += after_disc; gp += ps; gc += cs
+            gq += qty; gb += net_before; gd += disc; ga += after_disc; gp += ps; gc += cs
+            if is_insured:
+                rows_html.append(
+                    f'<tr><td style="white-space:nowrap">{ldate}</td><td>{disp}</td>'
+                    f'<td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td>'
+                    f'<td class="num">{hmis_format_money(net_before)}</td><td class="num">{hmis_format_money(disc)}</td>'
+                    f'<td class="num">{hmis_format_money(after_disc)}</td><td class="num">{hmis_format_money(ps)}</td>'
+                    f'<td class="num">{hmis_format_money(cs)}</td></tr>'
+                )
+            else:
+                rows_html.append(
+                    f'<tr><td style="white-space:nowrap">{ldate}</td><td>{disp}</td>'
+                    f'<td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td>'
+                    f'<td class="num">{hmis_format_money(net_before)}</td></tr>'
+                )
+        f_qty += gq; f_before += gb; f_disc += gd; f_after += ga; f_pat += gp; f_comp += gc
+        if is_insured:
             rows_html.append(
-                f'<tr><td style="white-space:nowrap">{ldate}</td><td>{disp}</td>'
-                f'<td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td>'
-                f'<td class="num">{hmis_format_money(net_before)}</td><td class="num">{hmis_format_money(disc)}</td>'
-                f'<td class="num">{hmis_format_money(after_disc)}</td><td class="num">{hmis_format_money(ps)}</td>'
-                f'<td class="num">{hmis_format_money(cs)}</td></tr>'
+                f'<tr class="subtotal-row"><td colspan="2">Subtotal — {html_lib.escape(gname_en)}</td>'
+                f'<td class="num">{gq:g}</td><td></td>'
+                f'<td class="num">{hmis_format_money(gb)}</td><td class="num">{hmis_format_money(gd)}</td>'
+                f'<td class="num">{hmis_format_money(ga)}</td><td class="num">{hmis_format_money(gp)}</td>'
+                f'<td class="num">{hmis_format_money(gc)}</td></tr>'
             )
-        f_before += gb; f_disc += gd; f_after += ga; f_pat += gp; f_comp += gc
-        rows_html.append(
-            f'<tr class="subtotal-row"><td colspan="4">Subtotal — {html_lib.escape(gname)}</td>'
-            f'<td class="num">{hmis_format_money(gb)}</td><td class="num">{hmis_format_money(gd)}</td>'
-            f'<td class="num">{hmis_format_money(ga)}</td><td class="num">{hmis_format_money(gp)}</td>'
-            f'<td class="num">{hmis_format_money(gc)}</td></tr>'
+            thead_html = (
+                '<tr><th style="width:9%">Date</th><th style="width:29%">Name</th>'
+                '<th class="num" style="width:5%">Qty</th><th class="num" style="width:9%">U.Price</th>'
+                '<th class="num" style="width:10%">Before Disc</th><th class="num" style="width:9%">Discount</th>'
+                '<th class="num" style="width:10%">After Disc</th><th class="num" style="width:9%">Patient Share</th>'
+                '<th class="num" style="width:10%">Company Share</th></tr>'
+            )
+        else:
+            rows_html.append(
+                f'<tr class="subtotal-row"><td colspan="2">Subtotal — {html_lib.escape(gname_en)}</td>'
+                f'<td class="num">{gq:g}</td><td></td>'
+                f'<td class="num">{hmis_format_money(gb)}</td></tr>'
+            )
+            thead_html = (
+                '<tr><th style="width:12%">Date</th><th style="width:52%">Name</th>'
+                '<th class="num" style="width:8%">Qty</th><th class="num" style="width:14%">U.Price</th>'
+                '<th class="num" style="width:14%">Total Amount</th></tr>'
+            )
+
+        ar_span = f'<span class="inv-cat-ar">{html_lib.escape(gname_ar)}</span>' if gname_ar else '<span class="inv-cat-ar"></span>'
+        cat_blocks_html.append(
+            f'<div class="inv-cat-block">'
+            f'<div class="inv-cat-header"><span class="inv-cat-en">{html_lib.escape(gname_en)} ({len(g_items)})</span>{ar_span}</div>'
+            f'<table class="data-table" style="margin-bottom:0;"><thead>{thead_html}</thead>'
+            f'<tbody>{"".join(rows_html)}</tbody></table></div>'
         )
 
-    if not rows_html:
-        rows_html.append('<tr><td colspan="9" style="text-align:center;color:#6b7280">No line items recorded.</td></tr>')
+    if not cat_blocks_html:
+        cat_blocks_html.append(
+            '<table class="data-table"><tbody><tr><td style="text-align:center;color:#6b7280">No line items recorded.</td></tr></tbody></table>'
+        )
 
     tot_sf, ps_sf, cs_sf, tot_ms, ps_ms, cs_ms = _hmis_invoice_fees(inv_header)
-    if tot_sf > 0:
-        rows_html.append(
-            f'<tr class="fees-row"><td colspan="6">Service Fees (رسوم الخدمة)</td>'
-            f'<td class="num">{hmis_format_money(tot_sf)}</td><td class="num">{hmis_format_money(ps_sf)}</td>'
-            f'<td class="num">{hmis_format_money(cs_sf)}</td></tr>'
+    totals_rows: list[str] = []
+    if is_insured:
+        if tot_sf > 0:
+            totals_rows.append(
+                f'<tr class="fees-row"><td colspan="6">Service Fees (رسوم الخدمة)</td>'
+                f'<td class="num">{hmis_format_money(tot_sf)}</td><td class="num">{hmis_format_money(ps_sf)}</td>'
+                f'<td class="num">{hmis_format_money(cs_sf)}</td></tr>'
+            )
+        if tot_ms > 0:
+            totals_rows.append(
+                f'<tr class="fees-row"><td colspan="6">Medical Stamp (الدمغة الطبية)</td>'
+                f'<td class="num">{hmis_format_money(tot_ms)}</td><td class="num">{hmis_format_money(ps_ms)}</td>'
+                f'<td class="num">{hmis_format_money(cs_ms)}</td></tr>'
+            )
+        totals_rows.append(
+            f'<tr class="grand-total-row"><td colspan="2">Grand Total (EGP / ج.م)</td>'
+            f'<td class="num">{f_qty:g}</td><td></td>'
+            f'<td class="num">{hmis_format_money(f_before)}</td><td class="num">{hmis_format_money(f_disc)}</td>'
+            f'<td class="num">{hmis_format_money(f_after + tot_sf + tot_ms)}</td><td class="num">{hmis_format_money(f_pat + ps_sf + ps_ms)}</td>'
+            f'<td class="num">{hmis_format_money(f_comp + cs_sf + cs_ms)}</td></tr>'
         )
-    if tot_ms > 0:
-        rows_html.append(
-            f'<tr class="fees-row"><td colspan="6">Medical Stamp (الدمغة الطبية)</td>'
-            f'<td class="num">{hmis_format_money(tot_ms)}</td><td class="num">{hmis_format_money(ps_ms)}</td>'
-            f'<td class="num">{hmis_format_money(cs_ms)}</td></tr>'
+        totals_table_html = (
+            '<table class="data-table" style="margin-top:8px;"><thead><tr>'
+            '<th style="width:38%" colspan="2">Totals Breakdown</th><th class="num" style="width:5%">Qty</th><th style="width:9%"></th>'
+            '<th class="num" style="width:10%">Before Disc</th><th class="num" style="width:9%">Discount</th>'
+            '<th class="num" style="width:10%">After Disc</th><th class="num" style="width:9%">Patient Share</th>'
+            '<th class="num" style="width:10%">Company Share</th></tr></thead>'
+            f'<tbody>{"".join(totals_rows)}</tbody></table>'
         )
-    rows_html.append(
-        f'<tr class="grand-total-row"><td colspan="4">Grand Total (EGP / ج.م)</td>'
-        f'<td class="num">{hmis_format_money(f_before)}</td><td class="num">{hmis_format_money(f_disc)}</td>'
-        f'<td class="num">{hmis_format_money(f_after + tot_sf + tot_ms)}</td><td class="num">{hmis_format_money(f_pat + ps_sf + ps_ms)}</td>'
-        f'<td class="num">{hmis_format_money(f_comp + cs_sf + cs_ms)}</td></tr>'
-    )
+    else:
+        if tot_sf > 0:
+            totals_rows.append(f'<tr class="fees-row"><td colspan="4">Service Fees (رسوم الخدمة)</td><td class="num">{hmis_format_money(tot_sf)}</td></tr>')
+        if tot_ms > 0:
+            totals_rows.append(f'<tr class="fees-row"><td colspan="4">Medical Stamp (الدمغة الطبية)</td><td class="num">{hmis_format_money(tot_ms)}</td></tr>')
+        totals_rows.append(
+            f'<tr class="grand-total-row"><td colspan="2">Grand Total (EGP / ج.م)</td><td class="num">{f_qty:g}</td><td></td>'
+            f'<td class="num">{hmis_format_money(f_before + tot_sf + tot_ms)}</td></tr>'
+        )
+        totals_table_html = f'<table class="data-table" style="margin-top:8px;"><tbody>{"".join(totals_rows)}</tbody></table>'
 
     note_html = f'<div class="clinical-note" style="margin-bottom:6px;">{html_lib.escape(date_note)}</div>' if date_note else ""
     header_html = _hmis_build_invoice_header_html(logo_uri, pinfo, report_title, inv_header)
     summary_html = _hmis_build_invoice_summary_box(inv_header, f_before, f_disc, f_after, f_pat, f_comp)
     return (
         f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
-        f'<tbody><tr><td>{note_html}'
-        f'<table class="data-table"><thead><tr>'
-        f'<th style="width:9%">Date</th><th style="width:29%">Name / Service</th>'
-        f'<th class="num" style="width:5%">Qty</th><th class="num" style="width:9%">U.Price</th>'
-        f'<th class="num" style="width:10%">Before Disc</th><th class="num" style="width:9%">Discount</th>'
-        f'<th class="num" style="width:10%">After Disc</th><th class="num" style="width:9%">Patient Share</th>'
-        f'<th class="num" style="width:10%">Company Share</th>'
-        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
-        f'{summary_html}'
+        f'<tbody><tr><td>{note_html}{"".join(cat_blocks_html)}{totals_table_html}{summary_html}'
         f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(report_title)}</span><span>Invoice {inv_code}</span></div>'
         f'</td></tr></tbody></table>'
     )
@@ -9227,45 +9366,36 @@ def _hmis_build_invoice_summarized_section(
     lines: list[dict[str, Any]],
     date_note: str = "",
 ) -> str:
-    """Summarized Company invoice template (mimics HMIS ShowInvoiceGroupLine)."""
+    """Summarized Company invoice template (mimics HMIS ShowInvoiceGroupLine, sorted by OrderID)."""
     dept_label = "Inpatient" if inv_kind == "inpatient" else "Emergency (ER)"
     report_title = f"{dept_label} — Invoice Summary For Company"
     inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or ""))
 
-    agg: OrderedDict[str, dict[str, Any]] = OrderedDict()
-    for ln in lines:
-        gname = str(ln.get("GroupLineName") or ln.get("GroupName") or ln.get("LineTypeGUID") or "Services").strip()
-        gar = str(ln.get("GroupLineNameAR") or ln.get("GroupNameAR") or "").strip()
-        bucket = agg.setdefault(gname, {"ar": gar, "qty": 0.0, "before": 0.0, "disc": 0.0, "after": 0.0, "comp": 0.0, "pat": 0.0})
-        if gar and not bucket["ar"]:
-            bucket["ar"] = gar
-        qty = float(ln.get("Qty") if ln.get("Qty") is not None else (ln.get("LineQuantity") or 0))
-        up = float(ln.get("LinePrice") or 0)
-        net_before = float(ln.get("OriginalAmount") or ln.get("NetAmount") or (qty * up))
-        disc = float(ln.get("ContractDiscount") or 0) + float(ln.get("TotalOtherDiscountValue") or 0)
-        after_disc = float(ln.get("LinePriceAfterContractDiscount") if ln.get("LinePriceAfterContractDiscount") is not None else max(0.0, net_before - disc))
-        ps = float(ln.get("SubPatientShare") if ln.get("SubPatientShare") is not None else (ln.get("PatientShare") or 0))
-        cs = float(ln.get("SubCompanyShare") if ln.get("SubCompanyShare") is not None else (ln.get("CompanyShare") or 0))
-        bucket["qty"] += qty
-        bucket["before"] += net_before
-        bucket["disc"] += disc
-        bucket["after"] += after_disc
-        bucket["comp"] += cs
-        bucket["pat"] += ps
-
+    categories = _hmis_group_invoice_lines_by_hmis_category(lines)
     rows_html: list[str] = []
     t_qty = t_before = t_disc = t_after = t_comp = t_pat = 0.0
-    for gname, b in agg.items():
+    for cat in categories:
+        gname = cat["name_en"]
+        gar = cat["name_ar"]
+        bq = bb = bd = ba = bc = bp = 0.0
+        for ln in cat["lines"]:
+            qty = float(ln.get("Qty") if ln.get("Qty") is not None else (ln.get("LineQuantity") or 0))
+            up = float(ln.get("LinePrice") or ln.get("Price") or 0)
+            net_before = float(ln.get("OriginalAmount") or ln.get("NetAmount") or (qty * up))
+            disc = float(ln.get("ContractDiscount") or 0) + float(ln.get("TotalOtherDiscountValue") or 0)
+            after_disc = float(ln.get("LinePriceAfterContractDiscount") if ln.get("LinePriceAfterContractDiscount") is not None else max(0.0, net_before - disc))
+            ps, cs = _hmis_invoice_line_shares(ln, inv_kind)
+            bq += qty; bb += net_before; bd += disc; ba += after_disc; bc += cs; bp += ps
         disp = f"{html_lib.escape(gname)}"
-        if b["ar"] and b["ar"].lower() != gname.lower():
-            disp += f"<br/><span style='color:#4b5563;font-size:9.5px' dir='rtl'>{html_lib.escape(b['ar'])}</span>"
-        t_qty += b["qty"]; t_before += b["before"]; t_disc += b["disc"]
-        t_after += b["after"]; t_comp += b["comp"]; t_pat += b["pat"]
+        if gar and gar.lower() != gname.lower():
+            disp += f"<br/><span style='color:#4b5563;font-size:9.5px' dir='rtl'>{html_lib.escape(gar)}</span>"
+        t_qty += bq; t_before += bb; t_disc += bd
+        t_after += ba; t_comp += bc; t_pat += bp
         rows_html.append(
-            f'<tr><td>{disp}</td><td class="num">{b["qty"]:g}</td>'
-            f'<td class="num">{hmis_format_money(b["before"])}</td><td class="num">{hmis_format_money(b["disc"])}</td>'
-            f'<td class="num">{hmis_format_money(b["after"])}</td><td class="num">{hmis_format_money(b["comp"])}</td>'
-            f'<td class="num">{hmis_format_money(b["pat"])}</td></tr>'
+            f'<tr><td>{disp}</td><td class="num">{bq:g}</td>'
+            f'<td class="num">{hmis_format_money(bb)}</td><td class="num">{hmis_format_money(bd)}</td>'
+            f'<td class="num">{hmis_format_money(ba)}</td><td class="num">{hmis_format_money(bc)}</td>'
+            f'<td class="num">{hmis_format_money(bp)}</td></tr>'
         )
     if not rows_html:
         rows_html.append('<tr><td colspan="7" style="text-align:center;color:#6b7280">No line items recorded.</td></tr>')
