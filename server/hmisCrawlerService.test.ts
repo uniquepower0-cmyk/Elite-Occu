@@ -7,7 +7,9 @@ import {
   buildPreviewView,
   defaultSelectedTypesFromCounts,
   extractHmisCommandQuery,
+  formatInvoiceModeLabel,
   HMIS_PDF_CALLBACK_DATA,
+  nextInvoiceMode,
   normalizeHmisDigits,
   parseHmisDateInput,
   pruneHmisJobs,
@@ -15,6 +17,7 @@ import {
   type HmisCrawlerSession,
 } from './services/hmisCrawlerService';
 import { TelegramBotService, type TelegramUpdate } from './services/telegramBotService';
+import { buildPatient360InlineKeyboard } from './services/telegramCommandCenter';
 
 describe('hmisCrawlerService helpers', () => {
   it('parses /hmis command queries and normalizes Arabic-Indic digits & dates', () => {
@@ -70,8 +73,23 @@ describe('hmisCrawlerService helpers', () => {
     const flatCallbacks = preview.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
     expect(flatCallbacks).toContain('cc:hmis_fa:s_1234');
     expect(flatCallbacks).toContain('cc:hmis_t:s_1234:radiology');
+    expect(flatCallbacks).toContain('cc:hmis_im:s_1234');
     expect(flatCallbacks).toContain('cc:hmis_dm:s_1234');
     expect(flatCallbacks).toContain('cc:hmis_go:s_1234');
+    expect(preview.text).toContain('Company Detailed Date');
+    expect(formatInvoiceModeLabel('detailed_date')).toBe('Company Detailed Date');
+    expect(formatInvoiceModeLabel('summarized')).toBe('Summarized');
+    expect(formatInvoiceModeLabel('both')).toBe('Detailed + Summarized');
+    expect(nextInvoiceMode('detailed_date')).toBe('summarized');
+    expect(nextInvoiceMode('summarized')).toBe('both');
+    expect(nextInvoiceMode('both')).toBe('detailed_date');
+
+    const p360Kb = buildPatient360InlineKeyboard('Ahmed Ali', false, true, '0000031550');
+    const p360Callbacks = p360Kb.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(p360Callbacks).toContain('cc:hmis_q:0000031550');
+    for (const cb of p360Callbacks) {
+      expect(Buffer.byteLength(cb, 'utf8')).toBeLessThanOrEqual(64);
+    }
 
     const dateView = buildDatePickerView(session);
     expect(dateView.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data)).toContain(

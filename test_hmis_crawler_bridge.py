@@ -119,6 +119,100 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         decompressed = gzip.decompress(base64.b64decode(body_json["htmlGzipBase64"])).decode("utf-8")
         self.assertEqual(len(decompressed), len(big_html))
 
+    def test_medical_report_and_discharge_summary_templates(self) -> None:
+        pinfo = {
+            "ArabicFullName": "أحمد علي",
+            "PatientBarcode": "0000031550",
+            "PatientAgeDBComputed": "45 Y",
+            "GenderGUID": "Male",
+            "FinancialStatusGUID": "Credit",
+            "ContractorName": "AXA Egypt",
+            "AdmissionDate": "2026-12-18T10:00:00",
+            "DischargeDate": "2026-12-21T14:00:00",
+        }
+        med_html = bridge._hmis_build_med_report_section(
+            "",
+            pinfo,
+            {"ID": "sh1", "Title": "MedicalReport", "CreationDate": "2026-12-21T12:00:00", "EnglishFullName": "Dr. Samir"},
+            {
+                "SeqID": 101,
+                "SheetJson": json.dumps({
+                    "DiagnosisNotes": "Acute appendicitis",
+                    "ReasonForAdmission": "RLQ pain",
+                    "SignificantLabResults": [{"TestName": "WBC", "Result": "15.2", "Date": "2026-12-18"}],
+                    "SignificantProcedures": [{"Procedure": "Appendectomy", "Findings": "Inflamed appendix", "Date": "2026-12-19"}],
+                }),
+            },
+        )
+        self.assertIn("Medical Report (تقرير طبي)", med_html)
+        self.assertIn("Patient Name (اسم المريض)", med_html)
+        self.assertIn("Male (ذكر)", med_html)
+        self.assertIn("Treating Physician (الطبيب المعالج)", med_html)
+        self.assertIn("Medical Director (المدير الطبي)", med_html)
+        self.assertIn("Significant Lab Investigations", med_html)
+        self.assertIn("Appendectomy", med_html)
+
+        ds_html = bridge._hmis_build_med_report_section(
+            "",
+            pinfo,
+            {"ID": "sh2", "Title": "DischargeSummary", "CreationDate": "2026-12-21T13:00:00"},
+            {
+                "SeqID": 102,
+                "SheetJson": json.dumps({
+                    "Diagnosis": "Post-op appendectomy",
+                    "DischargeInstructions": "Keep wound dry",
+                    "DischargeMedications": [{"DrugName": "Augmentin 1g", "RouteName": "Oral", "Dose": "1 tab", "Frequency": "BID", "Duration": "7 days"}],
+                }),
+            },
+        )
+        self.assertIn("Discharge Summary / ملخص الخروج", ds_html)
+        self.assertIn("Discharge Medications / أدوية الخروج", ds_html)
+        self.assertIn("Augmentin 1g", ds_html)
+
+    def test_invoice_detailed_date_and_summarized_templates(self) -> None:
+        pinfo = {"ArabicFullName": "أحمد علي", "PatientBarcode": "0000031550", "ContractorName": "Bupa"}
+        inv_hdr = {
+            "PatientInvoiceCode": "INV-9001",
+            "DateFrom": "2026-12-18",
+            "CloseDate": "2026-12-21",
+            "PatientShareServiceFees": 20.0,
+            "CompanyShareServiceFees": 80.0,
+            "PatientShareMedicalStamp": 5.0,
+            "CompanyShareMedicalStamp": 15.0,
+        }
+        lines = [
+            {"GroupName": "Laboratory", "GroupLineName": "Laboratory", "GroupLineNameAR": "معمل", "LineDate": "2026-12-18", "LineName": "CBC", "Qty": 1, "LinePrice": 200, "OriginalAmount": 200, "ContractDiscount": 20, "LinePriceAfterContractDiscount": 180, "SubPatientShare": 18, "SubCompanyShare": 162},
+            {"GroupName": "Laboratory", "GroupLineName": "Laboratory", "GroupLineNameAR": "معمل", "LineDate": "2026-12-19", "LineName": "CRP", "Qty": 1, "LinePrice": 150, "OriginalAmount": 150, "ContractDiscount": 15, "LinePriceAfterContractDiscount": 135, "SubPatientShare": 13.5, "SubCompanyShare": 121.5},
+        ]
+        det_html = bridge._hmis_build_invoice_section("", pinfo, "inpatient", inv_hdr, lines)
+        self.assertIn("Invoice Detailed Statement &amp; Date (Company)", det_html)
+        self.assertIn("2026-12-18", det_html)
+        self.assertIn("CBC", det_html)
+        self.assertIn("Service Fees", det_html)
+        self.assertIn("Medical Stamp", det_html)
+
+        sum_html = bridge._hmis_build_invoice_summarized_section("", pinfo, "inpatient", inv_hdr, lines)
+        self.assertIn("Invoice Summary For Company", sum_html)
+        self.assertIn("Laboratory", sum_html)
+        self.assertIn("معمل", sum_html)
+        self.assertIn("350.00", sum_html)
+        self.assertIn("35.00", sum_html)
+
+    def test_lab_report_print_group_page_breaks_and_micro(self) -> None:
+        pinfo = {"ArabicFullName": "أحمد علي", "PatientID": "31550", "GenderGUID": "Male", "PatientAgeDBComputed": "45 Y"}
+        master = {"ReceivedDate": "2026-12-20T08:00:00", "CollectedDate": "2026-12-20T08:15:00", "ConfirmedDate": "2026-12-20T10:00:00", "EpisodeType": "Inpatient", "EmployeeName": "Dr. Mona"}
+        details = [
+            {"PrintGroupName": "Hematology", "InvestigationName": "CBC", "ComponentName": "Hemoglobin", "Value": "9.5", "Unit": "g/dL", "NormalRange": "13-17", "IsUpNormal": True, "PanicType": "Low"},
+            {"PrintGroupName": "Chemistry", "InvestigationName": "LFT", "ComponentName": "ALT", "Value": "28", "Unit": "U/L", "NormalRange": "7-55", "PanicType": "Acceptable"},
+        ]
+        lab_html = bridge._hmis_build_lab_section("", pinfo, "lab-guid-1234", master, details)
+        self.assertIn("Hematology", lab_html)
+        self.assertIn("Chemistry", lab_html)
+        self.assertIn('class="doc-page-break"', lab_html)
+        self.assertIn("Verified By / Pathologist", lab_html)
+        self.assertIn("Laboratory Director", lab_html)
+        self.assertIn('class="abnormal"', lab_html)
+
 
 if __name__ == "__main__":
     unittest.main()

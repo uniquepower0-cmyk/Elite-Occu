@@ -260,7 +260,10 @@ describe('Telegram Hospital Command Center', () => {
       handlers
     );
     expect(r3.handled).toBe(true);
-    expect(handlers.onCallbackQuery).toHaveBeenCalledWith(111222, 'cc:sync:run-now', true);
+    expect(handlers.onCallbackQuery).toHaveBeenCalledWith(111222, 'cc:sync:run-now', true, {
+      messageId: 12,
+      document: undefined,
+    });
   });
 
   it('processes voice notes & photos natively via Gemini inlineData with hospital tools', async () => {

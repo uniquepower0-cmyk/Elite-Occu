@@ -56,6 +56,13 @@ class TestEliteComplyBridge(unittest.TestCase):
         self.assertIsNone(bridge.get_elite_comply_due_slot(dt_06, [0, 6, 12, 18], "2026-12-17T06"))
         self.assertIsNone(bridge.get_elite_comply_due_slot(dt_07, [0, 6, 12, 18], ""))
 
+    def test_startup_catchup_due(self) -> None:
+        now_utc = datetime.datetime(2026, 12, 20, 12, 0, tzinfo=datetime.timezone.utc)
+        self.assertTrue(bridge.is_elite_comply_catchup_due("", now_utc=now_utc))
+        self.assertTrue(bridge.is_elite_comply_catchup_due("not-a-date", now_utc=now_utc))
+        self.assertTrue(bridge.is_elite_comply_catchup_due("2026-12-20T05:59:00Z", now_utc=now_utc))
+        self.assertFalse(bridge.is_elite_comply_catchup_due("2026-12-20T09:00:00Z", now_utc=now_utc))
+
     def test_sync_upload_dedup_and_prune(self) -> None:
         sample_xlsx = b"PK\x03\x04" + b"x" * 1024
         expected_sha = hashlib.sha256(sample_xlsx).hexdigest()
@@ -154,6 +161,41 @@ class TestEliteComplyBridge(unittest.TestCase):
             self.assertEqual(bridge._ec_retention_days, 30)
             self.assertEqual(bridge._ec_last_seen_run_now_id, 5)
             mock_run.assert_called_once()
+
+
+class TestForcedRunIncludesEliteComply(unittest.TestCase):
+    def _run(self, force: bool, configured: bool, enabled: bool = True) -> MagicMock:
+        bridge._ec_enabled = enabled
+        with (
+            patch.object(bridge, "ELITE_COMPLY_SUPABASE_URL", "https://ec.supabase.co" if configured else ""),
+            patch.object(bridge, "ELITE_COMPLY_SUPABASE_KEY", "k" if configured else ""),
+            patch.object(bridge, "ELITE_COMPLY_ENABLED_ENV", True),
+            patch.object(bridge, "_is_paused", False),
+            patch.object(bridge, "is_recent_sync_fresh", return_value=False),
+            patch.object(bridge, "publish_standalone_heartbeat"),
+            patch.object(bridge, "fortinet_reconnect"),
+            patch.object(bridge, "fetch_powerbi_and_sync"),
+            patch.object(bridge, "fetch_powerbi_approvals_and_sync"),
+            patch.object(bridge, "fetch_powerbi_opd_live_and_sync"),
+            patch.object(bridge, "run_or_full_cycle"),
+            patch.object(bridge, "fetch_powerbi_opd_and_sync"),
+            patch.object(bridge, "run_elite_comply_sync_job", return_value=True) as ec,
+        ):
+            bridge.run_sync_job(force=force)
+            return ec
+
+    def test_forced_run_triggers_elite_comply(self) -> None:
+        ec = self._run(force=True, configured=True)
+        ec.assert_called_once()
+        self.assertTrue(ec.call_args.kwargs["force"])
+
+    def test_scheduled_run_does_not(self) -> None:
+        self._run(force=False, configured=True).assert_not_called()
+
+    def test_forced_run_noop_when_unconfigured_or_disabled(self) -> None:
+        self._run(force=True, configured=False).assert_not_called()
+        self._run(force=True, configured=True, enabled=False).assert_not_called()
+        bridge._ec_enabled = True
 
 
 class TestEnvPush(unittest.TestCase):

@@ -10,6 +10,8 @@ export type HmisCategoryKey =
 
 export type HmisDateMode = 'all' | 'today' | 'last_7d' | 'specific';
 
+export type HmisInvoiceMode = 'detailed_date' | 'summarized' | 'both';
+
 export interface HmisPatientSummary {
   patientGuid: string;
   name: string;
@@ -58,6 +60,8 @@ export interface HmisCrawlerSession {
   selectedTypes: HmisCategoryKey[];
   dateMode: HmisDateMode;
   targetDate?: string;
+  invoiceMode?: HmisInvoiceMode;
+  statusMessageId?: number;
 }
 
 export interface HmisCrawlerJob {
@@ -151,6 +155,28 @@ export function formatDateModeLabel(mode: HmisDateMode, targetDate?: string): st
       return targetDate ? targetDate : 'Specific';
     default:
       return 'All Dates';
+  }
+}
+
+export function formatInvoiceModeLabel(mode?: HmisInvoiceMode): string {
+  switch (mode) {
+    case 'summarized':
+      return 'Summarized';
+    case 'both':
+      return 'Detailed + Summarized';
+    default:
+      return 'Company Detailed Date';
+  }
+}
+
+export function nextInvoiceMode(mode?: HmisInvoiceMode): HmisInvoiceMode {
+  switch (mode) {
+    case 'summarized':
+      return 'both';
+    case 'both':
+      return 'detailed_date';
+    default:
+      return 'summarized';
   }
 }
 
@@ -254,6 +280,13 @@ export function buildPreviewView(
         })();
 
   const dateLabel = formatDateModeLabel(session.dateMode, session.targetDate);
+  const hasInvoices =
+    (Number(counts.invoice_inpatient) || 0) > 0 ||
+    (Number(counts.invoice_er) || 0) > 0 ||
+    session.selectedTypes.includes('invoice_inpatient') ||
+    session.selectedTypes.includes('invoice_er');
+  const invoiceMode: HmisInvoiceMode = session.invoiceMode || 'detailed_date';
+  const invoiceModeLabel = formatInvoiceModeLabel(invoiceMode);
   const rangeStr =
     session.inventoryDateRange?.from || session.inventoryDateRange?.to
       ? ` (${session.inventoryDateRange?.from || '?'} → ${session.inventoryDateRange?.to || '?'})`
@@ -263,9 +296,10 @@ export function buildPreviewView(
     `📋 HMIS Preview — ${p?.name || 'Patient'} (MRN: ${p?.mrn || 'N/A'})`,
     `• Episode: ${epLabel}`,
     `• Date Filter: ${dateLabel}${session.dateMode === 'all' ? rangeStr : ''}`,
+    ...(hasInvoices ? [`• Invoice Style: ${invoiceModeLabel}`] : []),
     `• Available: 🩻 Rad ${counts.radiology} · 🧪 Lab ${counts.lab} · 📋 Med Rep ${counts.medical_reports} · 🧾 IP Inv ${counts.invoice_inpatient} · 🚑 ER Inv ${counts.invoice_er}`,
     '',
-    'Files are combined per category (max 5 A4 HTML files) with a "Convert to PDF" button on each.',
+    'Medical Reports, Labs & Invoices render using official HMIS print templates with a "Convert to PDF" button on each.',
   ];
 
   const isOn = (k: HmisCategoryKey) => session.selectedTypes.includes(k);
@@ -285,6 +319,14 @@ export function buildPreviewView(
   }
   rows.push([btn('radiology', '🩻'), btn('lab', '🧪'), btn('medical_reports', '📋')]);
   rows.push([btn('invoice_inpatient', '🧾'), btn('invoice_er', '🚑')]);
+  if (hasInvoices) {
+    rows.push([
+      {
+        text: `🧾 Invoice: ${invoiceModeLabel} ↻`,
+        callback_data: `cc:hmis_im:${session.sessionId}`,
+      },
+    ]);
+  }
   rows.push([
     {
       text: `📅 Date: ${dateLabel} ▾`,

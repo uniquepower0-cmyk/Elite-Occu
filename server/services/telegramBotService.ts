@@ -85,6 +85,7 @@ export interface TelegramCallbackContext {
 export interface TelegramRichReply {
   replyText?: string;
   replyMarkup?: TelegramReplyMarkup;
+  editMessageId?: number;
   photo?: {
     buffer: Buffer;
     fileName: string;
@@ -365,6 +366,31 @@ export class TelegramBotService {
     return this.callJsonApi('sendMessage', payload);
   }
 
+  public async editMessageText(
+    chatId: number | string,
+    messageId: number,
+    text: string,
+    replyMarkup?: TelegramReplyMarkup
+  ): Promise<any> {
+    const payload: Record<string, any> = {
+      chat_id: chatId,
+      message_id: messageId,
+      text: (text || '').slice(0, 4096),
+    };
+    if (replyMarkup) {
+      payload.reply_markup = replyMarkup;
+    }
+    try {
+      return await this.callJsonApi('editMessageText', payload);
+    } catch (err: any) {
+      const msg = String(err?.message || '').toLowerCase();
+      if (msg.includes('message is not modified')) {
+        return { message_id: messageId };
+      }
+      throw err;
+    }
+  }
+
   public async sendPhoto(options: SendPhotoOptions): Promise<any> {
     const url = this.getApiUrl('sendPhoto');
     const formData = new FormData();
@@ -466,7 +492,20 @@ export class TelegramBotService {
         await this.sendChunkedText(chatId, reply.replyText, undefined, reply.replyMarkup);
       }
     } else if (reply.replyText) {
-      await this.sendChunkedText(chatId, reply.replyText, replyToMessageId, reply.replyMarkup);
+      if (reply.editMessageId !== undefined && reply.replyText.length <= 4000) {
+        try {
+          await this.editMessageText(
+            chatId,
+            reply.editMessageId,
+            reply.replyText,
+            reply.replyMarkup
+          );
+        } catch {
+          await this.sendChunkedText(chatId, reply.replyText, replyToMessageId, reply.replyMarkup);
+        }
+      } else {
+        await this.sendChunkedText(chatId, reply.replyText, replyToMessageId, reply.replyMarkup);
+      }
     }
 
     const docs = reply.documents || [];
@@ -589,12 +628,14 @@ export class TelegramBotService {
       const isOwner = !ownerRestricted || isTelegramOwner(chatId);
       try {
         if (handlers.onCallbackQuery) {
-          const reply = cq.message?.document
-            ? await handlers.onCallbackQuery(chatId, data, isOwner, {
-                messageId: cq.message?.message_id,
-                document: cq.message.document,
-              })
-            : await handlers.onCallbackQuery(chatId, data, isOwner);
+          const cbContext: TelegramCallbackContext | undefined =
+            cq.message?.message_id !== undefined || cq.message?.document
+              ? {
+                  messageId: cq.message?.message_id,
+                  document: cq.message?.document,
+                }
+              : undefined;
+          const reply = await handlers.onCallbackQuery(chatId, data, isOwner, cbContext);
           await this.answerCallbackQuery(cq.id, reply?.callbackToast);
           if (reply) {
             await this.deliverRichReply(chatId, reply);

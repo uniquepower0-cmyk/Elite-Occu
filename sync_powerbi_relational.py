@@ -8392,64 +8392,132 @@ def _hmis_clean_rad_html(raw: str) -> str:
 
 
 _HMIS_BASE_CSS: Final[str] = """
-  @page { size: A4; margin: 12mm 14mm 14mm 14mm; }
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Geeza Pro", "Tahoma", sans-serif; color: #111827; font-size: 12px; line-height: 1.5; margin: 0; padding: 0; }
+  @page { size: A4; margin: 12mm 12mm 15mm 12mm; @bottom-center { content: counter(page) " / " counter(pages); font-family: "Segoe UI", Tahoma, Arial, sans-serif; font-size: 9.5px; color: #4b5563; } }
+  * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+  body { font-family: "Segoe UI", Tahoma, Geneva, Verdana, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, "Geeza Pro", sans-serif; color: #111827; font-size: 11.5px; line-height: 1.45; margin: 0; padding: 0; }
   .doc-page-break { page-break-before: always; break-before: page; }
   .cover-box { border: 2px solid #1e3a8a; border-radius: 6px; padding: 14px 16px; margin-bottom: 14px; background: #f8fafc; }
-  .cover-title { font-size: 18px; font-weight: 700; color: #1e3a8a; margin: 0 0 6px 0; }
-  .toc-list { margin: 8px 0 0 18px; padding: 0; font-size: 11.5px; }
+  .cover-title { font-size: 17px; font-weight: 700; color: #1e3a8a; margin: 0 0 6px 0; }
+  .toc-list { margin: 8px 0 0 18px; padding: 0; font-size: 11px; }
   .toc-list li { margin: 3px 0; }
-  .header-box { border: 2px solid #1f2937; border-radius: 4px; padding: 10px 14px; margin-bottom: 14px; }
-  .header-top { display: flex; align-items: center; border-bottom: 1.5px solid #d1d5db; padding-bottom: 8px; margin-bottom: 10px; gap: 16px; }
-  .logo-col { padding-right: 14px; border-right: 3px double #374151; display: flex; align-items: center; justify-content: center; }
-  .brand-col h1 { margin: 0; font-size: 20px; color: #0f172a; }
-  .brand-col .subtitle { font-size: 12px; color: #374151; margin-top: 2px; }
-  .brand-col .dept { font-size: 15px; font-weight: 700; color: #1e3a8a; margin-top: 6px; }
-  .grid { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; }
-  .field { flex: 1 1 22%; min-width: 110px; }
-  .field-wide { flex: 2 1 44%; }
-  .lbl { display: block; font-size: 10px; font-weight: 600; color: #4b5563; text-transform: uppercase; margin-bottom: 2px; }
-  .val { border: 1px solid #d1d5db; background: #f9fafb; border-radius: 3px; padding: 4px 8px; font-size: 12px; font-weight: 600; color: #111827; min-height: 18px; }
-  .banner { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 4px solid #1d4ed8; border-radius: 4px; padding: 8px 12px; margin-bottom: 12px; }
-  .banner-title { font-size: 15px; font-weight: 700; color: #1e3a8a; margin: 0 0 4px 0; }
-  .banner-meta { font-size: 11px; color: #374151; display: flex; flex-wrap: wrap; gap: 14px; }
-  .clinical-note { margin-top: 6px; font-size: 11px; color: #374151; font-style: italic; }
-  .section { margin-bottom: 12px; border: 1px solid #e5e7eb; border-radius: 4px; overflow: hidden; page-break-inside: avoid; }
-  .section-head { background: #f3f4f6; border-bottom: 1px solid #e5e7eb; padding: 5px 10px; font-size: 12px; font-weight: 700; color: #1e3a8a; }
-  .section-body { padding: 8px 10px; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
-  .report-body { padding: 6px 4px; font-size: 12.5px; line-height: 1.6; }
-  table.data-table { width: 100%; border-collapse: collapse; margin-bottom: 12px; font-size: 11px; }
-  table.data-table th { background: #1e3a8a; color: #ffffff; text-align: left; padding: 5px 7px; font-weight: 600; }
-  table.data-table th.num, table.data-table td.num { text-align: right; white-space: nowrap; }
-  table.data-table td { border-bottom: 1px solid #e5e7eb; padding: 4px 7px; vertical-align: top; }
-  table.data-table tr.group-row td { background: #eff6ff; color: #1e3a8a; font-weight: 700; border-top: 1.5px solid #93c5fd; border-bottom: 1px solid #bfdbfe; }
-  table.data-table tr.subtotal-row td { background: #f8fafc; font-weight: 700; color: #1f2937; border-top: 1px solid #cbd5e1; border-bottom: 1.5px solid #cbd5e1; }
-  table.data-table tr.abnormal td.val-cell { color: #b91c1c; font-weight: 700; }
-  .badge-high { display: inline-block; background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; border-radius: 3px; padding: 1px 5px; font-size: 10px; font-weight: 700; }
-  .badge-ok { display: inline-block; background: #dcfce7; color: #166534; border-radius: 3px; padding: 1px 5px; font-size: 10px; }
-  .summary-box { border: 1.5px solid #1e3a8a; border-radius: 4px; background: #f8fafc; padding: 10px 14px; margin-top: 12px; page-break-inside: avoid; }
-  .summary-title { font-size: 13px; font-weight: 700; color: #1e3a8a; margin-bottom: 8px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; }
-  .summary-grid { display: flex; flex-wrap: wrap; gap: 8px 18px; }
-  .summary-item { flex: 1 1 28%; display: flex; justify-content: space-between; border-bottom: 1px dashed #d1d5db; padding: 3px 0; font-size: 11.5px; }
-  .summary-item.total { font-weight: 700; color: #0f172a; font-size: 12.5px; }
-  .footer { margin-top: 18px; padding-top: 8px; border-top: 1px solid #d1d5db; font-size: 10px; color: #6b7280; display: flex; justify-content: space-between; }
+  /* Repeating HMIS print wrapper table */
+  table.hmis-print-table { width: 100%; border-collapse: collapse; border: none; margin: 0; }
+  table.hmis-print-table > thead { display: table-header-group; }
+  table.hmis-print-table > thead > tr > th { border: none; padding: 0 0 8px 0; font-weight: normal; text-align: left; }
+  table.hmis-print-table > tbody > tr > td { border: none; padding: 0; vertical-align: top; }
+  /* Official Elite Hospital boxed header */
+  .header-box { border: 2px solid #111827; border-radius: 3px; padding: 8px 10px; margin-bottom: 8px; background: #fff; }
+  .header-top { display: flex; align-items: center; border-bottom: 1.5px solid #111827; padding-bottom: 6px; margin-bottom: 7px; gap: 12px; }
+  .logo-col { padding-right: 12px; border-right: 3px double #111827; display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
+  .brand-col { flex: 1; }
+  .brand-col h1 { margin: 0; font-size: 19px; color: #000; font-weight: 700; }
+  .brand-col .subtitle { font-size: 11.5px; color: #1f2937; margin-top: 1px; }
+  .brand-col .dept { font-size: 13.5px; font-weight: 700; color: #1e3a8a; margin-top: 4px; }
+  .grid { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 5px; }
+  .field { flex: 1 1 20%; min-width: 95px; }
+  .field-wide { flex: 2 1 42%; }
+  .lbl { display: block; font-size: 9.5px; font-weight: 700; color: #000; margin-bottom: 1px; }
+  .val { border: 1px solid #9ca3af; background: #f9fafb; border-radius: 2px; padding: 3px 6px; font-size: 11px; font-weight: 600; color: #000; min-height: 18px; unicode-bidi: plaintext; text-align: start; }
+  /* Medical Report & Discharge Summary sections */
+  .hmis-section { margin-bottom: 9px; border: 1px solid #374151; border-radius: 2px; overflow: hidden; page-break-inside: avoid; }
+  .hmis-section-head { background: #e5e7eb; border-bottom: 1px solid #374151; padding: 4px 8px; font-size: 11px; font-weight: 700; color: #000; display: flex; justify-content: space-between; align-items: center; }
+  .hmis-section-body { padding: 6px 9px; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; unicode-bidi: plaintext; text-align: start; min-height: 20px; }
+  .hmis-hr { border: none; border-top: 3px solid #111827; margin: 10px 0 8px 0; }
+  .hmis-sig-grid { display: flex; justify-content: space-between; gap: 20px; margin-top: 22px; padding-top: 10px; page-break-inside: avoid; }
+  .hmis-sig-box { flex: 1; text-align: center; font-size: 11px; font-weight: 700; color: #000; }
+  .hmis-sig-line { border-bottom: 1px dashed #374151; height: 28px; margin: 0 12px 5px 12px; }
+  /* Banners & notes */
+  .banner { background: #eff6ff; border: 1px solid #bfdbfe; border-left: 4px solid #1d4ed8; border-radius: 3px; padding: 7px 10px; margin-bottom: 10px; }
+  .banner-title { font-size: 14px; font-weight: 700; color: #1e3a8a; margin: 0 0 3px 0; }
+  .banner-meta { font-size: 10.5px; color: #374151; display: flex; flex-wrap: wrap; gap: 10px 16px; }
+  .clinical-note { margin-top: 5px; font-size: 10.5px; color: #374151; font-style: italic; }
+  .report-body { padding: 6px 4px; font-size: 12px; line-height: 1.55; }
+  /* Data tables (Invoices, Labs, Medical Report sub-tables) */
+  table.data-table { width: 100%; border-collapse: collapse; margin-bottom: 10px; font-size: 10px; }
+  table.data-table th { background: #1e3a8a; color: #ffffff; text-align: left; padding: 4px 5px; font-weight: 700; border: 1px solid #1e3a8a; }
+  table.data-table th.num, table.data-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  table.data-table td { border: 1px solid #d1d5db; padding: 3px 5px; vertical-align: top; unicode-bidi: plaintext; }
+  table.data-table tr.group-row td, table.data-table tr.group-header-row td { background: #dbeafe; color: #1e3a8a; font-weight: 700; font-size: 10.5px; border-top: 1.5px solid #1e3a8a; border-bottom: 1px solid #93c5fd; padding: 4px 6px; }
+  table.data-table tr.inv-subhead td { background: #f3f4f6; color: #111827; font-weight: 700; font-size: 10px; }
+  table.data-table tr.subtotal-row td { background: #f8fafc; font-weight: 700; color: #0f172a; border-top: 1px solid #64748b; border-bottom: 1.5px solid #64748b; }
+  table.data-table tr.fees-row td { background: #fefce8; font-weight: 700; color: #713f12; }
+  table.data-table tr.grand-total-row td { background: #1e3a8a; color: #ffffff; font-weight: 700; font-size: 10.5px; }
+  table.data-table tr.abnormal td.val-cell { color: #b91c1c; font-weight: 700; background: #fef2f2; }
+  /* LabResultPrint.html exact replica styling */
+  .lab-meta-box { border: 1.5px solid #111827; margin-bottom: 6px; background: #fff; }
+  table.lab-meta-table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+  table.lab-meta-table td { border: 1px solid #9ca3af; padding: 3px 6px; vertical-align: middle; }
+  table.lab-meta-table .m-lbl { font-weight: 700; background: #f3f4f6; color: #111827; width: 16%; white-space: nowrap; }
+  table.lab-meta-table .m-val { font-weight: 600; color: #000; width: 34%; unicode-bidi: plaintext; }
+  table.lab-result-table { width: 100%; border-collapse: collapse; font-size: 10.5px; margin-bottom: 10px; }
+  table.lab-result-table th { background: #e5e7eb; color: #000; font-weight: 700; border: 1px solid #374151; padding: 4px 6px; text-align: left; }
+  table.lab-result-table td { border: 1px solid #9ca3af; padding: 3px 6px; vertical-align: top; }
+  table.lab-result-table tr.group-header-row td { background: #dbeafe !important; color: #1e3a8a; font-weight: 700; font-size: 11px; border: 1px solid #1e3a8a; padding: 4px 6px; }
+  table.lab-result-table tr.inv-header-row td { background: #f3f4f6; font-weight: 700; color: #111827; border: 1px solid #6b7280; }
+  table.lab-result-table tr.abnormal td.val-cell { color: #b91c1c; font-weight: 700; background: #fef2f2; }
+  .micro-compact-table td, .micro-compact-table th { font-size: 9px !important; padding: 2px 3px !important; }
+  .badge-high { display: inline-block; background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; border-radius: 3px; padding: 1px 4px; font-size: 9.5px; font-weight: 700; }
+  .badge-ok { display: inline-block; background: #dcfce7; color: #166534; border-radius: 3px; padding: 1px 4px; font-size: 9.5px; }
+  /* Invoice Summary Box */
+  .summary-box { border: 1.5px solid #1e3a8a; border-radius: 3px; background: #f8fafc; padding: 8px 12px; margin-top: 10px; page-break-inside: avoid; }
+  .summary-title { font-size: 12px; font-weight: 700; color: #1e3a8a; margin-bottom: 6px; border-bottom: 1px solid #cbd5e1; padding-bottom: 3px; }
+  .summary-grid { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+  .summary-item { flex: 1 1 28%; display: flex; justify-content: space-between; border-bottom: 1px dashed #d1d5db; padding: 2px 0; font-size: 10.5px; }
+  .summary-item.total { font-weight: 700; color: #0f172a; font-size: 11.5px; }
+  .footer { margin-top: 12px; padding-top: 6px; border-top: 1px solid #9ca3af; font-size: 9.5px; color: #4b5563; display: flex; justify-content: space-between; }
+  .sub-table { width: 100%; border-collapse: collapse; font-size: 10px; margin: 2px 0; }
+  .sub-table th { background: #f3f4f6; color: #000; border: 1px solid #6b7280; padding: 3px 5px; text-align: left; font-weight: 700; }
+  .sub-table td { border: 1px solid #9ca3af; padding: 3px 5px; vertical-align: top; unicode-bidi: plaintext; }
 """
 
 _HMIS_FIELD_LABELS: Final[dict[str, str]] = {
-    "ReasonForAdmission": "Reason for Admission / Chief Complaint",
-    "DiagnosisNotes": "Diagnosis",
-    "Symptoms": "Symptoms & Clinical Examination",
-    "Comorbidities": "Comorbidities / Past Medical History",
-    "HospitalCourse": "Hospital Course",
-    "SignificantLabResults": "Significant Lab Results",
-    "SignificantRadResults": "Significant Radiology Results",
-    "SignificantProcedures": "Significant Procedures / Surgeries",
-    "SignificantConsultations": "Significant Consultations",
-    "ProgressNotes": "Progress Notes",
-    "TreatmentGiven": "Treatment & Medications",
-    "DischargeCondition": "Condition at Discharge",
-    "FollowupInstructions": "Follow-up & Discharge Instructions",
-    "Recommendations": "Recommendations",
+    "DiagnosisNotes": "Diagnosis & Notes (التشخيص وملاحظات)",
+    "Diagnosis": "Diagnosis (التشخيص)",
+    "ReasonForAdmission": "Reason for Admission (سبب دخول المستشفى)",
+    "Symptoms": "Symptoms (الأعراض)",
+    "Comorbidities": "Comorbidities / Medical History (التاريخ المرضي والأمراض المصاحبة)",
+    "HospitalCourse": "Hospital Course & Discharge Conditions (تطور الحالة)",
+    "ProgressNotes": "Progress Notes (ملاحظات المتابعة)",
+    "TreatmentGiven": "Treatment & Medications (العلاج والأدوية)",
+    "DischargeCondition": "Condition at Discharge (الحالة عند الخروج)",
+    "FollowupInstructions": "Follow up Instructions (تعليمات المتابعة)",
+    "Recommendations": "Recommendations (التوصيات)",
+}
+
+_HMIS_SUBTABLE_SPECS: Final[dict[str, tuple[str, list[tuple[str, list[str]]]]]] = {
+    "SignificantLabResults": (
+        "Significant Lab Investigations (الفحوصات المعملية الهامة)",
+        [
+            ("Test (الفحص)", ["TestName", "Name", "InvestigationName", "Test", "ComponentName"]),
+            ("Result (النتيجه)", ["Result", "Value", "ResultString"]),
+            ("Date (التاريخ)", ["Date", "CreationDate", "CreationDatetime", "OrderDate"]),
+        ],
+    ),
+    "SignificantRadResults": (
+        "Significant Rad Investigations (فحوصات الأشعة والتصوير الطبي الهامة)",
+        [
+            ("Investigation (الفحص)", ["Investigation", "Name", "MIInvestigationName", "TestName"]),
+            ("Result (النتيجه)", ["Result", "Report", "ReportHTML", "Findings"]),
+            ("Date (التاريخ)", ["Date", "CreationDate", "CreationDatetime"]),
+        ],
+    ),
+    "SignificantProcedures": (
+        "Surgical Interventions (التدخلات الجراحية)",
+        [
+            ("Procedure", ["Procedure", "Name", "OperationName", "Title"]),
+            ("Findings", ["Findings", "Result", "Notes", "Description"]),
+            ("Date", ["Date", "CreationDate", "OperationDate"]),
+        ],
+    ),
+    "SignificantConsultations": (
+        "Consultations (الاستشارات الطبية أثناء الاقامة في المستشفى)",
+        [
+            ("Specialty", ["Specialty", "Speciality", "Department", "ClinicName"]),
+            ("Physician", ["Physician", "Doctor", "PhysicianName", "EnglishFullName"]),
+            ("Findings / Notes", ["Findings", "Notes", "ConsultationNotes", "Result"]),
+            ("Date", ["Date", "CreationDate", "CreationDatetime"]),
+        ],
+    ),
 }
 
 
@@ -8540,60 +8608,330 @@ def _hmis_build_rad_section(logo_uri: str, pinfo: dict[str, Any], order: dict[st
     )
 
 
-def _hmis_build_lab_section(logo_uri: str, pinfo: dict[str, Any], lab_order_guid: str, master_info: dict[str, Any], details: list[dict[str, Any]]) -> str:
-    order_dt = html_lib.escape(hmis_format_dt(master_info.get("CreationDatetime") or (details[0].get("CreationDate") if details else "")))
+def _hmis_gender_bilingual(gender_raw: Any) -> str:
+    g = str(gender_raw or "").strip()
+    gl = g.lower()
+    if gl == "male":
+        return "Male (ذكر)"
+    if gl == "female":
+        return "Female (أنثى)"
+    return g
+
+
+def _hmis_build_lab_section(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    lab_order_guid: str,
+    master_info: dict[str, Any],
+    details: list[dict[str, Any]],
+) -> str:
+    """Mimics Cybernetics HMIS LabResultPrint.html with a page break per Print Group / Department."""
+    patient_name = html_lib.escape(str(pinfo.get("ArabicFullName") or pinfo.get("EnglishFullName") or pinfo.get("name") or ""))
+    mrn = html_lib.escape(str(pinfo.get("PatientID") or pinfo.get("PatientBarcode") or pinfo.get("mrn") or ""))
+    gender = str(pinfo.get("GenderGUID") or pinfo.get("FLGenderName") or pinfo.get("gender") or "").strip()
+    age = str(pinfo.get("PatientAgeDBComputed") or pinfo.get("age") or "").strip()
+    gender_age = html_lib.escape(" / ".join(x for x in (gender, age) if x))
+    order_dt = html_lib.escape(hmis_format_dt(master_info.get("ReceivedDate") or master_info.get("CreationDatetime") or (details[0].get("CreationDate") if details else "")))
     collected_dt = html_lib.escape(hmis_format_dt(master_info.get("CollectedDate")))
     confirmed_dt = html_lib.escape(hmis_format_dt(master_info.get("ConfirmedDate")))
-    physician = html_lib.escape(str(master_info.get("PhysicianName") or master_info.get("EmployeeName") or ""))
-    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    physician = html_lib.escape(str(master_info.get("EmployeeName") or master_info.get("PhysicianName") or ""))
+    referred = html_lib.escape(str(master_info.get("EpisodeType") or pinfo.get("AdmissionTypeGUID") or ""))
+    logo_html = f'<img class="logoElitexx" src="{logo_uri}" style="width:74px;height:82px;object-fit:contain;" />' if logo_uri else ""
+
+    # Group by PrintGroupName (department) to match HMIS LabResultPrint.html page-break behavior
+    dept_groups: OrderedDict[str, OrderedDict[str, list[dict[str, Any]]]] = OrderedDict()
     for row in details:
-        inv = str(row.get("InvestigationName") or row.get("PrintGroupName") or "Laboratory Test").strip()
-        grouped.setdefault(inv, []).append(row)
-    rows_html: list[str] = []
-    for inv_name, items in grouped.items():
-        rows_html.append(f'<tr class="group-row"><td colspan="5">{html_lib.escape(inv_name)}</td></tr>')
-        for it in items:
-            comp = html_lib.escape(str(it.get("ComponentName") or inv_name).strip())
-            val = html_lib.escape(str(it.get("Value") if it.get("Value") is not None else "").strip())
-            unit = html_lib.escape(re.sub(r"\s+", " ", str(it.get("Unit") or "")).strip())
-            norm = str(it.get("NormalRange") or "").strip()
-            if not norm:
-                rf, rt = it.get("RangeFrom"), it.get("RangeTo")
-                if rf not in (None, "", 0, 0.0) or rt not in (None, "", 0, 0.0):
-                    norm = f"{rf} - {rt}"
-            panic = str(it.get("PanicType") or "").strip()
-            is_abn = bool(it.get("IsUpNormal")) or panic.lower() in ("highrisk", "critical", "panic", "high", "low")
-            tr_cls = ' class="abnormal"' if is_abn else ""
-            if panic and panic.lower() != "acceptable":
-                flag_html = f'<span class="badge-high">{html_lib.escape(panic)}</span>'
-            elif it.get("IsUpNormal"):
-                flag_html = '<span class="badge-high">Abnormal</span>'
-            elif panic.lower() == "acceptable":
-                flag_html = '<span class="badge-ok">Normal</span>'
+        dept = str(
+            row.get("PrintGroupName")
+            or row.get("DepartmentName")
+            or row.get("GroupName")
+            or row.get("InvestigationName")
+            or "Laboratory"
+        ).strip()
+        inv = str(row.get("InvestigationName") or dept).strip()
+        dept_groups.setdefault(dept, OrderedDict()).setdefault(inv, []).append(row)
+
+    pages_html: list[str] = []
+    for dept_idx, (dept_name, inv_map) in enumerate(dept_groups.items()):
+        is_micro = "micro" in dept_name.lower() or "culture" in dept_name.lower() or any(
+            any(str(r.get(ck) or "").strip() for ck in ("C2", "C3", "C4", "C5"))
+            for rows in inv_map.values() for r in rows
+        )
+        has_pct = any(str(r.get("Percentage") or "").strip() for rows in inv_map.values() for r in rows)
+
+        header_html = (
+            f'<div class="header-box" style="margin-bottom:6px;">'
+            f'<div class="header-top" style="margin-bottom:5px;padding-bottom:4px;">'
+            f'<div class="logo-col">{logo_html}</div>'
+            f'<div class="brand-col"><h1>Elite Hospital</h1><div class="subtitle">Integrated Centers of Excellence — Laboratory Center</div>'
+            f'<div class="dept">{html_lib.escape(dept_name)}</div></div></div>'
+            f'<table class="lab-meta-table">'
+            f'<tr><td class="m-lbl">Patient Name</td><td class="m-val" dir="auto">{patient_name}</td>'
+            f'<td class="m-lbl">Gender / Age</td><td class="m-val">{gender_age}</td></tr>'
+            f'<tr><td class="m-lbl">Order Date</td><td class="m-val">{order_dt}</td>'
+            f'<td class="m-lbl">Referred From / Code</td><td class="m-val">{referred}{f" / {mrn}" if mrn else f"{mrn}"}</td></tr>'
+            f'<tr><td class="m-lbl">Collect Date</td><td class="m-val">{collected_dt or "—"}</td>'
+            f'<td class="m-lbl">Verification Date</td><td class="m-val">{confirmed_dt or "—"}</td></tr>'
+            f'{f"<tr><td class=\"m-lbl\">Physician</td><td class=\"m-val\" colspan=\"3\">{physician}</td></tr>" if physician else ""}'
+            f'</table></div>'
+        )
+
+        rows_html: list[str] = []
+        col_count = 6 if is_micro else (6 if has_pct else 5)
+        for inv_name, items in inv_map.items():
+            rows_html.append(f'<tr class="group-header-row"><td colspan="{col_count}">{html_lib.escape(inv_name)}</td></tr>')
+            for it in items:
+                comp = html_lib.escape(str(it.get("ComponentName") or it.get("col1") or inv_name).strip())
+                val = html_lib.escape(str(it.get("ResultString") if it.get("ResultString") not in (None, "") else (it.get("Value") if it.get("Value") is not None else "")).strip())
+                unit = html_lib.escape(re.sub(r"\s+", " ", str(it.get("Unit") or "")).strip())
+                pct = html_lib.escape(str(it.get("Percentage") or "").strip())
+                norm = str(it.get("NormalRange") or "").strip()
+                if not norm:
+                    rf, rt = it.get("RangeFrom"), it.get("RangeTo")
+                    if rf not in (None, "", 0, 0.0) or rt not in (None, "", 0, 0.0):
+                        norm = f"{rf} - {rt}"
+                panic = str(it.get("PanicType") or "").strip()
+                is_abn = bool(it.get("IsUpNormal")) or panic.lower() in ("highrisk", "critical", "panic", "high", "low")
+                tr_cls = ' class="abnormal"' if is_abn else ""
+                if panic and panic.lower() != "acceptable":
+                    flag_html = f'<span class="badge-high">{html_lib.escape(panic)}</span>'
+                elif it.get("IsUpNormal"):
+                    flag_html = '<span class="badge-high">Abnormal</span>'
+                elif panic.lower() == "acceptable":
+                    flag_html = '<span class="badge-ok">Normal</span>'
+                else:
+                    flag_html = ""
+                if is_micro:
+                    c2 = html_lib.escape(str(it.get("C2") or "").strip())
+                    c3 = html_lib.escape(str(it.get("C3") or "").strip())
+                    c4 = html_lib.escape(str(it.get("C4") or "").strip())
+                    c5 = html_lib.escape(str(it.get("C5") or "").strip())
+                    rows_html.append(
+                        f"<tr{tr_cls}><td>{comp}</td><td>{c2}</td><td class=\"val-cell\">{val}</td>"
+                        f"<td>{c3}</td><td>{c4}</td><td>{c5}</td></tr>"
+                    )
+                elif has_pct:
+                    rows_html.append(
+                        f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td>"
+                        f"<td>{pct}</td><td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>"
+                    )
+                else:
+                    rows_html.append(
+                        f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td>"
+                        f"<td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>"
+                    )
+
+        table_cls = "lab-result-table micro-compact-table" if is_micro else "lab-result-table"
+        if is_micro:
+            thead_cols = (
+                '<th style="width:28%">Organism / Item</th><th style="width:14%">Col 2</th>'
+                '<th style="width:18%">Result</th><th style="width:13%">Col 3</th>'
+                '<th style="width:13%">Col 4</th><th style="width:14%">Col 5</th>'
+            )
+        elif has_pct:
+            thead_cols = (
+                '<th style="width:32%">Test / Component</th><th style="width:14%">Result</th>'
+                '<th style="width:12%">Unit</th><th style="width:10%">%</th>'
+                '<th style="width:20%">Reference Range</th><th style="width:12%">Flag</th>'
+            )
+        else:
+            thead_cols = (
+                '<th style="width:34%">Test / Component</th><th style="width:16%">Result</th>'
+                '<th style="width:14%">Unit</th><th style="width:24%">Reference Range</th>'
+                '<th style="width:12%">Flag</th>'
+            )
+
+        sig_html = (
+            '<div class="hmis-sig-grid">'
+            '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Verified By / Pathologist</div>'
+            '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Laboratory Director</div>'
+            '</div>'
+        )
+        page_cls = "doc-page-break" if dept_idx > 0 else ""
+        pages_html.append(
+            f'<div class="{page_cls}">'
+            f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+            f'<tbody><tr><td>'
+            f'<table class="{table_cls}"><thead><tr>{thead_cols}</tr></thead>'
+            f'<tbody>{"".join(rows_html)}</tbody></table>'
+            f'{sig_html}'
+            f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Laboratory Report ({html_lib.escape(dept_name)})</span>'
+            f'<span>Order {html_lib.escape(lab_order_guid[:8])}</span></div>'
+            f'</td></tr></tbody></table></div>'
+        )
+    return "".join(pages_html)
+
+
+def _hmis_render_subtable(items: Any, col_specs: list[tuple[str, list[str]]]) -> str:
+    if not isinstance(items, list) or not items:
+        return ""
+    dict_items = [x for x in items if isinstance(x, dict)]
+    if not dict_items:
+        return ""
+    head = "".join(f"<th>{html_lib.escape(hdr)}</th>" for hdr, _ in col_specs)
+    body_rows: list[str] = []
+    for row in dict_items:
+        cells: list[str] = []
+        any_val = False
+        for _hdr, keys in col_specs:
+            raw_v = ""
+            for k in keys:
+                if row.get(k) not in (None, ""):
+                    raw_v = str(row.get(k)).strip()
+                    break
+            if raw_v:
+                any_val = True
+                if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", raw_v, re.I):
+                    cells.append(f"<td>{_hmis_clean_rad_html(raw_v)}</td>")
+                else:
+                    cells.append(f"<td>{html_lib.escape(hmis_format_dt(raw_v) if re.match(r'^\\d{4}-\\d{2}-\\d{2}T', raw_v) else raw_v)}</td>")
             else:
-                flag_html = ""
-            rows_html.append(f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td><td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>")
-    summary = ", ".join(list(grouped.keys())[:4]) + (f" (+{len(grouped) - 4} more)" if len(grouped) > 4 else "")
+                cells.append("<td></td>")
+        if any_val:
+            body_rows.append(f"<tr>{''.join(cells)}</tr>")
+    if not body_rows:
+        return ""
+    return f'<table class="sub-table"><thead><tr>{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table>'
+
+
+def _hmis_build_med_header_html(logo_uri: str, title_bilingual: str, pinfo: dict[str, Any], sheet_meta: dict[str, Any]) -> str:
+    patient_name = html_lib.escape(str(pinfo.get("ArabicFullName") or pinfo.get("EnglishFullName") or pinfo.get("name") or ""))
+    mrn = html_lib.escape(str(pinfo.get("PatientBarcode") or pinfo.get("PatientID") or pinfo.get("mrn") or ""))
+    age = html_lib.escape(str(pinfo.get("PatientAgeDBComputed") or pinfo.get("age") or ""))
+    gender = html_lib.escape(_hmis_gender_bilingual(pinfo.get("GenderGUID") or pinfo.get("FLGenderName") or pinfo.get("gender")))
+    fin_status = str(pinfo.get("FinancialStatusGUID") or "")
+    inv_type = "Cash (نقدي)" if fin_status == "Cash" else ("Credit (تعاقد)" if fin_status else "")
+    contractor = html_lib.escape(str(pinfo.get("ContractorName") or ""))
+    adm_dt = html_lib.escape(hmis_format_dt(pinfo.get("AdmissionDate") or pinfo.get("AdmissionDateTime") or sheet_meta.get("AdmissionDate") or ""))
+    dis_dt = html_lib.escape(hmis_format_dt(pinfo.get("DischargeDate") or pinfo.get("DischargeDateTime") or sheet_meta.get("DischargeDate") or ""))
+    adm_unit = html_lib.escape(str(pinfo.get("AdmissionRoomCategory") or pinfo.get("RoomCategoryName") or pinfo.get("ClinicName") or ""))
+    dis_unit = html_lib.escape(str(pinfo.get("DischargeRoomCategory") or pinfo.get("CurrentRoomCategory") or adm_unit))
+    logo_html = f'<img src="{logo_uri}" style="width:78px;height:86px;object-fit:contain;" />' if logo_uri else ""
     return (
-        f'{_hmis_build_header_html(logo_uri, "Laboratory Center", pinfo)}'
-        f'<div class="banner"><div class="banner-title">Laboratory Report — {html_lib.escape(summary)}</div>'
-        f'<div class="banner-meta"><span><strong>Order Date:</strong> {order_dt}</span>'
-        f'{f"<span><strong>Collected:</strong> {collected_dt}</span>" if collected_dt else ""}'
-        f'{f"<span><strong>Confirmed:</strong> {confirmed_dt}</span>" if confirmed_dt else ""}'
-        f'{f"<span><strong>Physician:</strong> {physician}</span>" if physician else ""}</div></div>'
-        f'<table class="data-table"><thead><tr><th style="width:34%">Investigation / Component</th>'
-        f'<th style="width:16%">Result</th><th style="width:14%">Unit</th><th style="width:24%">Reference Range</th>'
-        f'<th style="width:12%">Flag</th></tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
-        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Laboratory Report</span><span>Order {html_lib.escape(lab_order_guid[:8])}</span></div>'
+        f'<div class="header-box">'
+        f'<div class="header-top"><div class="logo-col">{logo_html}</div>'
+        f'<div class="brand-col"><h1>Elite Hospital</h1><div class="subtitle">Integrated Centers of Excellence</div>'
+        f'<div class="dept">{html_lib.escape(title_bilingual)}</div></div></div>'
+        f'<div class="grid">'
+        f'<div class="field field-wide"><span class="lbl">Patient Name (اسم المريض)</span><div class="val" dir="auto">{patient_name}</div></div>'
+        f'<div class="field"><span class="lbl">Patient\'s MRN (الرقم الطبي)</span><div class="val">{mrn}</div></div>'
+        f'<div class="field"><span class="lbl">Age (العمر)</span><div class="val">{age}</div></div>'
+        f'</div>'
+        f'<div class="grid">'
+        f'<div class="field"><span class="lbl">Gender (النوع)</span><div class="val">{gender}</div></div>'
+        f'<div class="field"><span class="lbl">Invoice Type (نوع الفاتورة)</span><div class="val">{inv_type}</div></div>'
+        f'<div class="field field-wide"><span class="lbl">Company Name (اسم الشركة)</span><div class="val">{contractor or "—"}</div></div>'
+        f'</div>'
+        f'<div class="grid">'
+        f'<div class="field"><span class="lbl">Admission Date (تاريخ الدخول)</span><div class="val">{adm_dt or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Discharge Date (تاريخ الخروج)</span><div class="val">{dis_dt or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Admission Unit (وحدة الدخول)</span><div class="val">{adm_unit or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Discharge Unit (وحدة الخروج)</span><div class="val">{dis_unit or "—"}</div></div>'
+        f'</div></div>'
+    )
+
+
+def _hmis_build_discharge_summary_section(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    sheet_meta: dict[str, Any],
+    sheet_full: dict[str, Any],
+    parsed: dict[str, Any],
+) -> str:
+    """Mimics Cybernetics HMIS DischargeSummary.html bilingual template."""
+    created_dt = html_lib.escape(hmis_format_dt(sheet_full.get("CreationDate") or sheet_meta.get("CreationDate")))
+    author = html_lib.escape(str(sheet_meta.get("EnglishFullName") or pinfo.get("EnglishFullName") or ""))
+    seq_id = html_lib.escape(str(sheet_full.get("SeqID") or ""))
+    header_html = _hmis_build_med_header_html(logo_uri, "Discharge Summary / ملخص الخروج", pinfo, sheet_meta)
+
+    ds_fields = [
+        ("Diagnosis", "Diagnosis / التشخيص"),
+        ("Activity", "Activity / النشاط"),
+        ("SickLeave", "Sick Leave / الإجازة المرضية"),
+        ("DeviceInstructions", "Device / Medical Supply Instructions / تعليمات العناية بالمستلزم / الجهاز"),
+        ("DischargeInstructions", "Discharge Instructions / تعليمات الخروج"),
+        ("DressingInstructions", "Dressing Instructions / تعليمات العيار علي الجرح"),
+        ("EmergencyCare", "When to Seek Emergency Care / يجب العودة لقسم الطوارئ في حالة حدوث ما يلي"),
+        ("MedicationInstructions", "Medication Instructions / تعليمات الأدوية"),
+        ("DischargeSummaryNote", "Discharge Summary / ملخص الخروج"),
+    ]
+    used_keys = {"ID", "Components", "UserName", "Password", "HasEdit", "IsRemoved"}
+    blocks: list[str] = []
+
+    for key, label in ds_fields:
+        val = parsed.get(key)
+        text = _hmis_format_sheet_value(val)
+        if not text:
+            continue
+        used_keys.add(key)
+        content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
+        blocks.append(
+            f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(label)}</div>'
+            f'<div class="hmis-section-body" dir="auto">{content_html}</div></div>'
+        )
+
+    # Structured Discharge Medications table
+    meds_keys = [k for k in parsed if "med" in k.lower() or "drug" in k.lower()]
+    for mk in meds_keys:
+        if mk in used_keys:
+            continue
+        mval = parsed.get(mk)
+        if isinstance(mval, list) and mval and isinstance(mval[0], dict):
+            used_keys.add(mk)
+            tbl = _hmis_render_subtable(
+                mval,
+                [
+                    ("Medication Name / اسم الدواء", ["DrugName", "MedicationName", "Name"]),
+                    ("Route / الطريقة", ["RouteName", "Route"]),
+                    ("Dose / الجرعة", ["Dose", "DoseUnitName"]),
+                    ("Frequency / التكرار", ["Frequency"]),
+                    ("Duration / المدة", ["Duration"]),
+                    ("External / خارجي", ["IsExternal", "ExternalDrug"]),
+                ],
+            )
+            if tbl:
+                blocks.append(
+                    f'<div class="hmis-section"><div class="hmis-section-head">Discharge Medications / أدوية الخروج</div>'
+                    f'<div class="hmis-section-body" style="padding:4px;">{tbl}</div></div>'
+                )
+
+    for key, raw_v in parsed.items():
+        if key in used_keys:
+            continue
+        text = _hmis_format_sheet_value(raw_v)
+        if not text:
+            continue
+        lbl = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key)
+        content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
+        blocks.append(
+            f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(lbl)}</div>'
+            f'<div class="hmis-section-body" dir="auto">{content_html}</div></div>'
+        )
+
+    if not blocks:
+        blocks.append('<div class="hmis-section"><div class="hmis-section-body">No structured discharge summary content recorded.</div></div>')
+
+    sig_html = (
+        '<div class="hmis-sig-grid">'
+        f'<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Treating Physician (الطبيب المعالج){f"<br/><span style=\'font-weight:400;font-size:10px\'>{author}</span>" if author else ""}</div>'
+        '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Medical Director (المدير الطبي)</div>'
+        '</div>'
+    )
+    return (
+        f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+        f'<tbody><tr><td>'
+        f'<div class="banner-meta" style="margin-bottom:6px;"><span><strong>Report Date:</strong> {created_dt}</span>'
+        f'{f"<span><strong>SeqID:</strong> {seq_id}</span>" if seq_id else ""}</div>'
+        f'{"".join(blocks)}{sig_html}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Discharge Summary</span>'
+        f'<span>Report #{seq_id or str(sheet_meta.get("ID") or "")[:8]}</span></div>'
+        f'</td></tr></tbody></table>'
     )
 
 
 def _hmis_build_med_report_section(logo_uri: str, pinfo: dict[str, Any], sheet_meta: dict[str, Any], sheet_full: dict[str, Any]) -> str:
     title_raw = str(sheet_meta.get("Title") or sheet_full.get("SheetTypGUID") or "Medical Report").strip()
-    pretty_title = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", title_raw)
-    created_dt = html_lib.escape(hmis_format_dt(sheet_full.get("CreationDate") or sheet_meta.get("CreationDate")))
-    author = html_lib.escape(str(sheet_meta.get("EnglishFullName") or ""))
-    seq_id = html_lib.escape(str(sheet_full.get("SeqID") or ""))
+    title_compact = title_raw.lower().replace(" ", "")
     raw_json = sheet_full.get("SheetJson")
     parsed: dict[str, Any] = {}
     if isinstance(raw_json, str) and raw_json.strip():
@@ -8605,89 +8943,368 @@ def _hmis_build_med_report_section(logo_uri: str, pinfo: dict[str, Any], sheet_m
             parsed = {"Report": raw_json}
     elif isinstance(raw_json, dict):
         parsed = raw_json
+
+    if "dischargesummary" in title_compact or "dischargecard" in title_compact:
+        return _hmis_build_discharge_summary_section(logo_uri, pinfo, sheet_meta, sheet_full, parsed)
+
+    if "ermedicalreport" in title_compact:
+        bilingual_title = "ER Medical Report (تقرير طبي طوارئ)"
+    elif "handover" in title_compact:
+        bilingual_title = "Medical Report Handover (تقرير طبي تسليم)"
+    else:
+        bilingual_title = "Medical Report (تقرير طبي)"
+
+    created_dt = html_lib.escape(hmis_format_dt(sheet_full.get("CreationDate") or sheet_meta.get("CreationDate")))
+    author = html_lib.escape(str(sheet_meta.get("EnglishFullName") or pinfo.get("EnglishFullName") or ""))
+    seq_id = html_lib.escape(str(sheet_full.get("SeqID") or ""))
+    header_html = _hmis_build_med_header_html(logo_uri, bilingual_title, pinfo, sheet_meta)
+
     skip_keys = {"ID", "Components", "UserName", "Password", "HasEdit", "IsRemoved"}
-    ordered_keys = [k for k in _HMIS_FIELD_LABELS if k in parsed] + [k for k in parsed if k not in _HMIS_FIELD_LABELS and k not in skip_keys]
+    used_keys = set(skip_keys)
     sections_html: list[str] = []
-    for key in ordered_keys:
+
+    # 1. Standard bilingual clinical text sections in exact HMIS order
+    for key, label in _HMIS_FIELD_LABELS.items():
+        if key not in parsed:
+            continue
         text = _hmis_format_sheet_value(parsed.get(key))
         if not text:
             continue
-        label = _HMIS_FIELD_LABELS.get(key, re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key))
+        used_keys.add(key)
         content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
-        sections_html.append(f'<div class="section"><div class="section-head">{html_lib.escape(label)}</div><div class="section-body" dir="auto">{content_html}</div></div>')
+        sections_html.append(
+            f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(label)}</div>'
+            f'<div class="hmis-section-body" dir="auto">{content_html}</div></div>'
+        )
+
+    # 2. Structured HMIS sub-tables (Labs, Radiology, Surgeries, Consultations)
+    for key, (label, col_specs) in _HMIS_SUBTABLE_SPECS.items():
+        if key not in parsed:
+            continue
+        raw_val = parsed.get(key)
+        tbl_html = _hmis_render_subtable(raw_val, col_specs)
+        if tbl_html:
+            used_keys.add(key)
+            sections_html.append(
+                f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(label)}</div>'
+                f'<div class="hmis-section-body" style="padding:4px;">{tbl_html}</div></div>'
+            )
+        else:
+            text = _hmis_format_sheet_value(raw_val)
+            if text:
+                used_keys.add(key)
+                content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
+                sections_html.append(
+                    f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(label)}</div>'
+                    f'<div class="hmis-section-body" dir="auto">{content_html}</div></div>'
+                )
+
+    # 3. Remaining non-empty keys so no clinical data is lost
+    for key in parsed:
+        if key in used_keys:
+            continue
+        text = _hmis_format_sheet_value(parsed.get(key))
+        if not text:
+            continue
+        label = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", key)
+        content_html = _hmis_clean_rad_html(text) if re.search(r"<(p|br|ul|li|div|b|strong|table)\b", text, re.I) else html_lib.escape(text)
+        sections_html.append(
+            f'<div class="hmis-section"><div class="hmis-section-head">{html_lib.escape(label)}</div>'
+            f'<div class="hmis-section-body" dir="auto">{content_html}</div></div>'
+        )
+
     if not sections_html:
-        sections_html.append('<div class="section"><div class="section-body">No structured report content recorded.</div></div>')
+        sections_html.append('<div class="hmis-section"><div class="hmis-section-body">No structured report content recorded.</div></div>')
+
+    handed_block = ""
+    if "handover" in title_compact:
+        handed_to = html_lib.escape(str(parsed.get("HandedTo") or parsed.get("HandoverTo") or ""))
+        handed_block = f'<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Handed To{f"<br/><span style=\'font-weight:400;font-size:10px\'>{handed_to}</span>" if handed_to else ""}</div>'
+
+    sig_html = (
+        '<div class="hmis-sig-grid">'
+        f'<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Treating Physician (الطبيب المعالج){f"<br/><span style=\'font-weight:400;font-size:10px\'>{author}</span>" if author else ""}</div>'
+        '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Medical Director (المدير الطبي)</div>'
+        f'{handed_block}'
+        '</div>'
+    )
     return (
-        f'{_hmis_build_header_html(logo_uri, pretty_title, pinfo)}'
-        f'<div class="banner"><div class="banner-title">{html_lib.escape(pretty_title)}</div>'
-        f'<div class="banner-meta"><span><strong>Date:</strong> {created_dt}</span>'
-        f'{f"<span><strong>Prepared By:</strong> {author}</span>" if author else ""}'
-        f'{f"<span><strong>SeqID:</strong> {seq_id}</span>" if seq_id else ""}</div></div>'
-        f'{"".join(sections_html)}'
-        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(pretty_title)}</span><span>Report #{seq_id or str(sheet_meta.get("ID") or "")[:8]}</span></div>'
+        f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+        f'<tbody><tr><td>'
+        f'<div class="banner-meta" style="margin-bottom:6px;"><span><strong>Report Date:</strong> {created_dt}</span>'
+        f'{f"<span><strong>SeqID:</strong> {seq_id}</span>" if seq_id else ""}</div>'
+        f'{"".join(sections_html)}{sig_html}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(bilingual_title)}</span>'
+        f'<span>Report #{seq_id or str(sheet_meta.get("ID") or "")[:8]}</span></div>'
+        f'</td></tr></tbody></table>'
     )
 
 
-def _hmis_build_invoice_section(logo_uri: str, pinfo: dict[str, Any], inv_kind: str, inv_header: dict[str, Any], lines: list[dict[str, Any]], date_note: str = "") -> str:
-    dept_title = "Inpatient Invoice" if inv_kind == "inpatient" else "Emergency (ER) Invoice"
+def _hmis_build_invoice_header_html(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    report_title: str,
+    inv_header: dict[str, Any],
+) -> str:
+    contractor = html_lib.escape(str(inv_header.get("ContractorName") or pinfo.get("ContractorName") or ""))
+    patient_name = html_lib.escape(str(pinfo.get("ArabicFullName") or pinfo.get("EnglishFullName") or pinfo.get("name") or ""))
+    mrn = html_lib.escape(str(pinfo.get("PatientBarcode") or pinfo.get("PatientID") or pinfo.get("mrn") or ""))
+    adm_dt = html_lib.escape(hmis_format_dt(inv_header.get("DateFrom") or pinfo.get("AdmissionDate")))
+    dis_dt = html_lib.escape(hmis_format_dt(inv_header.get("CloseDate") or pinfo.get("DischargeDate")))
+    inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or "Draft / Open"))
+    ep_code = html_lib.escape(str(pinfo.get("PatientAdmissionCode") or inv_header.get("PatientAdmissionCode") or ""))
+    fin_status = str(pinfo.get("FinancialStatusGUID") or inv_header.get("FinancialStatusGUID") or "")
+    method = "Cash" if fin_status == "Cash" else ("Insured" if (fin_status or contractor) else "—")
+    ins_no = html_lib.escape(str(inv_header.get("InsuranceNumber") or pinfo.get("InsuranceNumber") or ""))
+    logo_html = f'<img src="{logo_uri}" style="width:74px;height:82px;object-fit:contain;" />' if logo_uri else ""
+    return (
+        f'<div class="header-box">'
+        f'<div class="header-top"><div class="logo-col">{logo_html}</div>'
+        f'<div class="brand-col"><h1>Elite Hospital</h1><div class="subtitle">Integrated Centers of Excellence</div>'
+        f'<div class="dept">{html_lib.escape(report_title)}</div></div></div>'
+        f'<div class="grid">'
+        f'<div class="field field-wide"><span class="lbl">Contractor</span><div class="val">{contractor or "—"}</div></div>'
+        f'<div class="field field-wide"><span class="lbl">Patient Name</span><div class="val" dir="auto">{patient_name}</div></div>'
+        f'</div>'
+        f'<div class="grid">'
+        f'<div class="field"><span class="lbl">MRN</span><div class="val">{mrn}</div></div>'
+        f'<div class="field"><span class="lbl">Admission Date</span><div class="val">{adm_dt or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Discharge Date</span><div class="val">{dis_dt or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Invoice Code</span><div class="val">{inv_code}</div></div>'
+        f'</div>'
+        f'<div class="grid">'
+        f'<div class="field"><span class="lbl">Episode Code</span><div class="val">{ep_code or "—"}</div></div>'
+        f'<div class="field"><span class="lbl">Method Of Payment</span><div class="val">{method}</div></div>'
+        f'<div class="field field-wide"><span class="lbl">Insurance Number</span><div class="val">{ins_no or "—"}</div></div>'
+        f'</div></div>'
+    )
+
+
+def _hmis_invoice_fees(inv_header: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
+    ps_sf = float(inv_header.get("PatientShareServiceFees") or 0)
+    cs_sf = float(inv_header.get("CompanyShareServiceFees") or 0)
+    tot_sf = ps_sf + cs_sf
+    if tot_sf == 0:
+        tot_sf = float(inv_header.get("ServiceFeesAfterDiscount") or inv_header.get("ServiceFees") or 0)
+    ps_ms = float(inv_header.get("PatientShareMedicalStamp") or 0)
+    cs_ms = float(inv_header.get("CompanyShareMedicalStamp") or 0)
+    tot_ms = ps_ms + cs_ms
+    if tot_ms == 0:
+        tot_ms = float(inv_header.get("MedicalStamp") or 0)
+    return tot_sf, ps_sf, cs_sf, tot_ms, ps_ms, cs_ms
+
+
+def _hmis_build_invoice_summary_box(
+    inv_header: dict[str, Any],
+    fallback_before: float,
+    fallback_disc: float,
+    fallback_after: float,
+    fallback_pat: float,
+    fallback_comp: float,
+) -> str:
+    tot_sf, _, _, tot_ms, _, _ = _hmis_invoice_fees(inv_header)
+    gross = float(inv_header.get("InvoiceTotal") or inv_header.get("OriginalTotal") or fallback_before)
+    disc = float(inv_header.get("TotalContractDiscount") or fallback_disc)
+    net = float(inv_header.get("InvoiceNetAmount") or inv_header.get("TotalNetAmount") or (fallback_after + tot_sf + tot_ms))
+    comp = float(inv_header.get("CompanyShareAfterDiscount") or inv_header.get("CompanyShare") or fallback_comp)
+    pat = float(inv_header.get("PatientShareAfterDiscount") or inv_header.get("PatientShare") or fallback_pat)
+    paid = float(inv_header.get("TotalPayments") or inv_header.get("PaidAmount") or 0)
+    rem = float(inv_header.get("CurrentRemaining") or inv_header.get("TotalRemainingPaid") or 0)
+    return (
+        f'<div class="summary-box"><div class="summary-title">Financial Summary (EGP / ج.م)</div><div class="summary-grid">'
+        f'<div class="summary-item"><span>Total Before Discount EGP</span><span>{hmis_format_money(gross)}</span></div>'
+        f'<div class="summary-item"><span>Total Discounts EGP</span><span>{hmis_format_money(disc)}</span></div>'
+        f'<div class="summary-item"><span>Service Fees</span><span>{hmis_format_money(tot_sf)}</span></div>'
+        f'<div class="summary-item"><span>Medical Stamp</span><span>{hmis_format_money(tot_ms)}</span></div>'
+        f'<div class="summary-item total"><span>Net Invoice Total</span><span>{hmis_format_money(net)}</span></div>'
+        f'<div class="summary-item"><span>Company Share</span><span>{hmis_format_money(comp)}</span></div>'
+        f'<div class="summary-item"><span>Patient Share</span><span>{hmis_format_money(pat)}</span></div>'
+        f'<div class="summary-item"><span>Total Paid</span><span>{hmis_format_money(paid)}</span></div>'
+        f'<div class="summary-item total"><span>Remaining Balance</span><span>{hmis_format_money(rem)}</span></div>'
+        f'</div></div>'
+    )
+
+
+def _hmis_build_invoice_section(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    inv_kind: str,
+    inv_header: dict[str, Any],
+    lines: list[dict[str, Any]],
+    date_note: str = "",
+) -> str:
+    """Company Detailed Date invoice template (mimics HMIS ShowDetailedStatmentDates + ShowDetailedStatmentCompany)."""
+    dept_label = "Inpatient" if inv_kind == "inpatient" else "Emergency (ER)"
+    report_title = f"{dept_label} — Invoice Detailed Statement & Date (Company)"
     inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or ""))
-    date_from = html_lib.escape(hmis_format_dt(inv_header.get("DateFrom")))
-    close_date = html_lib.escape(hmis_format_dt(inv_header.get("CloseDate")))
-    inv_status = html_lib.escape(str(inv_header.get("InvoiceStatus") or ""))
-    location = html_lib.escape(str(inv_header.get("LocationName") or inv_header.get("ClinicName") or ""))
-    merged_pinfo = dict(pinfo)
-    if not merged_pinfo.get("ContractorName") and inv_header.get("ContractorName"):
-        merged_pinfo["ContractorName"] = inv_header.get("ContractorName")
     grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
-    for ln in sorted(lines, key=lambda x: (str(x.get("GroupName") or ""), str(x.get("LineDate") or ""))):
+    for ln in sorted(lines, key=lambda x: (str(x.get("GroupName") or x.get("GroupLineName") or ""), str(x.get("LineDate") or x.get("CreationDateTime") or ""))):
         gname = str(ln.get("GroupName") or ln.get("GroupLineName") or ln.get("LineTypeGUID") or "Services").strip()
         grouped.setdefault(gname, []).append(ln)
+
     rows_html: list[str] = []
-    f_net = f_pat = f_comp = 0.0
+    f_before = f_disc = f_after = f_pat = f_comp = 0.0
     for gname, g_items in grouped.items():
-        rows_html.append(f'<tr class="group-row"><td colspan="7">{html_lib.escape(gname)} ({len(g_items)})</td></tr>')
-        gn = gp = gc = 0.0
+        rows_html.append(f'<tr class="group-row"><td colspan="9">{html_lib.escape(gname)} ({len(g_items)})</td></tr>')
+        gb = gd = ga = gp = gc = 0.0
         for it in g_items:
-            ldate = html_lib.escape(hmis_extract_iso_date(it.get("LineDate") or it.get("CreationDateTime")))
+            ldate = html_lib.escape(hmis_extract_iso_date(it.get("TD") or it.get("LineDate") or it.get("CreationDateTime")))
             en = str(it.get("LineName") or "").strip()
             ar = str(it.get("LineNameAR") or "").strip()
-            disp = f"{html_lib.escape(en)}<br/><span style='color:#4b5563;font-size:10px' dir='rtl'>{html_lib.escape(ar)}</span>" if (en and ar and en.lower() != ar.lower()) else html_lib.escape(en or ar or "Item")
-            qty = float(it.get("LineQuantity") or 0)
+            disp = f"{html_lib.escape(en)}<br/><span style='color:#4b5563;font-size:9px' dir='rtl'>{html_lib.escape(ar)}</span>" if (en and ar and en.lower() != ar.lower()) else html_lib.escape(en or ar or "Item")
+            qty = float(it.get("Qty") if it.get("Qty") is not None else (it.get("LineQuantity") or 0))
             up = float(it.get("LinePrice") or 0)
+            net_before = float(it.get("OriginalAmount") or it.get("NetAmount") or (qty * up))
             disc = float(it.get("ContractDiscount") or 0) + float(it.get("TotalOtherDiscountValue") or 0)
-            net = float(it.get("NetAmount") or 0)
-            ps = float(it.get("PatientShare") or 0)
-            cs = float(it.get("CompanyShare") or 0)
-            gn += net; gp += ps; gc += cs
-            rows_html.append(f'<tr><td>{ldate}</td><td>{disp}</td><td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td><td class="num">{hmis_format_money(disc)}</td><td class="num">{hmis_format_money(net)}</td><td class="num">{hmis_format_money(ps)} / {hmis_format_money(cs)}</td></tr>')
-        f_net += gn; f_pat += gp; f_comp += gc
-        rows_html.append(f'<tr class="subtotal-row"><td colspan="5">Subtotal — {html_lib.escape(gname)}</td><td class="num">{hmis_format_money(gn)}</td><td class="num">{hmis_format_money(gp)} / {hmis_format_money(gc)}</td></tr>')
+            after_disc = float(it.get("LinePriceAfterContractDiscount") if it.get("LinePriceAfterContractDiscount") is not None else max(0.0, net_before - disc))
+            ps = float(it.get("SubPatientShare") if it.get("SubPatientShare") is not None else (it.get("PatientShare") or 0))
+            cs = float(it.get("SubCompanyShare") if it.get("SubCompanyShare") is not None else (it.get("CompanyShare") or 0))
+            if up == 0 and qty > 0:
+                up = net_before / qty
+            gb += net_before; gd += disc; ga += after_disc; gp += ps; gc += cs
+            rows_html.append(
+                f'<tr><td style="white-space:nowrap">{ldate}</td><td>{disp}</td>'
+                f'<td class="num">{qty:g}</td><td class="num">{hmis_format_money(up)}</td>'
+                f'<td class="num">{hmis_format_money(net_before)}</td><td class="num">{hmis_format_money(disc)}</td>'
+                f'<td class="num">{hmis_format_money(after_disc)}</td><td class="num">{hmis_format_money(ps)}</td>'
+                f'<td class="num">{hmis_format_money(cs)}</td></tr>'
+            )
+        f_before += gb; f_disc += gd; f_after += ga; f_pat += gp; f_comp += gc
+        rows_html.append(
+            f'<tr class="subtotal-row"><td colspan="4">Subtotal — {html_lib.escape(gname)}</td>'
+            f'<td class="num">{hmis_format_money(gb)}</td><td class="num">{hmis_format_money(gd)}</td>'
+            f'<td class="num">{hmis_format_money(ga)}</td><td class="num">{hmis_format_money(gp)}</td>'
+            f'<td class="num">{hmis_format_money(gc)}</td></tr>'
+        )
+
+    if not rows_html:
+        rows_html.append('<tr><td colspan="9" style="text-align:center;color:#6b7280">No line items recorded.</td></tr>')
+
+    tot_sf, ps_sf, cs_sf, tot_ms, ps_ms, cs_ms = _hmis_invoice_fees(inv_header)
+    if tot_sf > 0:
+        rows_html.append(
+            f'<tr class="fees-row"><td colspan="6">Service Fees (رسوم الخدمة)</td>'
+            f'<td class="num">{hmis_format_money(tot_sf)}</td><td class="num">{hmis_format_money(ps_sf)}</td>'
+            f'<td class="num">{hmis_format_money(cs_sf)}</td></tr>'
+        )
+    if tot_ms > 0:
+        rows_html.append(
+            f'<tr class="fees-row"><td colspan="6">Medical Stamp (الدمغة الطبية)</td>'
+            f'<td class="num">{hmis_format_money(tot_ms)}</td><td class="num">{hmis_format_money(ps_ms)}</td>'
+            f'<td class="num">{hmis_format_money(cs_ms)}</td></tr>'
+        )
+    rows_html.append(
+        f'<tr class="grand-total-row"><td colspan="4">Grand Total (EGP / ج.م)</td>'
+        f'<td class="num">{hmis_format_money(f_before)}</td><td class="num">{hmis_format_money(f_disc)}</td>'
+        f'<td class="num">{hmis_format_money(f_after + tot_sf + tot_ms)}</td><td class="num">{hmis_format_money(f_pat + ps_sf + ps_ms)}</td>'
+        f'<td class="num">{hmis_format_money(f_comp + cs_sf + cs_ms)}</td></tr>'
+    )
+
+    note_html = f'<div class="clinical-note" style="margin-bottom:6px;">{html_lib.escape(date_note)}</div>' if date_note else ""
+    header_html = _hmis_build_invoice_header_html(logo_uri, pinfo, report_title, inv_header)
+    summary_html = _hmis_build_invoice_summary_box(inv_header, f_before, f_disc, f_after, f_pat, f_comp)
+    return (
+        f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+        f'<tbody><tr><td>{note_html}'
+        f'<table class="data-table"><thead><tr>'
+        f'<th style="width:9%">Date</th><th style="width:29%">Name / Service</th>'
+        f'<th class="num" style="width:5%">Qty</th><th class="num" style="width:9%">U.Price</th>'
+        f'<th class="num" style="width:10%">Before Disc</th><th class="num" style="width:9%">Discount</th>'
+        f'<th class="num" style="width:10%">After Disc</th><th class="num" style="width:9%">Patient Share</th>'
+        f'<th class="num" style="width:10%">Company Share</th>'
+        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
+        f'{summary_html}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(report_title)}</span><span>Invoice {inv_code}</span></div>'
+        f'</td></tr></tbody></table>'
+    )
+
+
+def _hmis_build_invoice_summarized_section(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    inv_kind: str,
+    inv_header: dict[str, Any],
+    lines: list[dict[str, Any]],
+    date_note: str = "",
+) -> str:
+    """Summarized Company invoice template (mimics HMIS ShowInvoiceGroupLine)."""
+    dept_label = "Inpatient" if inv_kind == "inpatient" else "Emergency (ER)"
+    report_title = f"{dept_label} — Invoice Summary For Company"
+    inv_code = html_lib.escape(str(inv_header.get("PatientInvoiceCode") or inv_header.get("SeqID") or ""))
+
+    agg: OrderedDict[str, dict[str, Any]] = OrderedDict()
+    for ln in lines:
+        gname = str(ln.get("GroupLineName") or ln.get("GroupName") or ln.get("LineTypeGUID") or "Services").strip()
+        gar = str(ln.get("GroupLineNameAR") or ln.get("GroupNameAR") or "").strip()
+        bucket = agg.setdefault(gname, {"ar": gar, "qty": 0.0, "before": 0.0, "disc": 0.0, "after": 0.0, "comp": 0.0, "pat": 0.0})
+        if gar and not bucket["ar"]:
+            bucket["ar"] = gar
+        qty = float(ln.get("Qty") if ln.get("Qty") is not None else (ln.get("LineQuantity") or 0))
+        up = float(ln.get("LinePrice") or 0)
+        net_before = float(ln.get("OriginalAmount") or ln.get("NetAmount") or (qty * up))
+        disc = float(ln.get("ContractDiscount") or 0) + float(ln.get("TotalOtherDiscountValue") or 0)
+        after_disc = float(ln.get("LinePriceAfterContractDiscount") if ln.get("LinePriceAfterContractDiscount") is not None else max(0.0, net_before - disc))
+        ps = float(ln.get("SubPatientShare") if ln.get("SubPatientShare") is not None else (ln.get("PatientShare") or 0))
+        cs = float(ln.get("SubCompanyShare") if ln.get("SubCompanyShare") is not None else (ln.get("CompanyShare") or 0))
+        bucket["qty"] += qty
+        bucket["before"] += net_before
+        bucket["disc"] += disc
+        bucket["after"] += after_disc
+        bucket["comp"] += cs
+        bucket["pat"] += ps
+
+    rows_html: list[str] = []
+    t_qty = t_before = t_disc = t_after = t_comp = t_pat = 0.0
+    for gname, b in agg.items():
+        disp = f"{html_lib.escape(gname)}"
+        if b["ar"] and b["ar"].lower() != gname.lower():
+            disp += f"<br/><span style='color:#4b5563;font-size:9.5px' dir='rtl'>{html_lib.escape(b['ar'])}</span>"
+        t_qty += b["qty"]; t_before += b["before"]; t_disc += b["disc"]
+        t_after += b["after"]; t_comp += b["comp"]; t_pat += b["pat"]
+        rows_html.append(
+            f'<tr><td>{disp}</td><td class="num">{b["qty"]:g}</td>'
+            f'<td class="num">{hmis_format_money(b["before"])}</td><td class="num">{hmis_format_money(b["disc"])}</td>'
+            f'<td class="num">{hmis_format_money(b["after"])}</td><td class="num">{hmis_format_money(b["comp"])}</td>'
+            f'<td class="num">{hmis_format_money(b["pat"])}</td></tr>'
+        )
     if not rows_html:
         rows_html.append('<tr><td colspan="7" style="text-align:center;color:#6b7280">No line items recorded.</td></tr>')
-    note_html = f'<div class="clinical-note">{html_lib.escape(date_note)}</div>' if date_note else ""
+
+    tot_sf, ps_sf, cs_sf, tot_ms, ps_ms, cs_ms = _hmis_invoice_fees(inv_header)
+    if tot_sf > 0:
+        rows_html.append(
+            f'<tr class="fees-row"><td colspan="4">Service Fees (رسوم الخدمة)</td>'
+            f'<td class="num">{hmis_format_money(tot_sf)}</td><td class="num">{hmis_format_money(cs_sf)}</td>'
+            f'<td class="num">{hmis_format_money(ps_sf)}</td></tr>'
+        )
+    if tot_ms > 0:
+        rows_html.append(
+            f'<tr class="fees-row"><td colspan="4">Medical Stamp (الدمغة الطبية)</td>'
+            f'<td class="num">{hmis_format_money(tot_ms)}</td><td class="num">{hmis_format_money(cs_ms)}</td>'
+            f'<td class="num">{hmis_format_money(ps_ms)}</td></tr>'
+        )
+    rows_html.append(
+        f'<tr class="grand-total-row"><td>Grand Total (EGP / ج.م)</td><td class="num">{t_qty:g}</td>'
+        f'<td class="num">{hmis_format_money(t_before)}</td><td class="num">{hmis_format_money(t_disc)}</td>'
+        f'<td class="num">{hmis_format_money(t_after + tot_sf + tot_ms)}</td><td class="num">{hmis_format_money(t_comp + cs_sf + cs_ms)}</td>'
+        f'<td class="num">{hmis_format_money(t_pat + ps_sf + ps_ms)}</td></tr>'
+    )
+
+    note_html = f'<div class="clinical-note" style="margin-bottom:6px;">{html_lib.escape(date_note)}</div>' if date_note else ""
+    header_html = _hmis_build_invoice_header_html(logo_uri, pinfo, report_title, inv_header)
+    summary_html = _hmis_build_invoice_summary_box(inv_header, t_before, t_disc, t_after, t_pat, t_comp)
     return (
-        f'{_hmis_build_header_html(logo_uri, dept_title, merged_pinfo)}'
-        f'<div class="banner"><div class="banner-title">{dept_title} — {inv_code or "Draft / Open"}</div>'
-        f'<div class="banner-meta">{f"<span><strong>From:</strong> {date_from}</span>" if date_from else ""}'
-        f'{f"<span><strong>Close:</strong> {close_date}</span>" if close_date else ""}'
-        f'{f"<span><strong>Status:</strong> {inv_status}</span>" if inv_status else ""}'
-        f'{f"<span><strong>Location:</strong> {location}</span>" if location else ""}'
-        f'<span><strong>Lines:</strong> {len(lines)}</span></div>{note_html}</div>'
-        f'<table class="data-table"><thead><tr><th style="width:11%">Date</th><th style="width:35%">Service / Item</th>'
-        f'<th class="num" style="width:6%">Qty</th><th class="num" style="width:11%">Unit Price</th>'
-        f'<th class="num" style="width:10%">Discount</th><th class="num" style="width:11%">Net (EGP)</th>'
-        f'<th class="num" style="width:16%">Patient / Company</th></tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
-        f'<div class="summary-box"><div class="summary-title">Invoice Financial Summary (EGP)</div><div class="summary-grid">'
-        f'<div class="summary-item"><span>Gross Total</span><span>{hmis_format_money(inv_header.get("InvoiceTotal") or inv_header.get("OriginalTotal") or f_net)}</span></div>'
-        f'<div class="summary-item"><span>Contract Discount</span><span>{hmis_format_money(inv_header.get("TotalContractDiscount") or 0)}</span></div>'
-        f'<div class="summary-item"><span>Service Fees</span><span>{hmis_format_money(inv_header.get("ServiceFeesAfterDiscount") or inv_header.get("ServiceFees") or 0)}</span></div>'
-        f'<div class="summary-item"><span>Medical Stamp</span><span>{hmis_format_money(inv_header.get("MedicalStamp") or 0)}</span></div>'
-        f'<div class="summary-item total"><span>Net Invoice Total</span><span>{hmis_format_money(inv_header.get("InvoiceNetAmount") or inv_header.get("TotalNetAmount") or f_net)}</span></div>'
-        f'<div class="summary-item"><span>Company Share</span><span>{hmis_format_money(inv_header.get("CompanyShareAfterDiscount") or inv_header.get("CompanyShare") or f_comp)}</span></div>'
-        f'<div class="summary-item"><span>Patient Share</span><span>{hmis_format_money(inv_header.get("PatientShareAfterDiscount") or inv_header.get("PatientShare") or f_pat)}</span></div>'
-        f'<div class="summary-item"><span>Total Paid</span><span>{hmis_format_money(inv_header.get("TotalPayments") or inv_header.get("PaidAmount") or 0)}</span></div>'
-        f'<div class="summary-item total"><span>Remaining Balance</span><span>{hmis_format_money(inv_header.get("CurrentRemaining") or inv_header.get("TotalRemainingPaid") or 0)}</span></div>'
-        f'</div></div><div class="footer"><span>Elite Hospital — Cybernetics HMIS {dept_title}</span><span>Invoice {inv_code}</span></div>'
+        f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+        f'<tbody><tr><td>{note_html}'
+        f'<table class="data-table"><thead><tr>'
+        f'<th style="width:32%">Service Group</th><th class="num" style="width:7%">Qty</th>'
+        f'<th class="num" style="width:12%">Before Discount</th><th class="num" style="width:12%">Contract Discount</th>'
+        f'<th class="num" style="width:13%">After Discount</th><th class="num" style="width:12%">Company Share</th>'
+        f'<th class="num" style="width:12%">Patient Share</th>'
+        f'</tr></thead><tbody>{"".join(rows_html)}</tbody></table>'
+        f'{summary_html}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS {html_lib.escape(report_title)}</span><span>Invoice {inv_code}</span></div>'
+        f'</td></tr></tbody></table>'
     )
 
 
@@ -8925,9 +9542,25 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             selected = set(payload.get("selectedTypes") or [])
             date_mode = str(payload.get("dateMode") or "all")
             target_date = payload.get("targetDate")
+            invoice_mode = str(payload.get("invoiceMode") or "detailed_date").strip().lower()
+            if invoice_mode not in ("detailed_date", "summarized", "both"):
+                invoice_mode = "detailed_date"
+            status_msg_id = payload.get("statusMessageId")
             q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
             logo_uri = _hmis_fetch_logo_data_uri()
             slug = hmis_sanitize_filename(f"{pname}_{mrn}", max_len=45)
+
+            def _emit_progress(msg: str) -> None:
+                if status_msg_id:
+                    _hmis_post_callback({
+                        "event": "progress",
+                        "sessionId": session_id,
+                        "chatId": chat_id,
+                        "statusMessageId": status_msg_id,
+                        "message": msg,
+                    })
+
+            _emit_progress(f"⏳ Fetching HMIS documents for {pname} (MRN: {mrn})...")
 
             med_sections: list[tuple[str, str]] = []
             rad_sections: list[tuple[str, str]] = []
@@ -9084,12 +9717,24 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                         else:
                             render_lines = all_lines
                         seen_inv.add(vid)
-                        lbl = f"{hmis_extract_iso_date(inv_hdr.get('DateFrom')) or ep_date} — Invoice {inv_hdr.get('PatientInvoiceCode') or vid[:8]}"
-                        sec_html = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
-                        if inv_kind == "inpatient":
-                            inv_ip_sections.append((lbl, sec_html))
+                        inv_date = hmis_extract_iso_date(inv_hdr.get("DateFrom")) or ep_date
+                        inv_code_str = str(inv_hdr.get("PatientInvoiceCode") or vid[:8])
+                        target_list = inv_ip_sections if inv_kind == "inpatient" else inv_er_sections
+                        if invoice_mode == "summarized":
+                            lbl = f"{inv_date} — Summarized Invoice {inv_code_str}"
+                            sec_html = _hmis_build_invoice_summarized_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
+                            target_list.append((lbl, sec_html))
+                        elif invoice_mode == "both":
+                            lbl_sum = f"{inv_date} — Summarized Invoice {inv_code_str}"
+                            sec_sum = _hmis_build_invoice_summarized_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
+                            target_list.append((lbl_sum, sec_sum))
+                            lbl_det = f"{inv_date} — Detailed Date Invoice {inv_code_str}"
+                            sec_det = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
+                            target_list.append((lbl_det, sec_det))
                         else:
-                            inv_er_sections.append((lbl, sec_html))
+                            lbl = f"{inv_date} — Detailed Date Invoice {inv_code_str}"
+                            sec_html = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
+                            target_list.append((lbl, sec_html))
 
             categories = [
                 ("Medical_Reports", "Medical Reports", med_sections),
@@ -9103,6 +9748,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             for file_prefix, cat_label, secs in categories:
                 if not secs:
                     continue
+                _emit_progress(f"📤 Sending {cat_label} ({len(secs)} item(s)) for {pname}...")
                 fname = f"{file_prefix}_{slug}.html"
                 combined_html = hmis_combine_category_html(
                     f"{cat_label} - {pname}", cat_label, pname, mrn, secs
@@ -9125,6 +9771,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 "event": "complete",
                 "sessionId": session_id,
                 "chatId": chat_id,
+                "statusMessageId": status_msg_id,
                 "patientName": pname,
                 "mrn": mrn,
                 "filesSent": files_sent,

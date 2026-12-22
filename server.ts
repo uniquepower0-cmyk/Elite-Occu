@@ -16,13 +16,16 @@ import {
   buildPatientPickerView,
   buildPreviewView,
   defaultSelectedTypesFromCounts,
+  formatInvoiceModeLabel,
   generateShortId,
   HmisCrawlerStore,
+  nextInvoiceMode,
   parseHmisDateInput,
   totalInventoryCount,
   type HmisCategoryKey,
   type HmisCrawlerSession,
   type HmisDateMode,
+  type HmisInvoiceMode,
 } from './server/services/hmisCrawlerService.js';
 import {
   greenApiService,
@@ -21256,7 +21259,12 @@ const telegramBotHandlers: TelegramBotHandlers = {
     const card = formatPatient360Card(lookup, query);
     return {
       replyText: card.text,
-      replyMarkup: buildPatient360InlineKeyboard(card.primaryName || query, card.isVip, isOwner),
+      replyMarkup: buildPatient360InlineKeyboard(
+        card.primaryName || query,
+        card.isVip,
+        isOwner,
+        card.mrn || card.primaryName || query
+      ),
     };
   },
   onHmisCommand: async (chatId, query, _isOwner) => {
@@ -21275,6 +21283,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       query: cleanQuery || undefined,
       selectedTypes: [],
       dateMode: 'all',
+      invoiceMode: 'detailed_date',
     };
     await store.saveSession(session);
     if (!cleanQuery) {
@@ -21426,6 +21435,14 @@ const telegramBotHandlers: TelegramBotHandlers = {
         };
       }
     }
+    if (data.startsWith('cc:hmis_q:')) {
+      const quickQuery = data.slice('cc:hmis_q:'.length).trim();
+      if (!quickQuery || !telegramBotHandlers.onHmisCommand) {
+        return { replyText: 'Unable to start HMIS search for this patient.', callbackToast: 'Invalid query' };
+      }
+      const started = await telegramBotHandlers.onHmisCommand(chatId, quickQuery, isOwner);
+      return started ? { ...started, callbackToast: 'Searching HMIS...' } : null;
+    }
     if (data.startsWith('cc:hmis_')) {
       if (!supabaseAdmin) {
         return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
@@ -21435,16 +21452,18 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const op = parts[1];
       const sid = parts[2] || '';
       const arg = parts.slice(3).join(':');
+      const msgId = context?.messageId;
       const session = sid ? await store.getSession(sid) : null;
       if (!session) {
         return {
           replyText: 'This HMIS session expired. Send /hmis <name or MRN> to start a new search.',
           callbackToast: 'Session expired',
+          editMessageId: msgId,
         };
       }
       if (op === 'hmis_x') {
         await store.deleteSession(sid);
-        return { replyText: 'HMIS search cancelled.', callbackToast: 'Cancelled' };
+        return { replyText: 'HMIS search cancelled.', callbackToast: 'Cancelled', editMessageId: msgId };
       }
       if (op === 'hmis_p') {
         const idx = Number(arg);
@@ -21460,12 +21479,13 @@ const telegramBotHandlers: TelegramBotHandlers = {
         return {
           replyText: `Loading episodes for ${patient.name} (MRN: ${patient.mrn})...`,
           callbackToast: 'Loading episodes',
+          editMessageId: msgId,
         };
       }
       if (op === 'hmis_ep') {
         const next = await store.saveSession({ ...session, step: 'pick_episode' });
         const view = buildEpisodePickerView(next);
-        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Episodes' };
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Episodes', editMessageId: msgId };
       }
       if (op === 'hmis_e') {
         const episodes = session.episodes || [];
@@ -21486,6 +21506,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
         return {
           replyText: `🔍 Scanning available HMIS documents for ${session.selectedPatient?.name || 'patient'}...`,
           callbackToast: 'Scanning...',
+          editMessageId: msgId,
         };
       }
       if (op === 'hmis_t') {
@@ -21497,17 +21518,33 @@ const telegramBotHandlers: TelegramBotHandlers = {
             : [...session.selectedTypes, key];
           const updated = await store.saveSession({ ...session, selectedTypes: nextTypes });
           const view = buildPreviewView(updated);
-          return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: exists ? 'Removed' : 'Selected' };
+          return {
+            replyText: view.text,
+            replyMarkup: view.replyMarkup,
+            callbackToast: exists ? 'Removed' : 'Selected',
+            editMessageId: msgId,
+          };
         }
+      }
+      if (op === 'hmis_im') {
+        const nextMode: HmisInvoiceMode = nextInvoiceMode(session.invoiceMode);
+        const updated = await store.saveSession({ ...session, invoiceMode: nextMode });
+        const view = buildPreviewView(updated);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: `Invoice: ${formatInvoiceModeLabel(nextMode)}`,
+          editMessageId: msgId,
+        };
       }
       if (op === 'hmis_dm') {
         const view = buildDatePickerView(session);
-        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Date filter' };
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Date filter', editMessageId: msgId };
       }
       if (op === 'hmis_bp') {
         const updated = await store.saveSession({ ...session, step: 'preview' });
         const view = buildPreviewView(updated);
-        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Preview' };
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Preview', editMessageId: msgId };
       }
       if (op === 'hmis_d') {
         const mode = arg as HmisDateMode;
@@ -21519,6 +21556,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
               inline_keyboard: [[{ text: '⬅️ Back to Preview', callback_data: `cc:hmis_bp:${sid}` }]],
             },
             callbackToast: 'Enter date',
+            editMessageId: msgId,
           };
         }
         const updated = await store.saveSession({
@@ -21545,7 +21583,11 @@ const telegramBotHandlers: TelegramBotHandlers = {
             targetDate: null,
           },
         });
-        return { replyText: `🔍 Rescanning HMIS with date filter: ${mode}...`, callbackToast: 'Rescanning...' };
+        return {
+          replyText: `🔍 Rescanning HMIS with date filter: ${mode}...`,
+          callbackToast: 'Rescanning...',
+          editMessageId: msgId,
+        };
       }
       if (op === 'hmis_fa' || op === 'hmis_go') {
         const counts = session.inventoryCounts || {
@@ -21570,7 +21612,14 @@ const telegramBotHandlers: TelegramBotHandlers = {
             : episodes[session.selectedEpisodeIdx]
             ? [episodes[session.selectedEpisodeIdx]]
             : episodes;
-        await store.saveSession({ ...session, selectedTypes: chosenTypes, step: 'fetching' });
+        const invoiceMode: HmisInvoiceMode = session.invoiceMode || 'detailed_date';
+        await store.saveSession({
+          ...session,
+          selectedTypes: chosenTypes,
+          invoiceMode,
+          step: 'fetching',
+          statusMessageId: msgId,
+        });
         await store.enqueueJob({
           action: 'fetch',
           sessionId: sid,
@@ -21581,11 +21630,14 @@ const telegramBotHandlers: TelegramBotHandlers = {
             selectedTypes: chosenTypes,
             dateMode: session.dateMode || 'all',
             targetDate: session.targetDate || null,
+            invoiceMode,
+            statusMessageId: msgId ?? null,
           },
         });
         return {
-          replyText: `⏳ Fetching ${chosenTypes.length} category file(s) from HMIS on-premises for ${session.selectedPatient?.name || 'patient'}...\nFiles will arrive here shortly as combined A4 HTML documents.`,
+          replyText: `⏳ Fetching ${chosenTypes.length} category file(s) from HMIS on-premises for ${session.selectedPatient?.name || 'patient'}...\n• Invoice Style: ${formatInvoiceModeLabel(invoiceMode)}\nLive progress will update here as documents arrive.`,
           callbackToast: 'Fetch started',
+          editMessageId: msgId,
         };
       }
     }
@@ -21792,7 +21844,12 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const card = formatPatient360Card(lookup, q);
       return {
         replyText: card.text,
-        replyMarkup: buildPatient360InlineKeyboard(card.primaryName || q, card.isVip, isOwner),
+        replyMarkup: buildPatient360InlineKeyboard(
+          card.primaryName || q,
+          card.isVip,
+          isOwner,
+          card.mrn || card.primaryName || q
+        ),
         callbackToast: 'Patient 360',
       };
     }
@@ -22478,6 +22535,19 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
       return res.json({ success: true, event });
     }
 
+    if (event === 'progress') {
+      const message = String(body.message || 'Fetching HMIS documents...').trim();
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, message);
+        } catch {
+          // Non-fatal: progress edits shouldn't break fetching
+        }
+      }
+      return res.json({ success: true, event });
+    }
+
     if (event === 'document') {
       const fileName = String(body.fileName || 'hmis_report.html').trim();
       const caption = String(body.caption || fileName).slice(0, 950);
@@ -22510,7 +22580,17 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
         ...(deliveryErrors.length > 0 ? [`⚠️ Delivery warnings: ${deliveryErrors.slice(0, 3).join(' | ')}`] : []),
         'Tap "📄 Convert to PDF" below any file if you need an A4 PDF.',
       ];
-      await telegramBotService.sendMessage(chatId, lines.join('\n'));
+      const finalMsg = lines.join('\n');
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, finalMsg);
+        } catch {
+          await telegramBotService.sendMessage(chatId, finalMsg);
+        }
+      } else {
+        await telegramBotService.sendMessage(chatId, finalMsg);
+      }
       if (session) await store.deleteSession(sessionId);
       return res.json({ success: true, event });
     }

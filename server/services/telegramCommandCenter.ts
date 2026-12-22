@@ -288,7 +288,8 @@ export function buildAutoVipAlertKeyboard(patientName: string): TelegramInlineKe
 export function buildPatient360InlineKeyboard(
   queryKey: string,
   isVip: boolean,
-  isOwner: boolean
+  isOwner: boolean,
+  hmisQuery?: string
 ): TelegramInlineKeyboardMarkup {
   const safeKey = encodeCallbackPatientKey(queryKey);
   const row: Array<{ text: string; callback_data: string }> = [
@@ -297,7 +298,15 @@ export function buildPatient360InlineKeyboard(
   if (isVip && isOwner) {
     row.push({ text: 'Uncategorize VIP', callback_data: `cc:uncat:${safeKey}` });
   }
-  return { inline_keyboard: [row] };
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [row];
+  const rawHmis = String(hmisQuery || queryKey || '').trim();
+  if (rawHmis && rawHmis.toUpperCase() !== 'N/A') {
+    const safeHmisKey = encodeCallbackPatientKey(rawHmis);
+    if (safeHmisKey) {
+      rows.push([{ text: '🏥 Fetch HMIS Docs', callback_data: `cc:hmis_q:${safeHmisKey}` }]);
+    }
+  }
+  return { inline_keyboard: rows };
 }
 
 export function encodeCallbackPatientKey(raw: string): string {
@@ -396,7 +405,7 @@ export function extractDirectPatient360Query(rawText: string): string | null {
 export function formatPatient360Card(
   lookupData: Record<string, any>,
   query: string
-): { text: string; isVip: boolean; primaryName: string } {
+): { text: string; isVip: boolean; primaryName: string; mrn?: string } {
   const inpatientDetails = Array.isArray(lookupData?.inpatientDetails) ? lookupData.inpatientDetails : [];
   const occ = inpatientDetails.length > 0
     ? inpatientDetails
@@ -483,7 +492,12 @@ export function formatPatient360Card(
     lines.push(`• Companion: ${companions[0].status || companions[0].room || 'Active'}`);
   }
 
-  return { text: lines.join('\n'), isVip, primaryName: name };
+  return {
+    text: lines.join('\n'),
+    isVip,
+    primaryName: name,
+    mrn: mrn && mrn !== 'N/A' ? mrn : undefined,
+  };
 }
 
 export function formatShiftHandoverBrief(params: {
