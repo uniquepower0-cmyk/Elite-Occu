@@ -10785,10 +10785,16 @@ def _hmis_poll_queue_once() -> None:
 
 
 _hmis_node_updated_at: dict[str, str] = {}
+_hmis_sync_control_dirty = threading.Event()
+_hmis_ec_control_dirty = threading.Event()
+_hmis_worker_thread: Optional[threading.Thread] = None
+_hmis_worker_last_ok_ts: float = 0.0
 
 
 def _hmis_poll_all_control_nodes_once() -> None:
-    """Single batched PostgREST metadata poll for HMIS queue + sync_control + elite_comply_control (~48% fewer Supabase calls)."""
+    """Single batched PostgREST metadata poll for HMIS queue + sync_control + elite_comply_control (~48% fewer Supabase calls).
+    NOTE: sync_control / elite_comply_control MUST run on the main thread because Env Push / OTA / Restart call sys.exit().
+    """
     if not SUPABASE_KEY:
         return
     try:
@@ -10801,6 +10807,8 @@ def _hmis_poll_all_control_nodes_once() -> None:
         )
         if meta.status_code != 200:
             return
+        global _hmis_worker_last_ok_ts
+        _hmis_worker_last_ok_ts = time.time()
         rows = meta.json() or []
         changed: set[str] = set()
         for row in rows:
@@ -10816,9 +10824,9 @@ def _hmis_poll_all_control_nodes_once() -> None:
         if "settings/hmis_crawler_queue" in changed and HMIS_USER and HMIS_PASS:
             _hmis_poll_queue_once()
         if "settings/sync_control" in changed:
-            poll_standalone_control(init_only=False)
+            _hmis_sync_control_dirty.set()
         if "settings/elite_comply_control" in changed:
-            poll_elite_comply_control(init_only=False)
+            _hmis_ec_control_dirty.set()
     except Exception as exc:
         log(f"[HMIS Crawler] Batched poll warn: {exc}", level="warning")
 
@@ -10829,17 +10837,24 @@ def _hmis_crawler_worker_loop() -> None:
         f"(adaptive poll: {HMIS_CRAWLER_BURST_POLL_SEC:.1f}s active / {HMIS_CRAWLER_IDLE_POLL_SEC:.1f}s idle)."
     )
     while True:
-        _hmis_poll_all_control_nodes_once()
+        try:
+            _hmis_poll_all_control_nodes_once()
+        except KeyboardInterrupt:
+            return
+        except BaseException as exc:
+            log(f"[HMIS Crawler] Worker loop recovered from {type(exc).__name__}: {exc}", level="warning")
+            time.sleep(2.0)
         time.sleep(max(0.5, _hmis_get_poll_interval()))
 
 
 def _start_hmis_crawler_worker() -> None:
-    global _hmis_worker_started
+    global _hmis_worker_started, _hmis_worker_thread
     with _hmis_lock:
-        if _hmis_worker_started:
+        if _hmis_worker_thread is not None and _hmis_worker_thread.is_alive():
             return
         _hmis_worker_started = True
-    t = threading.Thread(target=_hmis_crawler_worker_loop, name="hmis-crawler-worker", daemon=True)
+        t = threading.Thread(target=_hmis_crawler_worker_loop, name="hmis-crawler-worker", daemon=True)
+        _hmis_worker_thread = t
     t.start()
 
 
@@ -10938,7 +10953,25 @@ if __name__ == "__main__":
             schedule.run_pending()
         maybe_run_scheduled_elite_comply_slot()
 
+        # Main-thread dispatch for control nodes (so sys.exit() on Env Push / OTA / Restart exits the whole process)
+        if _hmis_sync_control_dirty.is_set():
+            _hmis_sync_control_dirty.clear()
+            poll_standalone_control(init_only=False)
+        if _hmis_ec_control_dirty.is_set():
+            _hmis_ec_control_dirty.clear()
+            poll_elite_comply_control(init_only=False)
+
+        # Watchdog: auto-restart hmis-crawler-worker if it ever stops unexpectedly
+        if _hmis_worker_thread is None or not _hmis_worker_thread.is_alive():
+            log("[HMIS Crawler] Worker thread was not alive; restarting automatically.", level="warning")
+            _start_hmis_crawler_worker()
+
         now_ts = time.time()
+        # Zero-cost fallback: only poll control directly from main thread if batched worker hasn't succeeded in >60s
+        if (now_ts - _hmis_worker_last_ok_ts >= 60.0) and (now_ts - _last_ctrl_ts >= 60.0):
+            _last_ctrl_ts = now_ts
+            poll_standalone_control(init_only=False)
+            poll_elite_comply_control(init_only=False)
         if now_ts - _last_hb_ts >= HEARTBEAT_INTERVAL_SEC:
             _last_hb_ts = now_ts
             publish_standalone_heartbeat(force=True)

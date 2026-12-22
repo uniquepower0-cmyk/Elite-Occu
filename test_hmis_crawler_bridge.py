@@ -462,8 +462,10 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertIn("cc:hmis_pdf", tg_posts[0][1]["reply_markup"])
         self.assertIn("/editMessageText", tg_posts[1][0])
 
-        # 3. Batched poll dispatches only changed node(s) in 1 HTTP call
+        # 3. Batched poll runs queue directly and signals main thread via Events (never calling sys.exit-prone handlers in worker)
         bridge._hmis_node_updated_at.clear()
+        bridge._hmis_sync_control_dirty.clear()
+        bridge._hmis_ec_control_dirty.clear()
         fake_session = MagicMock()
         fake_session.get.return_value = MagicMock(
             status_code=200,
@@ -485,15 +487,19 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             bridge._hmis_poll_all_control_nodes_once()
             self.assertEqual(fake_session.get.call_count, 1)
             m_q.assert_called_once()
-            m_sc.assert_called_once()
-            m_ec.assert_called_once()
+            m_sc.assert_not_called()
+            m_ec.assert_not_called()
+            self.assertTrue(bridge._hmis_sync_control_dirty.is_set())
+            self.assertTrue(bridge._hmis_ec_control_dirty.is_set())
 
             # Second poll with identical timestamps triggers zero handlers
+            bridge._hmis_sync_control_dirty.clear()
+            bridge._hmis_ec_control_dirty.clear()
             bridge._hmis_poll_all_control_nodes_once()
             self.assertEqual(fake_session.get.call_count, 2)
             m_q.assert_called_once()
-            m_sc.assert_called_once()
-            m_ec.assert_called_once()
+            self.assertFalse(bridge._hmis_sync_control_dirty.is_set())
+            self.assertFalse(bridge._hmis_ec_control_dirty.is_set())
 
 
 if __name__ == "__main__":
