@@ -123,6 +123,7 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  const [envUrl, setEnvUrl] = useState<string>('');
  const [envKey, setEnvKey] = useState<string>('');
  const [envHours, setEnvHours] = useState<string>('');
+ const [envTgToken, setEnvTgToken] = useState<string>('');
  const [envBusy, setEnvBusy] = useState<string | null>(null);
  const [envStatus, setEnvStatus] = useState<{ action: string; status: string; detail: string; keys: string[]; appliedAt: string; requestedAt: string } | null>(null);
  const [envMessage, setEnvMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -144,31 +145,42 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
   return () => clearInterval(t);
  }, [fetchEnvStatus]);
 
- const sendEnvAction = async (action: 'push' | 'revert' | 'disable') => {
+ const sendEnvAction = async (action: 'push' | 'revert' | 'disable' | 'push_tg_server') => {
   setEnvMessage(null);
   const values: Record<string, string> = {};
-  if (action === 'push') {
+  let useServerTelegramToken = false;
+  if (action === 'push_tg_server') {
+   useServerTelegramToken = true;
+  } else if (action === 'push') {
    if (envUrl.trim()) values.ELITE_COMPLY_SUPABASE_URL = envUrl.trim();
    if (envKey.trim()) values.ELITE_COMPLY_SUPABASE_SERVICE_KEY = envKey.trim();
    if (envHours.trim()) values.ELITE_COMPLY_SCHEDULE_HOURS = envHours.trim();
+   if (envTgToken.trim()) values.TELEGRAM_BOT_TOKEN = envTgToken.trim();
    if (Object.keys(values).length === 0) {
     setEnvMessage({ type: 'err', text: 'Enter at least one value to push.' });
     return;
    }
-   values.ELITE_COMPLY_ENABLED = '1';
+   if (envUrl.trim() || envKey.trim() || envHours.trim()) {
+    values.ELITE_COMPLY_ENABLED = '1';
+   }
   }
-  if (action !== 'push' && !window.confirm(action === 'revert' ? 'Revert Elite-Comply env keys to the previous backup on the Android bridge?' : 'Disable Elite-Comply on the Android bridge?')) return;
+  if (action !== 'push' && action !== 'push_tg_server' && !window.confirm(action === 'revert' ? 'Revert pushed env keys to the previous backup on the Android bridge?' : 'Disable Elite-Comply on the Android bridge?')) return;
   setEnvBusy(action);
   try {
    const res = await fetch('/api/admin/bridge-env', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-user-email': userEmail },
-    body: JSON.stringify({ action, values: action === 'push' ? values : undefined, email: userEmail }),
+    body: JSON.stringify({
+     action: action === 'push_tg_server' ? 'push' : action,
+     values: action === 'push' ? values : undefined,
+     useServerTelegramToken: useServerTelegramToken || undefined,
+     email: userEmail,
+    }),
    });
    const json = await res.json();
    if (!res.ok || !json?.success) throw new Error(json?.error || `Request failed (HTTP ${res.status})`);
-   if (action === 'push') { setEnvKey(''); setEnvUrl(''); setEnvHours(''); }
-   setEnvMessage({ type: 'ok', text: `Queued ${action}. The Android bridge applies it within ~30s and restarts itself.` });
+   if (action === 'push') { setEnvKey(''); setEnvUrl(''); setEnvHours(''); setEnvTgToken(''); }
+   setEnvMessage({ type: 'ok', text: `Queued ${action === 'push_tg_server' ? 'TELEGRAM_BOT_TOKEN push' : action}. The Android bridge applies it within ~10s and restarts itself.` });
    await fetchEnvStatus();
   } catch (err: any) {
    setEnvMessage({ type: 'err', text: err?.message || 'Failed to queue env change.' });
@@ -637,14 +649,18 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
    <p className="text-[12.5px] text-slate-600 dark:text-[#9FB3AC]">
     Merges only <code className="font-mono">ELITE_COMPLY_*</code> keys into the phone's <code className="font-mono">.env</code> (all other lines untouched). Backs up the last 3 versions, then restarts the bridge. Secrets are cleared from the database after one use.
    </p>
-   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
     <input type="text" value={envUrl} onChange={(e) => setEnvUrl(e.target.value)} placeholder="https://<ref>.supabase.co" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
     <input type="password" value={envKey} onChange={(e) => setEnvKey(e.target.value)} placeholder="Service role key" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
     <input type="text" value={envHours} onChange={(e) => setEnvHours(e.target.value)} placeholder="Cairo hours (0,6,12,18)" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
+    <input type="password" value={envTgToken} onChange={(e) => setEnvTgToken(e.target.value)} placeholder="TELEGRAM_BOT_TOKEN (optional)" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
    </div>
    <div className="flex flex-wrap gap-2.5">
     <button type="button" onClick={() => sendEnvAction('push')} disabled={envBusy !== null} className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-[13px] font-medium bg-slate-900 hover:bg-slate-800 dark:bg-[#194035] dark:hover:bg-[#1F4E41] text-white border border-slate-900 dark:border-[#265D4E] transition disabled:opacity-50">
      <Upload className="w-3.5 h-3.5" />{envBusy === 'push' ? 'Queuing...' : 'Push Env'}
+    </button>
+    <button type="button" onClick={() => sendEnvAction('push_tg_server')} disabled={envBusy !== null} className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-[13px] font-medium bg-emerald-700 hover:bg-emerald-800 dark:bg-[#1B4D3E] dark:hover:bg-[#236350] text-white border border-emerald-700 dark:border-[#2F7D65] transition disabled:opacity-50">
+     <Upload className="w-3.5 h-3.5" />{envBusy === 'push_tg_server' ? 'Pushing...' : 'Push Server Telegram Token'}
     </button>
     <button type="button" onClick={() => sendEnvAction('revert')} disabled={envBusy !== null} className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-[13px] font-medium border border-slate-300 dark:border-[#265D4E] text-slate-800 dark:text-[#EAF3F0] hover:bg-slate-100 dark:hover:bg-[#132C25] transition disabled:opacity-50">
      <RotateCw className="w-3.5 h-3.5" />{envBusy === 'revert' ? 'Queuing...' : 'Revert Env'}

@@ -6,9 +6,10 @@ import {
   type TelegramUpdate,
 } from './services/telegramBotService';
 
+let _nextTestUpdateId = 1;
 function createUpdate(text: string, chatId = 123456, messageId = 10): TelegramUpdate {
   return {
-    update_id: 1,
+    update_id: _nextTestUpdateId++,
     message: {
       message_id: messageId,
       from: { id: chatId, first_name: 'Tester' },

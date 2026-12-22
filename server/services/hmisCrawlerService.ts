@@ -501,16 +501,34 @@ export function pruneHmisJobs(rawJobs: HmisCrawlerJob[], nowMs = Date.now()): Hm
 }
 
 export class HmisCrawlerStore {
+  private static sessionsCache: { updatedAt: string; data: Record<string, HmisCrawlerSession> } | null = null;
+
   constructor(private readonly supabaseAdmin: any) {}
 
   private async readNode(path: string): Promise<any> {
     if (!this.supabaseAdmin) return null;
+    if (path === HMIS_SESSIONS_PATH && HmisCrawlerStore.sessionsCache) {
+      const { data: meta } = await this.supabaseAdmin
+        .from('rtdb_nodes')
+        .select('updated_at')
+        .eq('path', path)
+        .maybeSingle();
+      if (meta?.updated_at && String(meta.updated_at) === HmisCrawlerStore.sessionsCache.updatedAt) {
+        return HmisCrawlerStore.sessionsCache.data;
+      }
+    }
     const { data, error } = await this.supabaseAdmin
       .from('rtdb_nodes')
-      .select('data')
+      .select('data, updated_at')
       .eq('path', path)
       .maybeSingle();
     if (error || !data) return null;
+    if (path === HMIS_SESSIONS_PATH && data.updated_at) {
+      HmisCrawlerStore.sessionsCache = {
+        updatedAt: String(data.updated_at),
+        data: (data.data ?? {}) as Record<string, HmisCrawlerSession>,
+      };
+    }
     return data.data ?? null;
   }
 
@@ -518,13 +536,20 @@ export class HmisCrawlerStore {
     if (!this.supabaseAdmin) {
       throw new Error('Supabase admin client is not configured.');
     }
+    const updatedAt = new Date().toISOString();
     const { error } = await this.supabaseAdmin.from('rtdb_nodes').upsert({
       path,
       data: payload,
-      updated_at: new Date().toISOString(),
+      updated_at: updatedAt,
     });
     if (error) {
       throw new Error(`Failed to persist ${path}: ${error.message}`);
+    }
+    if (path === HMIS_SESSIONS_PATH) {
+      HmisCrawlerStore.sessionsCache = {
+        updatedAt,
+        data: payload as Record<string, HmisCrawlerSession>,
+      };
     }
   }
 

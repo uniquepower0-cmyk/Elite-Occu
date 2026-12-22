@@ -416,6 +416,85 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             self.assertTrue(r_dry["dryRun"])
             mock_post_dry.assert_not_called()
 
+    def test_direct_telegram_delivery_env_allowlist_and_batched_poll(self) -> None:
+        # 1. Env push allowlist accepts TELEGRAM_BOT_TOKEN while rejecting arbitrary keys
+        self.assertTrue(bridge.is_allowed_env_key("TELEGRAM_BOT_TOKEN"))
+        self.assertTrue(bridge.is_allowed_env_key("ELITE_COMPLY_ENABLED"))
+        self.assertFalse(bridge.is_allowed_env_key("FORTINET_PASS"))
+        self.assertFalse(bridge.is_allowed_env_key("RANDOM_SECRET"))
+
+        # 2. Direct Bridge -> Telegram delivery skips Vercel callbacks when token is present
+        bridge._hmis_episode_cache.clear()
+        tg_posts = []
+
+        def fake_tg_post(url: str, data=None, files=None, json=None, timeout=45):
+            tg_posts.append((url, data, files, json))
+            return MagicMock(status_code=200, json=lambda: {"ok": True}, text='{"ok":true}')
+
+        with (
+            patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "123:DIRECT"}),
+            patch.object(bridge, "_hmis_get_json", return_value={
+                "PatientInvoiceGUID": "inv1",
+                "PatientInvoiceCode": "INV-1",
+                "DateFrom": "2026-12-20",
+                "InvoiceDetails": [
+                    {"OrderID": 1, "GroupLineName": "Medications", "LineName": "Panadol", "LineQuantity": 1, "LinePrice": 50, "NetAmount": 50, "PatientShare": 5, "CompanyShare": 45}
+                ],
+            }),
+            patch.object(bridge, "_hmis_fetch_logo_data_uri", return_value=""),
+            patch.object(bridge, "_hmis_get_callback_session", return_value=MagicMock(post=fake_tg_post)),
+            patch.object(bridge, "_hmis_post_callback") as mock_vercel_cb,
+        ):
+            bridge._hmis_execute_fetch(
+                session_id="s-dir",
+                chat_id="42",
+                patient={"patientGuid": "p1", "name": "Ahmed", "mrn": "31550"},
+                episodes=[{"visitGuid": "v-dir-1", "conditionGuid": "c1", "type": "Inpatient", "date": "2026-12-20"}],
+                selected={"invoice_inpatient"},
+                date_mode="all",
+                target_date=None,
+                invoice_mode="detailed_date",
+                status_msg_id=77,
+            )
+        mock_vercel_cb.assert_not_called()
+        self.assertEqual(len(tg_posts), 2)
+        self.assertIn("/sendDocument", tg_posts[0][0])
+        self.assertIn("cc:hmis_pdf", tg_posts[0][1]["reply_markup"])
+        self.assertIn("/editMessageText", tg_posts[1][0])
+
+        # 3. Batched poll dispatches only changed node(s) in 1 HTTP call
+        bridge._hmis_node_updated_at.clear()
+        fake_session = MagicMock()
+        fake_session.get.return_value = MagicMock(
+            status_code=200,
+            json=lambda: [
+                {"path": "settings/hmis_crawler_queue", "updated_at": "t1"},
+                {"path": "settings/sync_control", "updated_at": "s1"},
+                {"path": "settings/elite_comply_control", "updated_at": "e1"},
+            ],
+        )
+        with (
+            patch.object(bridge, "SUPABASE_KEY", "test"),
+            patch.object(bridge, "HMIS_USER", "u"),
+            patch.object(bridge, "HMIS_PASS", "p"),
+            patch.object(bridge, "get_supabase_session", return_value=fake_session),
+            patch.object(bridge, "_hmis_poll_queue_once") as m_q,
+            patch.object(bridge, "poll_standalone_control") as m_sc,
+            patch.object(bridge, "poll_elite_comply_control") as m_ec,
+        ):
+            bridge._hmis_poll_all_control_nodes_once()
+            self.assertEqual(fake_session.get.call_count, 1)
+            m_q.assert_called_once()
+            m_sc.assert_called_once()
+            m_ec.assert_called_once()
+
+            # Second poll with identical timestamps triggers zero handlers
+            bridge._hmis_poll_all_control_nodes_once()
+            self.assertEqual(fake_session.get.call_count, 2)
+            m_q.assert_called_once()
+            m_sc.assert_called_once()
+            m_ec.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

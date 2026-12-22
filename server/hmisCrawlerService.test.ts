@@ -222,6 +222,54 @@ describe('hmisCrawlerService helpers', () => {
   });
 });
 
+describe('TelegramBotService Free-tier speed guards', () => {
+  const originalToken = process.env.TELEGRAM_BOT_TOKEN;
+
+  beforeEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_TOKEN';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, result: { message_id: 1 } }),
+      })
+    );
+  });
+
+  afterEach(() => {
+    process.env.TELEGRAM_BOT_TOKEN = originalToken;
+    vi.unstubAllGlobals();
+  });
+
+  it('deduplicates retried update_id and checks menu buttons before pending HMIS session reads', async () => {
+    const bot = new TelegramBotService();
+    const onMenuAction = vi.fn().mockResolvedValue({ replyText: 'Summary OK' });
+    const onHmisPendingReply = vi.fn().mockResolvedValue(null);
+    const handlers = {
+      onRefined: vi.fn(),
+      onDuty: vi.fn(),
+      onWhatsapp: vi.fn(),
+      onImage: vi.fn(),
+      onMenuAction,
+      onHmisPendingReply,
+    };
+
+    const upd: TelegramUpdate = {
+      update_id: 9001,
+      message: { message_id: 50, chat: { id: 42, type: 'private' }, text: 'Summary' },
+    };
+    const r1 = await bot.handleUpdate(upd, handlers);
+    expect(r1).toEqual({ handled: true, command: 'summary' });
+    expect(onMenuAction).toHaveBeenCalledTimes(1);
+    expect(onHmisPendingReply).not.toHaveBeenCalled();
+
+    const r2 = await bot.handleUpdate(upd, handlers);
+    expect(r2).toEqual({ handled: true, command: 'duplicate' });
+    expect(onMenuAction).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('TelegramBotService /hmis and document callback context', () => {
   const originalToken = process.env.TELEGRAM_BOT_TOKEN;
 

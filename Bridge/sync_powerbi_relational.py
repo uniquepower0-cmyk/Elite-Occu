@@ -7307,7 +7307,7 @@ _ENV_PENDING_MARKER: Final[str] = os.path.join(os.path.dirname(os.path.abspath(_
 
 
 def is_allowed_env_key(key: str) -> bool:
-    return bool(_ENV_KEY_RE.match(key)) and key.startswith(ENV_PUSH_ALLOWED_PREFIX)
+    return key == "TELEGRAM_BOT_TOKEN" or (bool(_ENV_KEY_RE.match(key)) and key.startswith(ENV_PUSH_ALLOWED_PREFIX))
 
 
 def sanitize_env_updates(values: Any) -> tuple[dict[str, Optional[str]], list[str]]:
@@ -8114,10 +8114,16 @@ def maybe_run_scheduled_elite_comply_slot(now_cairo: Optional[datetime.datetime]
 # ===========================================================================
 
 HMIS_CRAWLER_QUEUE_PATH: Final[str] = "settings/hmis_crawler_queue"
-HMIS_CRAWLER_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_POLL_SEC", "8.0"))
+HMIS_CRAWLER_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_POLL_SEC", "10.0"))
 HMIS_CRAWLER_IDLE_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_IDLE_POLL_SEC", str(HMIS_CRAWLER_POLL_SEC)))
 HMIS_CRAWLER_BURST_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_BURST_POLL_SEC", "1.0"))
 HMIS_CRAWLER_BURST_WINDOW_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_BURST_WINDOW_SEC", "90.0"))
+HMIS_TELEGRAM_BOT_TOKEN: Final[str] = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+_HMIS_BATCH_POLL_PATHS: Final[tuple[str, ...]] = (
+    "settings/hmis_crawler_queue",
+    "settings/sync_control",
+    "settings/elite_comply_control",
+)
 HMIS_CRAWLER_MAX_WORKERS: Final[int] = max(2, int(os.getenv("HMIS_CRAWLER_MAX_WORKERS", "6")))
 HMIS_EPISODE_CACHE_TTL_SEC: Final[float] = float(os.getenv("HMIS_EPISODE_CACHE_TTL_SEC", "600.0"))
 HMIS_EPISODE_CACHE_MAX_ENTRIES: Final[int] = 120
@@ -9892,6 +9898,117 @@ def hmis_scan_patient_inventory(
     return counts, date_range
 
 
+def _hmis_get_tg_token() -> str:
+    return (os.getenv("TELEGRAM_BOT_TOKEN") or HMIS_TELEGRAM_BOT_TOKEN or "").strip()
+
+
+def _hmis_send_telegram_document_direct(
+    chat_id: str,
+    file_name: str,
+    caption: str,
+    html_content: str,
+    post_fn: Optional[Any] = None,
+) -> tuple[bool, str]:
+    tok = _hmis_get_tg_token()
+    if not tok:
+        return False, "no_token"
+    url = f"https://api.telegram.org/bot{tok}/sendDocument"
+    reply_markup = json.dumps(
+        {"inline_keyboard": [[{"text": "📄 Convert to PDF", "callback_data": "cc:hmis_pdf"}]]},
+        ensure_ascii=False,
+    )
+    poster = post_fn or _hmis_get_callback_session().post
+    try:
+        res = poster(
+            url,
+            data={
+                "chat_id": str(chat_id),
+                "caption": str(caption or file_name)[:950],
+                "reply_markup": reply_markup,
+            },
+            files={"document": (file_name, html_content.encode("utf-8"), "text/html")},
+            timeout=45,
+        )
+        if 200 <= getattr(res, "status_code", 0) < 300:
+            body = res.json() if hasattr(res, "json") else {"ok": True}
+            if body.get("ok") is not False:
+                return True, ""
+            return False, str(body.get("description") or "telegram_error")[:120]
+        return False, f"HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:120]}"
+    except Exception as exc:
+        return False, str(exc)[:120]
+
+
+def _hmis_edit_or_send_telegram_text_direct(
+    chat_id: str,
+    text: str,
+    status_msg_id: Any = None,
+    post_fn: Optional[Any] = None,
+) -> tuple[bool, str]:
+    tok = _hmis_get_tg_token()
+    if not tok:
+        return False, "no_token"
+    poster = post_fn or _hmis_get_callback_session().post
+    try:
+        if status_msg_id is not None and str(status_msg_id).isdigit() and int(status_msg_id) > 0:
+            edit_res = poster(
+                f"https://api.telegram.org/bot{tok}/editMessageText",
+                json={"chat_id": str(chat_id), "message_id": int(status_msg_id), "text": text[:4096]},
+                timeout=20,
+            )
+            if 200 <= getattr(edit_res, "status_code", 0) < 300:
+                return True, ""
+            desc = str(getattr(edit_res, "text", "") or "").lower()
+            if "message is not modified" in desc:
+                return True, ""
+        send_res = poster(
+            f"https://api.telegram.org/bot{tok}/sendMessage",
+            json={"chat_id": str(chat_id), "text": text[:4096]},
+            timeout=20,
+        )
+        if 200 <= getattr(send_res, "status_code", 0) < 300:
+            return True, ""
+        return False, f"HTTP {send_res.status_code}: {str(getattr(send_res, 'text', ''))[:120]}"
+    except Exception as exc:
+        return False, str(exc)[:120]
+
+
+def _hmis_format_complete_text(
+    patient_name: str,
+    mrn: str,
+    files_sent: int,
+    counts: dict[str, int],
+    fetch_errors: list[str],
+    delivery_errors: list[str],
+) -> str:
+    label = f"{patient_name} (MRN: {mrn})"
+    if files_sent == 0:
+        lines = [
+            f"⚠️ HMIS Fetch Returned 0 File(s) — {label}",
+            f"• Items found: Rad {counts.get('radiology', 0)} · Lab {counts.get('lab', 0)} · Med Rep {counts.get('medical_reports', 0)} · IP Inv {counts.get('invoice_inpatient', 0)} · ER Inv {counts.get('invoice_er', 0)}",
+        ]
+        if fetch_errors:
+            lines.append(f"• Fetch error(s): {' | '.join(fetch_errors[:3])}")
+        if delivery_errors:
+            lines.append(f"• Delivery warning(s): {' | '.join(delivery_errors[:3])}")
+        if not fetch_errors and not delivery_errors:
+            lines.append("• No matching documents were found for the selected category/episode.")
+        else:
+            lines.append("• Please retry in a moment (the HMIS server may have timed out on a large record).")
+        return "\n".join(lines)
+    lines = [
+        f"✅ HMIS Crawl Complete — {label}",
+        f"• Delivered {files_sent} combined A4 HTML file(s)",
+        f"• Items included: Rad {counts.get('radiology', 0)} · Lab {counts.get('lab', 0)} · Med Rep {counts.get('medical_reports', 0)} · IP Inv {counts.get('invoice_inpatient', 0)} · ER Inv {counts.get('invoice_er', 0)}",
+    ]
+    if fetch_errors:
+        lines.append(f"⚠️ Partial fetch errors: {' | '.join(fetch_errors[:3])}")
+    if delivery_errors:
+        lines.append(f"⚠️ Delivery warnings: {' | '.join(delivery_errors[:3])}")
+    lines.append('Tap "📄 Convert to PDF" below any file if you need an A4 PDF.')
+    return "\n".join(lines)
+
+
 def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) -> tuple[bool, str]:
     secret = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or SUPABASE_KEY or "").strip()
     if not secret:
@@ -9968,16 +10085,29 @@ def _hmis_execute_fetch(
         if not secs:
             return
         fname = f"{file_prefix}_{slug}.html"
+        caption = f"{cat_label} ({len(secs)} item(s)) — {pname} ({mrn})"
         combined_html = hmis_combine_category_html(
             f"{cat_label} - {pname}", cat_label, pname, mrn, secs
         )
+        # Prefer direct Bridge -> Telegram delivery (0 Vercel calls & faster upload); auto-fallback to Vercel
+        if _hmis_get_tg_token():
+            ok_direct, err_direct = _hmis_send_telegram_document_direct(
+                chat_id=chat_id,
+                file_name=fname,
+                caption=caption,
+                html_content=combined_html,
+            )
+            if ok_direct:
+                files_sent += 1
+                return
+            log(f"[HMIS Direct TG] Fallback to Vercel callback for {cat_label}: {err_direct}", level="warning")
         ok, err_msg = _hmis_post_callback({
             "event": "document",
             "sessionId": session_id,
             "chatId": chat_id,
             "fileName": fname,
             "category": cat_label,
-            "caption": f"{cat_label} ({len(secs)} item(s)) — {pname} ({mrn})",
+            "caption": caption,
             "htmlContent": combined_html,
         })
         if ok:
@@ -10226,6 +10356,25 @@ def _hmis_execute_fetch(
         f"[HMIS Fetch] Done for {pname} ({mrn}) in {elapsed_s:.1f}s | "
         f"filesSent={files_sent} | fetchErrors={len(fetch_errors)} | deliveryErrors={len(delivery_errors)}"
     )
+    counts_out = {
+        "medical_reports": len(med_sections),
+        "radiology": len(rad_sections),
+        "lab": lab_order_count,
+        "invoice_inpatient": len(inv_ip_sections),
+        "invoice_er": len(inv_er_sections),
+    }
+    if _hmis_get_tg_token():
+        complete_text = _hmis_format_complete_text(
+            pname, mrn, files_sent, counts_out, fetch_errors, delivery_errors
+        )
+        ok_direct, err_direct = _hmis_edit_or_send_telegram_text_direct(
+            chat_id=chat_id,
+            text=complete_text,
+            status_msg_id=status_msg_id,
+        )
+        if ok_direct:
+            return
+        log(f"[HMIS Direct TG] Fallback complete callback to Vercel: {err_direct}", level="warning")
     _hmis_post_callback({
         "event": "complete",
         "sessionId": session_id,
@@ -10236,13 +10385,7 @@ def _hmis_execute_fetch(
         "filesSent": files_sent,
         "fetchErrors": fetch_errors,
         "deliveryErrors": delivery_errors,
-        "counts": {
-            "medical_reports": len(med_sections),
-            "radiology": len(rad_sections),
-            "lab": lab_order_count,
-            "invoice_inpatient": len(inv_ip_sections),
-            "invoice_er": len(inv_er_sections),
-        },
+        "counts": counts_out,
     })
 
 
@@ -10641,13 +10784,52 @@ def _hmis_poll_queue_once() -> None:
         log(f"[HMIS Crawler] Queue poll warn: {exc}", level="warning")
 
 
+_hmis_node_updated_at: dict[str, str] = {}
+
+
+def _hmis_poll_all_control_nodes_once() -> None:
+    """Single batched PostgREST metadata poll for HMIS queue + sync_control + elite_comply_control (~48% fewer Supabase calls)."""
+    if not SUPABASE_KEY:
+        return
+    try:
+        session = get_supabase_session()
+        in_csv = ",".join(_HMIS_BATCH_POLL_PATHS)
+        meta = session.get(
+            f"{SUPABASE_REST_URL}?path=in.({in_csv})&select=path,updated_at",
+            timeout=8,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if meta.status_code != 200:
+            return
+        rows = meta.json() or []
+        changed: set[str] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            p = str(row.get("path") or "").strip()
+            ts = str(row.get("updated_at") or "").strip()
+            if not p:
+                continue
+            if _hmis_node_updated_at.get(p) != ts:
+                changed.add(p)
+                _hmis_node_updated_at[p] = ts
+        if "settings/hmis_crawler_queue" in changed and HMIS_USER and HMIS_PASS:
+            _hmis_poll_queue_once()
+        if "settings/sync_control" in changed:
+            poll_standalone_control(init_only=False)
+        if "settings/elite_comply_control" in changed:
+            poll_elite_comply_control(init_only=False)
+    except Exception as exc:
+        log(f"[HMIS Crawler] Batched poll warn: {exc}", level="warning")
+
+
 def _hmis_crawler_worker_loop() -> None:
     log(
-        f"[HMIS Crawler] Background queue worker started "
+        f"[HMIS Crawler] Background batched worker started "
         f"(adaptive poll: {HMIS_CRAWLER_BURST_POLL_SEC:.1f}s active / {HMIS_CRAWLER_IDLE_POLL_SEC:.1f}s idle)."
     )
     while True:
-        _hmis_poll_queue_once()
+        _hmis_poll_all_control_nodes_once()
         time.sleep(max(0.5, _hmis_get_poll_interval()))
 
 
@@ -10757,10 +10939,6 @@ if __name__ == "__main__":
         maybe_run_scheduled_elite_comply_slot()
 
         now_ts = time.time()
-        if now_ts - _last_ctrl_ts >= 30.0:
-            _last_ctrl_ts = now_ts
-            poll_standalone_control(init_only=False)
-            poll_elite_comply_control(init_only=False)
         if now_ts - _last_hb_ts >= HEARTBEAT_INTERVAL_SEC:
             _last_hb_ts = now_ts
             publish_standalone_heartbeat(force=True)

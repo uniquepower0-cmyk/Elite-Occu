@@ -213,6 +213,24 @@ export function normalizeTelegramCommand(rawText: string): string {
 export class TelegramBotService {
   private pollingActive = false;
   private pollingOffset = 0;
+  private seenUpdateIds = new Map<number, number>();
+  private static readonly SEEN_UPDATE_TTL_MS = 5 * 60 * 1000;
+  private static readonly SEEN_UPDATE_MAX = 500;
+
+  private isDuplicateUpdate(updateId: number | undefined): boolean {
+    if (typeof updateId !== 'number' || !Number.isFinite(updateId)) return false;
+    const now = Date.now();
+    const prev = this.seenUpdateIds.get(updateId);
+    if (prev !== undefined && now - prev <= TelegramBotService.SEEN_UPDATE_TTL_MS) {
+      return true;
+    }
+    this.seenUpdateIds.set(updateId, now);
+    if (this.seenUpdateIds.size > TelegramBotService.SEEN_UPDATE_MAX) {
+      const oldestKey = this.seenUpdateIds.keys().next().value;
+      if (oldestKey !== undefined) this.seenUpdateIds.delete(oldestKey);
+    }
+    return false;
+  }
 
   private getToken(): string {
     return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
@@ -615,17 +633,29 @@ export class TelegramBotService {
   ): Promise<{ handled: boolean; command?: string }> {
     const startedAt = Date.now();
 
+    // 0. Deduplicate retried Telegram webhook deliveries (e.g. slow PDF renders)
+    if (this.isDuplicateUpdate(update?.update_id)) {
+      return { handled: true, command: 'duplicate' };
+    }
+
     // 1. Handle inline keyboard button taps (`callback_query`)
     if (update?.callback_query) {
       const cq = update.callback_query;
       const chatId = cq.message?.chat?.id ?? cq.from?.id;
       const data = String(cq.data || '').trim();
       if (!chatId || !data) {
-        await this.answerCallbackQuery(cq.id);
+        void this.answerCallbackQuery(cq.id);
         return { handled: false };
       }
       const ownerRestricted = isOwnerRestrictionActive();
       const isOwner = !ownerRestricted || isTelegramOwner(chatId);
+      const isSlowCallback =
+        data === 'cc:hmis_pdf' ||
+        data.startsWith('cc:simg:') ||
+        data.startsWith('cc:report:');
+      if (isSlowCallback) {
+        void this.answerCallbackQuery(cq.id, 'Working...');
+      }
       try {
         if (handlers.onCallbackQuery) {
           const cbContext: TelegramCallbackContext | undefined =
@@ -636,7 +666,9 @@ export class TelegramBotService {
                 }
               : undefined;
           const reply = await handlers.onCallbackQuery(chatId, data, isOwner, cbContext);
-          await this.answerCallbackQuery(cq.id, reply?.callbackToast);
+          if (!isSlowCallback) {
+            void this.answerCallbackQuery(cq.id, reply?.callbackToast);
+          }
           if (reply) {
             await this.deliverRichReply(chatId, reply);
           }
@@ -710,10 +742,10 @@ export class TelegramBotService {
     const userLang = detectUserLanguage(rawText);
 
     try {
-      // 3. Zero-token /hmis Patient Crawler command & pending prompt replies
+      // 3. Zero-token /hmis Patient Crawler command
       const hmisMatch = /^\/hmis(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]+))?$/i.exec(rawText);
       if (hmisMatch && handlers.onHmisCommand) {
-        await this.sendChatAction(chatId, 'typing');
+        void this.sendChatAction(chatId, 'typing');
         const hmisQuery = (hmisMatch[1] || '').trim();
         const hmisReply = await handlers.onHmisCommand(chatId, hmisQuery, isOwner);
         if (hmisReply) {
@@ -723,16 +755,7 @@ export class TelegramBotService {
         }
       }
 
-      if (!rawText.startsWith('/') && handlers.onHmisPendingReply) {
-        const pendingReply = await handlers.onHmisPendingReply(chatId, rawText, isOwner);
-        if (pendingReply) {
-          await this.deliverRichReply(chatId, pendingReply, messageId);
-          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'hmis:pending_reply', durationMs: Date.now() - startedAt }));
-          return { handled: true, command: 'hmis_reply' };
-        }
-      }
-
-      // 3b. Zero-token Command Center Menu Buttons & /myid
+      // 3b. Zero-token Command Center Menu Buttons & /myid (evaluated BEFORE pending HMIS session read)
       const menuAction = matchZeroTokenMenuAction(rawText);
       if (menuAction === 'myid') {
         const roleLabel = ownerRestricted
@@ -758,12 +781,22 @@ export class TelegramBotService {
           );
           return { handled: true, command: 'admin_denied' };
         }
-        await this.sendChatAction(chatId, 'typing');
+        void this.sendChatAction(chatId, 'typing');
         const reply = await handlers.onMenuAction(chatId, menuAction, isOwner);
         if (reply) {
           await this.deliverRichReply(chatId, reply, messageId);
           console.log(JSON.stringify({ event: 'telegram_update_handled', route: `menu:${menuAction}`, durationMs: Date.now() - startedAt }));
           return { handled: true, command: menuAction };
+        }
+      }
+
+      // 3c. Pending /hmis or Nurse Discharge prompt reply
+      if (!rawText.startsWith('/') && handlers.onHmisPendingReply) {
+        const pendingReply = await handlers.onHmisPendingReply(chatId, rawText, isOwner);
+        if (pendingReply) {
+          await this.deliverRichReply(chatId, pendingReply, messageId);
+          console.log(JSON.stringify({ event: 'telegram_update_handled', route: 'hmis:pending_reply', durationMs: Date.now() - startedAt }));
+          return { handled: true, command: 'hmis_reply' };
         }
       }
 

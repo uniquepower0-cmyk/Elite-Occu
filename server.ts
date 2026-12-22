@@ -21165,6 +21165,23 @@ async function generateCronMatchedTelegramSheetImages(
   return null;
 }
 
+const telegramMenuCache = new Map<string, { expiresAt: number; reply: any }>();
+const TELEGRAM_MENU_CACHE_TTL_MS = 30_000;
+
+async function getCachedTelegramMenuReply(
+  key: string,
+  factory: () => Promise<any>
+): Promise<any> {
+  const now = Date.now();
+  const hit = telegramMenuCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    return hit.reply;
+  }
+  const reply = await factory();
+  telegramMenuCache.set(key, { expiresAt: now + TELEGRAM_MENU_CACHE_TTL_MS, reply });
+  return reply;
+}
+
 const telegramBotHandlers: TelegramBotHandlers = {
   onRefined: async () => {
     const { buffer, fileName, dateLabel } = await generateCombinedReportBuffer(null, true);
@@ -21192,26 +21209,34 @@ const telegramBotHandlers: TelegramBotHandlers = {
   },
   onMenuAction: async (_chatId, action, isOwner) => {
     if (action === 'summary') {
-      return buildTelegramSummaryRichReply('Hospital Occupancy Snapshot');
+      return getCachedTelegramMenuReply('summary', () =>
+        buildTelegramSummaryRichReply('Hospital Occupancy Snapshot')
+      );
     }
     if (action === 'vips') {
-      const vipData = await queryHospitalData(app, 'vip');
-      const formatted = formatVipsBrief(vipData);
-      return { replyText: formatted.text, replyMarkup: formatted.keyboard };
+      return getCachedTelegramMenuReply('vips', async () => {
+        const vipData = await queryHospitalData(app, 'vip');
+        const formatted = formatVipsBrief(vipData);
+        return { replyText: formatted.text, replyMarkup: formatted.keyboard };
+      });
     }
     if (action === 'vacant') {
-      const vacantData = await queryHospitalData(app, 'vacant_rooms');
-      return {
-        replyText: formatVacantRoomsBrief(vacantData),
-        replyMarkup: buildVacantInlineKeyboard(),
-      };
+      return getCachedTelegramMenuReply('vacant', async () => {
+        const vacantData = await queryHospitalData(app, 'vacant_rooms');
+        return {
+          replyText: formatVacantRoomsBrief(vacantData),
+          replyMarkup: buildVacantInlineKeyboard(),
+        };
+      });
     }
     if (action === 'or_units') {
-      const orData = await queryHospitalData(app, 'or_schedule');
-      return {
-        replyText: `${formatUnitsSectionBrief('or_schedule', orData)}\n\nTap any unit below for live details:`,
-        replyMarkup: buildUnitsInlineKeyboard(),
-      };
+      return getCachedTelegramMenuReply('or_units', async () => {
+        const orData = await queryHospitalData(app, 'or_schedule');
+        return {
+          replyText: `${formatUnitsSectionBrief('or_schedule', orData)}\n\nTap any unit below for live details:`,
+          replyMarkup: buildUnitsInlineKeyboard(),
+        };
+      });
     }
     if (action === 'reports') {
       return {
@@ -24618,7 +24643,7 @@ app.post('/api/admin/bridge-release', async (req, res) => {
   }
 });
 
-const BRIDGE_ENV_ALLOWED_KEY = /^ELITE_COMPLY_[A-Z0-9_]{1,50}$/;
+const BRIDGE_ENV_ALLOWED_KEY = /^(ELITE_COMPLY_[A-Z0-9_]{1,50}|TELEGRAM_BOT_TOKEN)$/;
 
 app.get('/api/admin/bridge-env', async (req, res) => {
   if (!isMaintenanceAdmin(req)) {
@@ -24667,20 +24692,28 @@ app.post('/api/admin/bridge-env', async (req, res) => {
 
     let values: Record<string, string> | undefined;
     if (action === 'push') {
-      const raw = req.body?.values;
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return res.status(400).json({ success: false, error: 'values object is required for push.' });
-      }
       values = {};
-      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-        if (!BRIDGE_ENV_ALLOWED_KEY.test(k)) {
-          return res.status(400).json({ success: false, error: `Key not allowed: ${k} (only ELITE_COMPLY_* keys can be pushed).` });
+      if (req.body?.useServerTelegramToken === true) {
+        const serverTok = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+        if (!serverTok) {
+          return res.status(400).json({ success: false, error: 'TELEGRAM_BOT_TOKEN is not configured on this server.' });
         }
-        const sv = String(v ?? '').trim();
-        if (/[\r\n\0]/.test(sv) || sv.length > 4096) {
-          return res.status(400).json({ success: false, error: `Invalid value for ${k}.` });
+        values.TELEGRAM_BOT_TOKEN = serverTok;
+      }
+      const raw = req.body?.values;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+          if (!BRIDGE_ENV_ALLOWED_KEY.test(k)) {
+            return res.status(400).json({ success: false, error: `Key not allowed: ${k} (only ELITE_COMPLY_* or TELEGRAM_BOT_TOKEN can be pushed).` });
+          }
+          const sv = String(v ?? '').trim();
+          if (/[\r\n\0]/.test(sv) || sv.length > 4096) {
+            return res.status(400).json({ success: false, error: `Invalid value for ${k}.` });
+          }
+          values[k] = sv;
         }
-        values[k] = sv;
+      } else if (!req.body?.useServerTelegramToken) {
+        return res.status(400).json({ success: false, error: 'values object is required for push.' });
       }
       if (Object.keys(values).length === 0) {
         return res.status(400).json({ success: false, error: 'No keys provided.' });
