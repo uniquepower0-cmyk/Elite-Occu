@@ -8151,6 +8151,7 @@ def _hmis_get_http_session() -> requests.Session:
         with _hmis_lock:
             if _hmis_http_session is None:
                 s = requests.Session()
+                s.headers.update({"Accept-Encoding": "gzip, deflate"})
                 adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
                 s.mount("http://", adapter)
                 s.mount("https://", adapter)
@@ -8312,13 +8313,29 @@ def _hmis_get_token(force_refresh: bool = False) -> str:
 def _hmis_get_json(rel_path: str, params: Optional[dict[str, Any]] = None, timeout: int = 45) -> Any:
     url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
     sess = _hmis_get_http_session()
-    tok = _hmis_get_token(force_refresh=False)
-    res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
-    if res.status_code == 401:
-        tok = _hmis_get_token(force_refresh=True)
-        res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
-    res.raise_for_status()
-    return res.json()
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            tok = _hmis_get_token(force_refresh=False)
+            res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+            if res.status_code == 401:
+                tok = _hmis_get_token(force_refresh=True)
+                res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+            if res.status_code in (502, 503, 504) and attempt == 0:
+                time.sleep(1.5)
+                continue
+            res.raise_for_status()
+            return res.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                log(f"[HMIS HTTP] Transient error on {rel_path}, retrying once: {exc}", level="warning")
+                time.sleep(1.5)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"HMIS GET failed: {rel_path}")
 
 
 def _hmis_post_json(rel_path: str, payload: dict[str, Any], timeout: int = 30) -> Any:
@@ -9286,7 +9303,7 @@ def _hmis_group_invoice_lines_by_hmis_category(
 def _hmis_format_invoice_item_name(it: dict[str, Any]) -> str:
     en = str(it.get("LineName") or "").strip()
     ar = str(it.get("LineNameAR") or "").strip()
-    unit = str(it.get("Unit") or "").strip()
+    unit = str(it.get("UnitName") or it.get("Unit") or "").strip()
     unit_suffix = f" ({unit})" if (unit and unit.lower() != "each") else ""
     if en and ar and en.lower() != ar.lower():
         return (
@@ -9729,6 +9746,15 @@ def _hmis_execute_fetch(
 
     files_sent = 0
     delivery_errors: list[str] = []
+    fetch_errors: list[str] = []
+    fetch_err_lock = threading.Lock()
+    fetch_started_at = time.time()
+
+    def _record_fetch_error(label: str, exc: Exception) -> None:
+        msg = f"{label}: {str(exc)[:140]}"
+        log(f"[HMIS Fetch] {msg}", level="warning")
+        with fetch_err_lock:
+            fetch_errors.append(msg)
 
     def _send_category(file_prefix: str, cat_label: str, secs: list[tuple[str, str]]) -> None:
         nonlocal files_sent
@@ -9791,21 +9817,22 @@ def _hmis_execute_fetch(
                 if isinstance(res, list):
                     item["sheets"] = res
             except Exception as exc:
-                log(f"[HMIS Fetch] Med reports warn: {exc}", level="warning")
+                _record_fetch_error("Medical Reports", exc)
 
         def _load_orders(item: dict[str, Any]) -> None:
             try:
                 res = _get_cached_or_fetch("MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster", {"patienId": pguid, "condition": item["cid"], "episodeGUID": item["vid"], "datefrom": q_from, "dateTo": q_to}, 60)
                 if isinstance(res, dict):
                     item["orders"] = res
-            except Exception:
-                pass
+            except Exception as exc:
+                _record_fetch_error("Lab/Radiology Orders", exc)
 
         def _load_inv(item: dict[str, Any]) -> None:
             try:
-                item["inv_hdr"] = _get_cached_or_fetch("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": item["vid"]}, 60)
-            except Exception:
+                item["inv_hdr"] = _get_cached_or_fetch("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": item["vid"]}, 90)
+            except Exception as exc:
                 item["inv_hdr"] = None
+                _record_fetch_error(f"Invoice ({item['vid'][:8]})", exc)
 
         futs = []
         for item in ep_items:
@@ -9964,6 +9991,11 @@ def _hmis_execute_fetch(
                     lab_sections.append(res)
         _send_category("Lab_Orders", "Laboratory Reports", lab_sections)
 
+    elapsed_s = time.time() - fetch_started_at
+    log(
+        f"[HMIS Fetch] Done for {pname} ({mrn}) in {elapsed_s:.1f}s | "
+        f"filesSent={files_sent} | fetchErrors={len(fetch_errors)} | deliveryErrors={len(delivery_errors)}"
+    )
     _hmis_post_callback({
         "event": "complete",
         "sessionId": session_id,
@@ -9972,6 +10004,7 @@ def _hmis_execute_fetch(
         "patientName": pname,
         "mrn": mrn,
         "filesSent": files_sent,
+        "fetchErrors": fetch_errors,
         "deliveryErrors": delivery_errors,
         "counts": {
             "medical_reports": len(med_sections),
@@ -10127,6 +10160,20 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
         })
 
 
+def _hmis_is_job_expired(job: dict[str, Any], max_age_sec: float = 600.0, now_ts: Optional[float] = None) -> bool:
+    raw = str(job.get("createdAt") or "").strip()
+    if not raw:
+        return False
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        now = time.time() if now_ts is None else now_ts
+        return (now - dt.timestamp()) > max_age_sec
+    except Exception:
+        return False
+
+
 def _hmis_poll_queue_once() -> None:
     global _hmis_last_queue_updated_at, _hmis_burst_until, _hmis_job_executor
     if not SUPABASE_KEY or not HMIS_USER or not HMIS_PASS:
@@ -10158,7 +10205,35 @@ def _hmis_poll_queue_once() -> None:
         if not isinstance(jobs, list) or not jobs:
             return
 
-        pending = [j for j in jobs if isinstance(j, dict) and j.get("jobId") and j["jobId"] not in _hmis_processed_job_ids]
+        pending: list[dict[str, Any]] = []
+        for j in jobs:
+            if not isinstance(j, dict) or not j.get("jobId"):
+                continue
+            jid = str(j["jobId"])
+            if jid in _hmis_processed_job_ids:
+                continue
+            if _hmis_is_job_expired(j):
+                _hmis_processed_job_ids.add(jid)
+                log(f"[HMIS Crawler] Skipping expired job {jid} (action={j.get('action')})")
+                continue
+            pending.append(j)
+
+        # Claim & prune processed/expired jobs from Supabase queue BEFORE submitting workers
+        claimed_ids = {str(j["jobId"]) for j in pending}
+        _hmis_processed_job_ids.update(claimed_ids)
+        remaining = [j for j in jobs if isinstance(j, dict) and str(j.get("jobId") or "") not in _hmis_processed_job_ids]
+        if len(remaining) != len(jobs):
+            new_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            prune_res = session.post(
+                SUPABASE_REST_URL,
+                headers={**session.headers, "Prefer": "resolution=merge-duplicates"},
+                json={"path": HMIS_CRAWLER_QUEUE_PATH, "data": {"jobs": remaining}, "updated_at": new_ts},
+                timeout=10,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+            if 200 <= prune_res.status_code < 300:
+                _hmis_last_queue_updated_at = new_ts
+
         if not pending:
             return
 
@@ -10171,22 +10246,10 @@ def _hmis_poll_queue_once() -> None:
 
         for job in pending:
             jid = str(job["jobId"])
-            _hmis_processed_job_ids.add(jid)
             log(f"[HMIS Crawler] Running job {jid} (action={job.get('action')})")
             _hmis_job_executor.submit(_hmis_process_job, job)
-
-        # Prune processed jobs from Supabase queue immediately so follow-up taps stay fast
-        remaining = [j for j in jobs if isinstance(j, dict) and j.get("jobId") not in _hmis_processed_job_ids]
-        if len(remaining) != len(jobs):
-            session.post(
-                SUPABASE_REST_URL,
-                headers={**session.headers, "Prefer": "resolution=merge-duplicates"},
-                json={"path": HMIS_CRAWLER_QUEUE_PATH, "data": {"jobs": remaining}, "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
-                timeout=10,
-                verify=SUPABASE_SSL_VERIFY,
-            )
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"[HMIS Crawler] Queue poll warn: {exc}", level="warning")
 
 
 def _hmis_crawler_worker_loop() -> None:

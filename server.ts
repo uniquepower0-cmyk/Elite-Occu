@@ -22595,14 +22595,29 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
 
     if (event === 'complete') {
       const c = body.counts || {};
+      const filesSent = Number(body.filesSent || 0);
+      const fetchErrors = Array.isArray(body.fetchErrors) ? body.fetchErrors.filter(Boolean) : [];
       const deliveryErrors = Array.isArray(body.deliveryErrors) ? body.deliveryErrors.filter(Boolean) : [];
-      const lines = [
-        `✅ HMIS Crawl Complete — ${body.patientName || session?.selectedPatient?.name || 'Patient'} (MRN: ${body.mrn || session?.selectedPatient?.mrn || 'N/A'})`,
-        `• Delivered ${body.filesSent || 0} combined A4 HTML file(s)`,
-        `• Items included: Rad ${c.radiology || 0} · Lab ${c.lab || 0} · Med Rep ${c.medical_reports || 0} · IP Inv ${c.invoice_inpatient || 0} · ER Inv ${c.invoice_er || 0}`,
-        ...(deliveryErrors.length > 0 ? [`⚠️ Delivery warnings: ${deliveryErrors.slice(0, 3).join(' | ')}`] : []),
-        'Tap "📄 Convert to PDF" below any file if you need an A4 PDF.',
-      ];
+      const patientLabel = `${body.patientName || session?.selectedPatient?.name || 'Patient'} (MRN: ${body.mrn || session?.selectedPatient?.mrn || 'N/A'})`;
+      const lines =
+        filesSent === 0
+          ? [
+              `⚠️ HMIS Fetch Returned 0 File(s) — ${patientLabel}`,
+              `• Items found: Rad ${c.radiology || 0} · Lab ${c.lab || 0} · Med Rep ${c.medical_reports || 0} · IP Inv ${c.invoice_inpatient || 0} · ER Inv ${c.invoice_er || 0}`,
+              ...(fetchErrors.length > 0 ? [`• Fetch error(s): ${fetchErrors.slice(0, 3).join(' | ')}`] : []),
+              ...(deliveryErrors.length > 0 ? [`• Delivery warning(s): ${deliveryErrors.slice(0, 3).join(' | ')}`] : []),
+              ...(fetchErrors.length === 0 && deliveryErrors.length === 0
+                ? ['• No matching documents were found for the selected category/episode. Try plain /hmis <MRN> to pick another episode or All Episodes.']
+                : ['• Please retry in a moment (the HMIS server may have timed out on a large record).']),
+            ]
+          : [
+              `✅ HMIS Crawl Complete — ${patientLabel}`,
+              `• Delivered ${filesSent} combined A4 HTML file(s)`,
+              `• Items included: Rad ${c.radiology || 0} · Lab ${c.lab || 0} · Med Rep ${c.medical_reports || 0} · IP Inv ${c.invoice_inpatient || 0} · ER Inv ${c.invoice_er || 0}`,
+              ...(fetchErrors.length > 0 ? [`⚠️ Partial fetch errors: ${fetchErrors.slice(0, 3).join(' | ')}`] : []),
+              ...(deliveryErrors.length > 0 ? [`⚠️ Delivery warnings: ${deliveryErrors.slice(0, 3).join(' | ')}`] : []),
+              'Tap "📄 Convert to PDF" below any file if you need an A4 PDF.',
+            ];
       const finalMsg = lines.join('\n');
       const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
       if (Number.isFinite(targetMsgId) && targetMsgId > 0) {

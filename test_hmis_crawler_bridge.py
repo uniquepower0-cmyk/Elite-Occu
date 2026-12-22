@@ -320,6 +320,47 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertEqual(len(mock_scan.call_args.args[1]), 1)
         self.assertEqual(mock_scan.call_args.args[1][0]["visitGuid"], "v-new")
 
+    def test_unit_name_fetch_errors_and_job_expiry(self) -> None:
+        # 1. UnitName (real HMIS field) supported and Each omitted
+        self.assertIn("Ampoule", bridge._hmis_format_invoice_item_name({"LineName": "Voltaren", "UnitName": "Ampoule"}))
+        self.assertNotIn("Each", bridge._hmis_format_invoice_item_name({"LineName": "Appendectomy", "UnitName": "Each"}))
+
+        # 2. Invoice timeout surfaces in fetchErrors instead of being silently swallowed
+        bridge._hmis_episode_cache.clear()
+        posted = []
+
+        def failing_get(rel_path: str, params=None, timeout=30):
+            if "GetPatientInvoiceHeaderIfExists" in rel_path:
+                raise RuntimeError("Read timed out after 90s")
+            return {"ArabicFullName": "مريض", "PatientBarcode": "0000027204"}
+
+        with (
+            patch.object(bridge, "_hmis_get_json", side_effect=failing_get),
+            patch.object(bridge, "_hmis_fetch_logo_data_uri", return_value=""),
+            patch.object(bridge, "_hmis_post_callback", side_effect=lambda p, post_fn=None: (posted.append(p) or True, "")),
+        ):
+            bridge._hmis_execute_fetch(
+                session_id="s-err",
+                chat_id="1",
+                patient={"patientGuid": "p-err", "name": "Anaas", "mrn": "0000027204"},
+                episodes=[{"visitGuid": "146bc3c5-err", "conditionGuid": "c1", "type": "Inpatient", "date": "2026-12-05"}],
+                selected={"invoice_inpatient"},
+                date_mode="all",
+                target_date=None,
+                invoice_mode="detailed_date",
+            )
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["filesSent"], 0)
+        self.assertEqual(len(posted[0]["fetchErrors"]), 1)
+        self.assertIn("Read timed out after 90s", posted[0]["fetchErrors"][0])
+
+        # 3. Job expiry guard skips jobs older than 10 minutes
+        now = 1_700_000_000.0
+        old_iso = datetime.datetime.fromtimestamp(now - 900, tz=datetime.timezone.utc).isoformat()
+        fresh_iso = datetime.datetime.fromtimestamp(now - 30, tz=datetime.timezone.utc).isoformat()
+        self.assertTrue(bridge._hmis_is_job_expired({"createdAt": old_iso}, max_age_sec=600.0, now_ts=now))
+        self.assertFalse(bridge._hmis_is_job_expired({"createdAt": fresh_iso}, max_age_sec=600.0, now_ts=now))
+
 
 if __name__ == "__main__":
     unittest.main()
