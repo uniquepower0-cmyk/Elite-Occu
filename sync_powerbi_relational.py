@@ -8866,6 +8866,203 @@ def _hmis_build_lab_section(
     return "".join(pages_html)
 
 
+def hmis_group_lab_orders_by_day(
+    orders: list[dict[str, Any]],
+) -> OrderedDict[str, list[dict[str, Any]]]:
+    """Groups resulted lab orders by calendar day (`YYYY-MM-DD`), sorted chronologically."""
+    sorted_orders = sorted(
+        orders,
+        key=lambda o: (str(o.get("day_iso") or "9999-99-99"), str(o.get("sort_dt") or "")),
+    )
+    grouped: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+    for o in sorted_orders:
+        day = str(o.get("day_iso") or "undated").strip() or "undated"
+        grouped.setdefault(day, []).append(o)
+    return grouped
+
+
+def _hmis_build_daily_lab_section(
+    logo_uri: str,
+    pinfo: dict[str, Any],
+    day_iso: str,
+    day_orders: list[dict[str, Any]],
+) -> str:
+    """
+    Renders ALL lab orders for a single calendar day under ONE single patient
+    addresograph & day separator — continuous compact chronological layout
+    with NO repeated headers and NO forced page breaks between orders.
+    """
+    patient_name = html_lib.escape(str(pinfo.get("ArabicFullName") or pinfo.get("EnglishFullName") or pinfo.get("name") or ""))
+    mrn = html_lib.escape(str(pinfo.get("PatientID") or pinfo.get("PatientBarcode") or pinfo.get("mrn") or ""))
+    gender = str(pinfo.get("GenderGUID") or pinfo.get("FLGenderName") or pinfo.get("gender") or "").strip()
+    age = str(pinfo.get("PatientAgeDBComputed") or pinfo.get("age") or "").strip()
+    gender_age = html_lib.escape(" / ".join(x for x in (gender, age) if x))
+    referred = html_lib.escape(str((day_orders[0].get("master_info") or {}).get("EpisodeType") or pinfo.get("AdmissionTypeGUID") or "")) if day_orders else ""
+    logo_html = f'<img class="logoElitexx" src="{logo_uri}" style="width:74px;height:82px;object-fit:contain;" />' if logo_uri else ""
+
+    total_results = sum(len(o.get("details") or []) for o in day_orders)
+    order_count = len(day_orders)
+    order_word = "Order" if order_count == 1 else "Orders"
+
+    all_depts: list[str] = []
+    for o in day_orders:
+        for row in o.get("details") or []:
+            d = str(row.get("PrintGroupName") or row.get("DepartmentName") or row.get("GroupName") or "Laboratory").strip()
+            if d and d not in all_depts:
+                all_depts.append(d)
+    dept_summary = html_lib.escape(" · ".join(all_depts[:4]) + (f" (+{len(all_depts) - 4})" if len(all_depts) > 4 else ""))
+
+    header_html = (
+        f'<div class="header-box" style="margin-bottom:8px;">'
+        f'<div class="header-top" style="margin-bottom:5px;padding-bottom:4px;">'
+        f'<div class="logo-col">{logo_html}</div>'
+        f'<div class="brand-col"><h1>Elite Hospital</h1>'
+        f'<div class="subtitle">Integrated Centers of Excellence — Laboratory Center</div>'
+        f'<div class="dept">Day Separator: {html_lib.escape(day_iso)} &nbsp;·&nbsp; {order_count} {order_word} &nbsp;·&nbsp; {total_results} Result(s)</div></div></div>'
+        f'<table class="lab-meta-table">'
+        f'<tr><td class="m-lbl">Patient Name</td><td class="m-val" dir="auto">{patient_name}</td>'
+        f'<td class="m-lbl">Gender / Age</td><td class="m-val">{gender_age}</td></tr>'
+        f'<tr><td class="m-lbl">Day / Date</td><td class="m-val"><strong>{html_lib.escape(day_iso)}</strong> ({order_count} {order_word})</td>'
+        f'<td class="m-lbl">Referred From / Code</td><td class="m-val">{referred}{f" / {mrn}" if mrn else f"{mrn}"}</td></tr>'
+        f'{f"<tr><td class=\"m-lbl\">Departments</td><td class=\"m-val\" colspan=\"3\">{dept_summary}</td></tr>" if dept_summary else ""}'
+        f'</table></div>'
+    )
+
+    order_blocks: list[str] = []
+    for o in day_orders:
+        lg = str(o.get("lab_order_guid") or "")
+        master_info = o.get("master_info") or {}
+        details = o.get("details") or []
+
+        raw_dt = str(master_info.get("ReceivedDate") or master_info.get("CreationDatetime") or (details[0].get("CreationDate") if details else "") or "")
+        order_dt = html_lib.escape(hmis_format_dt(raw_dt))
+        collected_dt = html_lib.escape(hmis_format_dt(master_info.get("CollectedDate")))
+        confirmed_dt = html_lib.escape(hmis_format_dt(master_info.get("ConfirmedDate")))
+        physician = html_lib.escape(str(master_info.get("EmployeeName") or master_info.get("PhysicianName") or ""))
+
+        dept_groups: OrderedDict[str, OrderedDict[str, list[dict[str, Any]]]] = OrderedDict()
+        for row in details:
+            dept = str(
+                row.get("PrintGroupName")
+                or row.get("DepartmentName")
+                or row.get("GroupName")
+                or row.get("InvestigationName")
+                or "Laboratory"
+            ).strip()
+            inv = str(row.get("InvestigationName") or dept).strip()
+            dept_groups.setdefault(dept, OrderedDict()).setdefault(inv, []).append(row)
+
+        order_meta_parts = [f"<strong>Order {html_lib.escape(lg[:8])}</strong>"]
+        if order_dt:
+            order_meta_parts.append(order_dt)
+        if collected_dt:
+            order_meta_parts.append(f"Collected: {collected_dt}")
+        if confirmed_dt:
+            order_meta_parts.append(f"Verified: {confirmed_dt}")
+        if physician:
+            order_meta_parts.append(f"Dr: {physician}")
+        order_meta_parts.append(html_lib.escape(" · ".join(dept_groups.keys())))
+
+        order_blocks.append(
+            f'<div style="background:#f1f5f9;border-left:4px solid #0f766e;padding:4px 8px;margin:8px 0 3px 0;font-size:10px;color:#0f172a;">'
+            f'{" &nbsp;|&nbsp; ".join(order_meta_parts)}</div>'
+        )
+
+        for dept_name, inv_map in dept_groups.items():
+            is_micro = "micro" in dept_name.lower() or "culture" in dept_name.lower() or any(
+                any(str(r.get(ck) or "").strip() for ck in ("C2", "C3", "C4", "C5"))
+                for rows in inv_map.values() for r in rows
+            )
+            has_pct = any(str(r.get("Percentage") or "").strip() for rows in inv_map.values() for r in rows)
+
+            rows_html: list[str] = []
+            col_count = 6 if is_micro else (6 if has_pct else 5)
+            for inv_name, items in inv_map.items():
+                rows_html.append(f'<tr class="group-header-row"><td colspan="{col_count}">{html_lib.escape(inv_name)}</td></tr>')
+                for it in items:
+                    comp = html_lib.escape(str(it.get("ComponentName") or it.get("col1") or inv_name).strip())
+                    val = html_lib.escape(str(it.get("ResultString") if it.get("ResultString") not in (None, "") else (it.get("Value") if it.get("Value") is not None else "")).strip())
+                    unit = html_lib.escape(re.sub(r"\s+", " ", str(it.get("Unit") or "")).strip())
+                    pct = html_lib.escape(str(it.get("Percentage") or "").strip())
+                    norm = str(it.get("NormalRange") or "").strip()
+                    if not norm:
+                        rf, rt = it.get("RangeFrom"), it.get("RangeTo")
+                        if rf not in (None, "", 0, 0.0) or rt not in (None, "", 0, 0.0):
+                            norm = f"{rf} - {rt}"
+                    panic = str(it.get("PanicType") or "").strip()
+                    is_abn = bool(it.get("IsUpNormal")) or panic.lower() in ("highrisk", "critical", "panic", "high", "low")
+                    tr_cls = ' class="abnormal"' if is_abn else ""
+                    if panic and panic.lower() != "acceptable":
+                        flag_html = f'<span class="badge-high">{html_lib.escape(panic)}</span>'
+                    elif it.get("IsUpNormal"):
+                        flag_html = '<span class="badge-high">Abnormal</span>'
+                    elif panic.lower() == "acceptable":
+                        flag_html = '<span class="badge-ok">Normal</span>'
+                    else:
+                        flag_html = ""
+                    if is_micro:
+                        c2 = html_lib.escape(str(it.get("C2") or "").strip())
+                        c3 = html_lib.escape(str(it.get("C3") or "").strip())
+                        c4 = html_lib.escape(str(it.get("C4") or "").strip())
+                        c5 = html_lib.escape(str(it.get("C5") or "").strip())
+                        rows_html.append(
+                            f"<tr{tr_cls}><td>{comp}</td><td>{c2}</td><td class=\"val-cell\">{val}</td>"
+                            f"<td>{c3}</td><td>{c4}</td><td>{c5}</td></tr>"
+                        )
+                    elif has_pct:
+                        rows_html.append(
+                            f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td>"
+                            f"<td>{pct}</td><td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>"
+                        )
+                    else:
+                        rows_html.append(
+                            f"<tr{tr_cls}><td>{comp}</td><td class=\"val-cell\">{val}</td><td>{unit}</td>"
+                            f"<td>{html_lib.escape(norm)}</td><td>{flag_html}</td></tr>"
+                        )
+
+            table_cls = "lab-result-table micro-compact-table" if is_micro else "lab-result-table"
+            if is_micro:
+                thead_cols = (
+                    '<th style="width:28%">Organism / Item</th><th style="width:14%">Col 2</th>'
+                    '<th style="width:18%">Result</th><th style="width:13%">Col 3</th>'
+                    '<th style="width:13%">Col 4</th><th style="width:14%">Col 5</th>'
+                )
+            elif has_pct:
+                thead_cols = (
+                    '<th style="width:32%">Test / Component</th><th style="width:14%">Result</th>'
+                    '<th style="width:12%">Unit</th><th style="width:10%">%</th>'
+                    '<th style="width:20%">Reference Range</th><th style="width:12%">Flag</th>'
+                )
+            else:
+                thead_cols = (
+                    '<th style="width:34%">Test / Component</th><th style="width:16%">Result</th>'
+                    '<th style="width:14%">Unit</th><th style="width:24%">Reference Range</th>'
+                    '<th style="width:12%">Flag</th>'
+                )
+
+            order_blocks.append(
+                f'<table class="{table_cls}"><thead><tr>{thead_cols}</tr></thead>'
+                f'<tbody>{"".join(rows_html)}</tbody></table>'
+            )
+
+    sig_html = (
+        '<div class="hmis-sig-grid">'
+        '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Verified By / Pathologist</div>'
+        '<div class="hmis-sig-box"><div class="hmis-sig-line"></div>Laboratory Director</div>'
+        '</div>'
+    )
+
+    return (
+        f'<table class="hmis-print-table"><thead><tr><th>{header_html}</th></tr></thead>'
+        f'<tbody><tr><td>'
+        f'{"".join(order_blocks)}'
+        f'{sig_html}'
+        f'<div class="footer"><span>Elite Hospital — Cybernetics HMIS Laboratory Report ({html_lib.escape(day_iso)})</span>'
+        f'<span>{order_count} {order_word} · {total_results} Result(s)</span></div>'
+        f'</td></tr></tbody></table>'
+    )
+
+
 def _hmis_render_subtable(items: Any, col_specs: list[tuple[str, list[str]]]) -> str:
     if not isinstance(items, list) or not items:
         return ""
@@ -9949,8 +10146,9 @@ def _hmis_execute_fetch(
                     med_sections.append(res)
         _send_category("Medical_Reports", "Medical Reports", med_sections)
 
-        # 5. Fetch & stream LAB ORDERS in parallel (Details + Master concurrently)
+        # 5. Fetch & stream LAB ORDERS in parallel — grouped with ONE addresograph / separator per day
         lab_sections: list[tuple[str, str]] = []
+        lab_order_count = 0
         if want_lab:
             seen_lab: set[str] = set()
             lab_tasks: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
@@ -9965,7 +10163,7 @@ def _hmis_execute_fetch(
                     seen_lab.add(lg)
                     lab_tasks.append((item["pinfo"], lg, lo_meta))
 
-            def _fetch_lab(task: tuple[dict[str, Any], str, dict[str, Any]]) -> Optional[tuple[str, str]]:
+            def _fetch_lab(task: tuple[dict[str, Any], str, dict[str, Any]]) -> Optional[dict[str, Any]]:
                 pinfo_t, lg_t, lo_meta_t = task
                 try:
                     details = _get_cached_or_fetch("LaboratoryModule/api/LabResult/GetLabResultPrintDetails", {"LabOrderGUID": lg_t, "LabInvestigationGUID": ""}, 45) or []
@@ -9981,14 +10179,36 @@ def _hmis_execute_fetch(
                             master_info.update(m_res)
                     except Exception:
                         pass
-                    lbl = f"{hmis_extract_iso_date(lo_meta_t.get('CreationDatetime'))} — {valid[0].get('InvestigationName') or 'Lab Order'}"
-                    return (lbl, _hmis_build_lab_section(logo_uri, pinfo_t, lg_t, master_info, valid))
+                    sort_dt = str(master_info.get("CreationDatetime") or lo_meta_t.get("CreationDatetime") or "")
+                    day_iso = hmis_extract_iso_date(sort_dt) or "undated"
+                    return {
+                        "day_iso": day_iso,
+                        "sort_dt": sort_dt,
+                        "pinfo": pinfo_t,
+                        "lab_order_guid": lg_t,
+                        "master_info": master_info,
+                        "details": valid,
+                    }
                 except Exception:
                     return None
 
+            fetched_labs: list[dict[str, Any]] = []
             for res in pool.map(_fetch_lab, lab_tasks):
                 if res is not None:
-                    lab_sections.append(res)
+                    fetched_labs.append(res)
+            lab_order_count = len(fetched_labs)
+            for day_iso, day_orders in hmis_group_lab_orders_by_day(fetched_labs).items():
+                first_pinfo = day_orders[0].get("pinfo") or patient
+                inv_names: list[str] = []
+                for o in day_orders:
+                    for row in o.get("details") or []:
+                        nm = str(row.get("InvestigationName") or "").strip()
+                        if nm and nm not in inv_names:
+                            inv_names.append(nm)
+                preview = ", ".join(inv_names[:3]) + (f" (+{len(inv_names) - 3})" if len(inv_names) > 3 else "")
+                ow = "Order" if len(day_orders) == 1 else "Orders"
+                lbl = f"{day_iso} — {len(day_orders)} {ow}: {preview}" if preview else f"{day_iso} — {len(day_orders)} {ow}"
+                lab_sections.append((lbl, _hmis_build_daily_lab_section(logo_uri, first_pinfo, day_iso, day_orders)))
         _send_category("Lab_Orders", "Laboratory Reports", lab_sections)
 
     elapsed_s = time.time() - fetch_started_at
@@ -10009,7 +10229,7 @@ def _hmis_execute_fetch(
         "counts": {
             "medical_reports": len(med_sections),
             "radiology": len(rad_sections),
-            "lab": len(lab_sections),
+            "lab": lab_order_count,
             "invoice_inpatient": len(inv_ip_sections),
             "invoice_er": len(inv_er_sections),
         },
