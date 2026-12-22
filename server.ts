@@ -20,6 +20,7 @@ import {
   generateShortId,
   HmisCrawlerStore,
   nextInvoiceMode,
+  parseHmisCommandInput,
   parseHmisDateInput,
   totalInventoryCount,
   type HmisCategoryKey,
@@ -21273,22 +21274,24 @@ const telegramBotHandlers: TelegramBotHandlers = {
       return { replyText: 'Supabase is not configured on this server; HMIS crawler is unavailable.' };
     }
     const nowIso = new Date().toISOString();
-    const cleanQuery = (query || '').trim();
+    const parsedCmd = parseHmisCommandInput(query);
+    const cleanQuery = parsedCmd.query;
+    const isQuickFetch = Boolean(cleanQuery && parsedCmd.quickCategories?.length);
     const session: HmisCrawlerSession = {
       sessionId: generateShortId('s'),
       chatId: String(chatId),
-      step: cleanQuery ? 'pick_patient' : 'awaiting_query',
+      step: cleanQuery ? (isQuickFetch ? 'fetching' : 'pick_patient') : 'awaiting_query',
       createdAt: nowIso,
       updatedAt: nowIso,
       query: cleanQuery || undefined,
-      selectedTypes: [],
+      selectedTypes: parsedCmd.quickCategories || [],
       dateMode: 'all',
-      invoiceMode: 'detailed_date',
+      invoiceMode: parsedCmd.invoiceMode,
     };
     await store.saveSession(session);
     if (!cleanQuery) {
       return {
-        replyText: '🔎 Enter the Patient Name (Arabic/English) or MRN to search Cybernetics HMIS:\n(Example: 31550 or احمد محمد)',
+        replyText: '🔎 Enter the Patient Name (Arabic/English) or MRN to search Cybernetics HMIS:\n(Example: 31550 or احمد محمد)\nTip: Add inv / lab / rad / rep / all for instant fetch (e.g. /hmis 31550 inv sum).',
         replyMarkup: {
           inline_keyboard: [[{ text: '❌ Cancel', callback_data: `cc:hmis_x:${session.sessionId}` }]],
         },
@@ -21307,6 +21310,22 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
     } catch {
       // Non-fatal health hint
+    }
+    if (isQuickFetch) {
+      await store.enqueueJob({
+        action: 'quick_fetch',
+        sessionId: session.sessionId,
+        chatId: String(chatId),
+        payload: {
+          query: cleanQuery,
+          selectedTypes: parsedCmd.quickCategories,
+          invoiceMode: parsedCmd.invoiceMode,
+        },
+      });
+      const catLabel = (parsedCmd.quickCategories || []).join(', ');
+      return {
+        replyText: `⚡ Fast-fetching [${catLabel}] from HMIS for "${cleanQuery}"...${offlineHint}`,
+      };
     }
     await store.enqueueJob({
       action: 'search',
@@ -22405,8 +22424,12 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
       if (patients.length === 1) {
         const onlyPatient = patients[0];
         const episodes = Array.isArray(body.episodes) ? body.episodes : [];
-        if (episodes.length === 1 && body.inventoryCounts) {
+        if (episodes.length >= 1 && body.inventoryCounts) {
           const counts = body.inventoryCounts;
+          const autoEpIdx: 'all' | number =
+            body.selectedEpisodeIdx === 'all' || typeof body.selectedEpisodeIdx === 'number'
+              ? body.selectedEpisodeIdx
+              : 0;
           const next: HmisCrawlerSession = {
             ...(session || {
               sessionId,
@@ -22419,7 +22442,7 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
             patients,
             selectedPatient: onlyPatient,
             episodes,
-            selectedEpisodeIdx: 'all',
+            selectedEpisodeIdx: autoEpIdx,
             inventoryCounts: counts,
             inventoryDateRange: body.dateRange || {},
             selectedTypes: defaultSelectedTypesFromCounts(counts),

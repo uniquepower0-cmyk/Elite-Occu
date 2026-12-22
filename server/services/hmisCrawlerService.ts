@@ -66,11 +66,75 @@ export interface HmisCrawlerSession {
 
 export interface HmisCrawlerJob {
   jobId: string;
-  action: 'search' | 'episodes' | 'preview' | 'fetch';
+  action: 'search' | 'episodes' | 'preview' | 'fetch' | 'quick_fetch';
   sessionId: string;
   chatId: string;
   createdAt: string;
   payload: Record<string, any>;
+}
+
+export interface ParsedHmisCommand {
+  query: string;
+  quickCategories?: HmisCategoryKey[];
+  invoiceMode: HmisInvoiceMode;
+}
+
+const HMIS_SHORTCUT_CATEGORIES: Record<string, HmisCategoryKey[]> = {
+  inv: ['invoice_inpatient', 'invoice_er'],
+  invoice: ['invoice_inpatient', 'invoice_er'],
+  invoices: ['invoice_inpatient', 'invoice_er'],
+  lab: ['lab'],
+  labs: ['lab'],
+  rad: ['radiology'],
+  radiology: ['radiology'],
+  rep: ['medical_reports'],
+  report: ['medical_reports'],
+  reports: ['medical_reports'],
+  med: ['medical_reports'],
+  all: ['radiology', 'lab', 'medical_reports', 'invoice_inpatient', 'invoice_er'],
+};
+
+const HMIS_SHORTCUT_INVOICE_MODES: Record<string, HmisInvoiceMode> = {
+  sum: 'summarized',
+  summary: 'summarized',
+  summarized: 'summarized',
+  both: 'both',
+  det: 'detailed_date',
+  detailed: 'detailed_date',
+};
+
+export function parseHmisCommandInput(raw: string): ParsedHmisCommand {
+  const clean = String(raw || '').trim();
+  if (!clean) {
+    return { query: '', invoiceMode: 'detailed_date' };
+  }
+  const tokens = clean.split(/\s+/);
+  let invoiceMode: HmisInvoiceMode = 'detailed_date';
+  let quickCategories: HmisCategoryKey[] | undefined;
+
+  if (tokens.length >= 2) {
+    const last = tokens[tokens.length - 1].toLowerCase();
+    if (last in HMIS_SHORTCUT_INVOICE_MODES) {
+      invoiceMode = HMIS_SHORTCUT_INVOICE_MODES[last];
+      const prev = tokens.length >= 3 ? tokens[tokens.length - 2].toLowerCase() : '';
+      if (prev in HMIS_SHORTCUT_CATEGORIES) {
+        quickCategories = HMIS_SHORTCUT_CATEGORIES[prev];
+        return {
+          query: tokens.slice(0, -2).join(' ').trim(),
+          quickCategories,
+          invoiceMode,
+        };
+      }
+    } else if (last in HMIS_SHORTCUT_CATEGORIES) {
+      quickCategories = HMIS_SHORTCUT_CATEGORIES[last];
+      return {
+        query: tokens.slice(0, -1).join(' ').trim(),
+        quickCategories,
+        invoiceMode,
+      };
+    }
+  }
+  return { query: clean, invoiceMode };
 }
 
 export const HMIS_QUEUE_PATH = 'settings/hmis_crawler_queue';

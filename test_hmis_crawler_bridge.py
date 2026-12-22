@@ -242,6 +242,84 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertIn("Laboratory Director", lab_html)
         self.assertIn('class="abnormal"', lab_html)
 
+    def test_preview_to_fetch_cache_and_adaptive_polling(self) -> None:
+        bridge._hmis_episode_cache.clear()
+        calls = []
+
+        def fake_get(rel_path: str, params=None, timeout=30):
+            calls.append(rel_path)
+            if "GetClinicalSheets" in rel_path:
+                return []
+            if "GetMedicalOrdersMaster" in rel_path:
+                return {"RadOrders": [], "LabOrders": []}
+            if "GetPatientInvoiceHeaderIfExists" in rel_path:
+                return {
+                    "PatientInvoiceGUID": "inv1",
+                    "PatientInvoiceCode": "INV-1",
+                    "DateFrom": "2026-12-20",
+                    "InvoiceDetails": [
+                        {"OrderID": 1, "GroupLineName": "Medications", "LineName": "Panadol", "Qty": 1, "LinePrice": 50, "OriginalAmount": 50, "SubPatientShare": 5, "SubCompanyShare": 45}
+                    ],
+                }
+            if "GetPatientInfoBy" in rel_path:
+                return {"ArabicFullName": "مريض", "PatientBarcode": "31550"}
+            return []
+
+        episodes = [{"visitGuid": "v-cache-1", "conditionGuid": "c-cache-1", "type": "Inpatient", "date": "2026-12-20"}]
+        events = []
+
+        def fake_cb(payload, post_fn=None):
+            events.append(payload["event"])
+            return True, ""
+
+        with (
+            patch.object(bridge, "_hmis_get_json", side_effect=fake_get),
+            patch.object(bridge, "_hmis_fetch_logo_data_uri", return_value=""),
+            patch.object(bridge, "_hmis_post_callback", side_effect=fake_cb),
+        ):
+            bridge.hmis_scan_patient_inventory("p-cache-1", episodes, "all", None)
+            after_scan_calls = len(calls)
+            bridge._hmis_execute_fetch(
+                session_id="s1",
+                chat_id="1",
+                patient={"patientGuid": "p-cache-1", "name": "Ahmed", "mrn": "31550"},
+                episodes=episodes,
+                selected={"invoice_inpatient", "radiology"},
+                date_mode="all",
+                target_date=None,
+                invoice_mode="detailed_date",
+                status_msg_id=99,
+            )
+        # Only GetPatientInfoBy is newly fetched; invoice & orders came straight from RAM cache!
+        self.assertEqual(calls[after_scan_calls:], ["MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy"])
+        # Streaming delivery with zero redundant per-file progress callbacks
+        self.assertEqual(events, ["document", "complete"])
+
+        # Adaptive burst polling intervals
+        bridge._hmis_burst_until = 200.0
+        self.assertEqual(bridge._hmis_get_poll_interval(now_ts=150.0), bridge.HMIS_CRAWLER_BURST_POLL_SEC)
+        self.assertEqual(bridge._hmis_get_poll_interval(now_ts=250.0), bridge.HMIS_CRAWLER_IDLE_POLL_SEC)
+
+    def test_search_auto_previews_latest_episode(self) -> None:
+        bridge._hmis_episode_cache.clear()
+        posted = []
+        with (
+            patch.object(bridge, "hmis_search_patients", return_value=[{"PatientGUID": "p1", "PatientBarcode": "31550", "ArabicFullName": "Ahmed"}]),
+            patch.object(bridge, "hmis_get_patient_episodes", return_value=[
+                {"VisitGUID": "v-new", "ConditionGUID": "c-new", "CreatedAtDate": "2026-12-20", "AdmissionTypeGUID": "Inpatient"},
+                {"VisitGUID": "v-old", "ConditionGUID": "c-old", "CreatedAtDate": "2025-01-01", "AdmissionTypeGUID": "Inpatient"},
+            ]),
+            patch.object(bridge, "hmis_scan_patient_inventory", return_value=({"radiology": 0, "lab": 1, "medical_reports": 0, "invoice_inpatient": 1, "invoice_er": 0}, {"from": "2026-12-20", "to": "2026-12-20"})) as mock_scan,
+            patch.object(bridge, "_hmis_post_callback", side_effect=lambda p, post_fn=None: (posted.append(p) or True, "")),
+        ):
+            bridge._hmis_process_job({"action": "search", "sessionId": "s1", "chatId": "1", "payload": {"query": "31550"}})
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(posted[0]["selectedEpisodeIdx"], 0)
+        self.assertIn("inventoryCounts", posted[0])
+        # Only the latest episode was scanned
+        self.assertEqual(len(mock_scan.call_args.args[1]), 1)
+        self.assertEqual(mock_scan.call_args.args[1][0]["visitGuid"], "v-new")
+
 
 if __name__ == "__main__":
     unittest.main()

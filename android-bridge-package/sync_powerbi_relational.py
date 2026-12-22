@@ -8114,7 +8114,13 @@ def maybe_run_scheduled_elite_comply_slot(now_cairo: Optional[datetime.datetime]
 # ===========================================================================
 
 HMIS_CRAWLER_QUEUE_PATH: Final[str] = "settings/hmis_crawler_queue"
-HMIS_CRAWLER_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_POLL_SEC", "5.0"))
+HMIS_CRAWLER_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_POLL_SEC", "8.0"))
+HMIS_CRAWLER_IDLE_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_IDLE_POLL_SEC", str(HMIS_CRAWLER_POLL_SEC)))
+HMIS_CRAWLER_BURST_POLL_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_BURST_POLL_SEC", "1.0"))
+HMIS_CRAWLER_BURST_WINDOW_SEC: Final[float] = float(os.getenv("HMIS_CRAWLER_BURST_WINDOW_SEC", "90.0"))
+HMIS_CRAWLER_MAX_WORKERS: Final[int] = max(2, int(os.getenv("HMIS_CRAWLER_MAX_WORKERS", "6")))
+HMIS_EPISODE_CACHE_TTL_SEC: Final[float] = float(os.getenv("HMIS_EPISODE_CACHE_TTL_SEC", "600.0"))
+HMIS_EPISODE_CACHE_MAX_ENTRIES: Final[int] = 120
 HMIS_DEFAULT_PHYS_ID: Final[str] = "5cf2c183-c610-4f46-ad75-6416522b5bb4"
 HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
     "medicalreport",
@@ -8130,7 +8136,81 @@ _hmis_cached_logo_uri: Optional[str] = None
 _hmis_last_queue_updated_at: str = ""
 _hmis_processed_job_ids: set[str] = set()
 _hmis_worker_started: bool = False
+_hmis_burst_until: float = 0.0
 _hmis_lock = threading.Lock()
+_hmis_cache_lock = threading.Lock()
+_hmis_episode_cache: OrderedDict[tuple[Any, ...], tuple[float, Any]] = OrderedDict()
+_hmis_http_session: Optional[requests.Session] = None
+_hmis_callback_session: Optional[requests.Session] = None
+_hmis_job_executor: Optional[Any] = None
+
+
+def _hmis_get_http_session() -> requests.Session:
+    global _hmis_http_session
+    if _hmis_http_session is None:
+        with _hmis_lock:
+            if _hmis_http_session is None:
+                s = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                s.mount("http://", adapter)
+                s.mount("https://", adapter)
+                _hmis_http_session = s
+    return _hmis_http_session
+
+
+def _hmis_get_callback_session() -> requests.Session:
+    global _hmis_callback_session
+    if _hmis_callback_session is None:
+        with _hmis_lock:
+            if _hmis_callback_session is None:
+                s = requests.Session()
+                adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
+                s.mount("http://", adapter)
+                s.mount("https://", adapter)
+                _hmis_callback_session = s
+    return _hmis_callback_session
+
+
+def _hmis_cache_get(key: tuple[Any, ...]) -> tuple[bool, Any]:
+    now = time.time()
+    with _hmis_cache_lock:
+        entry = _hmis_episode_cache.get(key)
+        if entry is None:
+            return False, None
+        expires_at, val = entry
+        if expires_at < now:
+            _hmis_episode_cache.pop(key, None)
+            return False, None
+        _hmis_episode_cache.move_to_end(key)
+        return True, val
+
+
+def _hmis_cache_set(key: tuple[Any, ...], val: Any, ttl_sec: float = HMIS_EPISODE_CACHE_TTL_SEC) -> None:
+    expires_at = time.time() + max(5.0, ttl_sec)
+    with _hmis_cache_lock:
+        _hmis_episode_cache[key] = (expires_at, val)
+        _hmis_episode_cache.move_to_end(key)
+        while len(_hmis_episode_cache) > HMIS_EPISODE_CACHE_MAX_ENTRIES:
+            _hmis_episode_cache.popitem(last=False)
+
+
+def _hmis_get_json_cached(
+    rel_path: str,
+    params: Optional[dict[str, Any]] = None,
+    timeout: int = 45,
+) -> Any:
+    cache_key = (rel_path, tuple(sorted((params or {}).items())))
+    hit, cached = _hmis_cache_get(cache_key)
+    if hit:
+        return cached
+    val = _hmis_get_json(rel_path, params=params, timeout=timeout)
+    _hmis_cache_set(cache_key, val)
+    return val
+
+
+def _hmis_get_poll_interval(now_ts: Optional[float] = None) -> float:
+    now = time.time() if now_ts is None else now_ts
+    return HMIS_CRAWLER_BURST_POLL_SEC if now < _hmis_burst_until else HMIS_CRAWLER_IDLE_POLL_SEC
 
 
 def hmis_normalize_digits(text: Any) -> str:
@@ -8216,7 +8296,7 @@ def _hmis_get_token(force_refresh: bool = False) -> str:
         return _hmis_cached_token
     if not HMIS_USER or not HMIS_PASS:
         raise RuntimeError("Missing ELITE_USER / ELITE_PASS in bridge .env")
-    res = requests.post(
+    res = _hmis_get_http_session().post(
         f"{HMIS_BASE_URL}/Elite/api/Token",
         data={"grant_type": "password", "username": HMIS_USER, "password": HMIS_PASS},
         timeout=20,
@@ -8231,22 +8311,24 @@ def _hmis_get_token(force_refresh: bool = False) -> str:
 
 def _hmis_get_json(rel_path: str, params: Optional[dict[str, Any]] = None, timeout: int = 45) -> Any:
     url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
+    sess = _hmis_get_http_session()
     tok = _hmis_get_token(force_refresh=False)
-    res = requests.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
     if res.status_code == 401:
         tok = _hmis_get_token(force_refresh=True)
-        res = requests.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+        res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
     res.raise_for_status()
     return res.json()
 
 
 def _hmis_post_json(rel_path: str, payload: dict[str, Any], timeout: int = 30) -> Any:
     url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
+    sess = _hmis_get_http_session()
     tok = _hmis_get_token(force_refresh=False)
-    res = requests.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    res = sess.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
     if res.status_code == 401:
         tok = _hmis_get_token(force_refresh=True)
-        res = requests.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+        res = sess.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
     res.raise_for_status()
     return res.json()
 
@@ -9452,7 +9534,9 @@ def hmis_scan_patient_inventory(
     date_mode: str = "all",
     target_date: Optional[str] = None,
 ) -> tuple[dict[str, int], dict[str, str]]:
-    """Fast metadata-only scan returning exact available counts without fetching heavy sheet/lab bodies."""
+    """Fast parallel metadata scan with 10-min Preview-to-Fetch cache reuse."""
+    from concurrent.futures import ThreadPoolExecutor
+
     counts = {"radiology": 0, "lab": 0, "medical_reports": 0, "invoice_inpatient": 0, "invoice_er": 0}
     seen_med: set[str] = set()
     seen_rad: set[str] = set()
@@ -9461,21 +9545,66 @@ def hmis_scan_patient_inventory(
     dates_found: list[str] = []
     q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
 
+    def _safe_get(rel_path: str, params: dict[str, Any], timeout: int, label: str) -> Any:
+        try:
+            # Reuse _hmis_get_json directly when mocked in tests; cache wraps it.
+            hit, cached = _hmis_cache_get((rel_path, tuple(sorted(params.items()))))
+            if hit:
+                return cached
+            val = _hmis_get_json(rel_path, params=params, timeout=timeout)
+            _hmis_cache_set((rel_path, tuple(sorted(params.items()))), val)
+            return val
+        except Exception as exc:
+            log(f"[HMIS Scan] {label} warn: {exc}", level="warning")
+            return None
+
+    ep_meta: list[tuple[str, str, str, str, str]] = []
     for ep in episodes:
         vid = str(ep.get("visitGuid") or ep.get("VisitGUID") or ep.get("PatientAdmissionGUID") or "").strip()
         cid = str(ep.get("conditionGuid") or ep.get("ConditionGUID") or "").strip()
         ep_type_low = str(ep.get("type") or ep.get("AdmissionTypeGUID") or "").lower()
         ep_date = hmis_extract_iso_date(ep.get("date") or ep.get("CreatedAtDate") or ep.get("CreationDatetime"))
+        inv_kind = "inpatient" if "inpatient" in ep_type_low else ("er" if ("emergency" in ep_type_low or ep_type_low == "er") else "")
         if ep_date:
             dates_found.append(ep_date)
+        ep_meta.append((vid, cid, ep_type_low, ep_date, inv_kind))
 
-        # Medical reports metadata
-        try:
-            sheets = _hmis_get_json(
+    with ThreadPoolExecutor(max_workers=min(HMIS_CRAWLER_MAX_WORKERS, max(1, len(ep_meta) * 3))) as pool:
+        sheet_futs = [
+            pool.submit(
+                _safe_get,
                 "MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets",
-                params={"from": q_from, "to": q_to, "episode": vid, "conditionGUID": cid},
-                timeout=30,
-            ) or []
+                {"from": q_from, "to": q_to, "episode": vid, "conditionGUID": cid},
+                30,
+                "GetClinicalSheets",
+            )
+            for vid, cid, _et, _ed, _ik in ep_meta
+        ]
+        order_futs = [
+            pool.submit(
+                _safe_get,
+                "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
+                {"patienId": patient_guid, "condition": cid, "episodeGUID": vid, "datefrom": q_from, "dateTo": q_to},
+                45,
+                "GetMedicalOrdersMaster",
+            )
+            for vid, cid, _et, _ed, _ik in ep_meta
+        ]
+        inv_futs = [
+            pool.submit(
+                _safe_get,
+                "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                {"admissionGUID": vid},
+                30,
+                "Invoice header",
+            )
+            if (inv_kind and vid)
+            else None
+            for vid, _cid, _et, _ed, inv_kind in ep_meta
+        ]
+
+        for idx, (vid, _cid, _et, ep_date, inv_kind) in enumerate(ep_meta):
+            sheets = sheet_futs[idx].result() or []
             if isinstance(sheets, list):
                 for sh in sheets:
                     if not _hmis_is_medical_report_sheet(sh):
@@ -9489,16 +9618,8 @@ def hmis_scan_patient_inventory(
                     d = hmis_extract_iso_date(sh_dt)
                     if d:
                         dates_found.append(d)
-        except Exception as exc:
-            log(f"[HMIS Scan] GetClinicalSheets warn: {exc}", level="warning")
 
-        # Radiology & Lab metadata
-        try:
-            orders = _hmis_get_json(
-                "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
-                params={"patienId": patient_guid, "condition": cid, "episodeGUID": vid, "datefrom": q_from, "dateTo": q_to},
-                timeout=45,
-            ) or {}
+            orders = order_futs[idx].result() or {}
             if isinstance(orders, dict):
                 for ro in (orders.get("RadOrders") or []):
                     if not isinstance(ro, dict):
@@ -9525,18 +9646,9 @@ def hmis_scan_patient_inventory(
                     d = hmis_extract_iso_date(lo.get("CreationDatetime"))
                     if d:
                         dates_found.append(d)
-        except Exception as exc:
-            log(f"[HMIS Scan] GetMedicalOrdersMaster warn: {exc}", level="warning")
 
-        # Invoice header metadata
-        inv_kind = "inpatient" if "inpatient" in ep_type_low else ("er" if ("emergency" in ep_type_low or ep_type_low == "er") else "")
-        if inv_kind and vid and vid not in seen_inv:
-            try:
-                inv_hdr = _hmis_get_json(
-                    "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
-                    params={"admissionGUID": vid},
-                    timeout=30,
-                )
+            if inv_futs[idx] is not None and vid not in seen_inv:
+                inv_hdr = inv_futs[idx].result()
                 if isinstance(inv_hdr, dict) and (inv_hdr.get("PatientInvoiceGUID") or inv_hdr.get("InvoiceDetails")):
                     all_lines = [ln for ln in (inv_hdr.get("InvoiceDetails") or []) if isinstance(ln, dict) and not ln.get("IsRemoved")]
                     if date_mode != "all":
@@ -9550,8 +9662,6 @@ def hmis_scan_patient_inventory(
                             continue
                     seen_inv.add(vid)
                     counts[f"invoice_{inv_kind}"] += 1
-            except Exception as exc:
-                log(f"[HMIS Scan] Invoice header warn: {exc}", level="warning")
 
     dates_found.sort()
     date_range = {"from": dates_found[0], "to": dates_found[-1]} if dates_found else {}
@@ -9580,7 +9690,7 @@ def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) 
         "X-VIP-Alert-Signature": sig,
     }
 
-    poster = post_fn or requests.post
+    poster = post_fn or _hmis_get_callback_session().post
     last_err = "no app URLs"
     for base in get_app_base_urls():
         url = f"{base}/api/internal/hmis-crawler-callback"
@@ -9594,6 +9704,283 @@ def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) 
             last_err = str(exc)[:120]
             log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
     return False, last_err
+
+
+def _hmis_execute_fetch(
+    session_id: str,
+    chat_id: str,
+    patient: dict[str, Any],
+    episodes: list[dict[str, Any]],
+    selected: set[str],
+    date_mode: str,
+    target_date: Optional[str],
+    invoice_mode: str,
+    status_msg_id: Any = None,
+) -> None:
+    """Fetches selected HMIS categories in parallel (with RAM cache reuse) and streams each HTML file immediately."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    pguid = str(patient.get("patientGuid") or "").strip()
+    pname = str(patient.get("name") or "Patient").strip()
+    mrn = str(patient.get("mrn") or "UnknownMRN").strip()
+    q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
+    logo_uri = _hmis_fetch_logo_data_uri()
+    slug = hmis_sanitize_filename(f"{pname}_{mrn}", max_len=45)
+
+    files_sent = 0
+    delivery_errors: list[str] = []
+
+    def _send_category(file_prefix: str, cat_label: str, secs: list[tuple[str, str]]) -> None:
+        nonlocal files_sent
+        if not secs:
+            return
+        fname = f"{file_prefix}_{slug}.html"
+        combined_html = hmis_combine_category_html(
+            f"{cat_label} - {pname}", cat_label, pname, mrn, secs
+        )
+        ok, err_msg = _hmis_post_callback({
+            "event": "document",
+            "sessionId": session_id,
+            "chatId": chat_id,
+            "fileName": fname,
+            "category": cat_label,
+            "caption": f"{cat_label} ({len(secs)} item(s)) — {pname} ({mrn})",
+            "htmlContent": combined_html,
+        })
+        if ok:
+            files_sent += 1
+        else:
+            delivery_errors.append(f"{cat_label}: {err_msg}")
+
+    def _get_cached_or_fetch(rel_path: str, params: dict[str, Any], timeout: int) -> Any:
+        key = (rel_path, tuple(sorted(params.items())))
+        hit, val = _hmis_cache_get(key)
+        if hit:
+            return val
+        val = _hmis_get_json(rel_path, params=params, timeout=timeout)
+        _hmis_cache_set(key, val)
+        return val
+
+    # 1. Gather per-episode patient info & cached master payloads in parallel
+    ep_items: list[dict[str, Any]] = []
+    for ep in episodes:
+        vid = str(ep.get("visitGuid") or ep.get("VisitGUID") or ep.get("PatientAdmissionGUID") or "").strip()
+        cid = str(ep.get("conditionGuid") or ep.get("ConditionGUID") or "").strip()
+        ep_type_low = str(ep.get("type") or ep.get("AdmissionTypeGUID") or "").lower()
+        ep_date = hmis_extract_iso_date(ep.get("date") or ep.get("CreatedAtDate"))
+        ep_items.append({"vid": vid, "cid": cid, "type_low": ep_type_low, "ep_date": ep_date, "pinfo": dict(patient), "sheets": [], "orders": {}, "inv_hdr": None})
+
+    want_med = "medical_reports" in selected
+    want_rad = "radiology" in selected
+    want_lab = "lab" in selected
+    want_any_ip = "invoice_inpatient" in selected
+    want_any_er = "invoice_er" in selected
+
+    with ThreadPoolExecutor(max_workers=HMIS_CRAWLER_MAX_WORKERS) as pool:
+        def _load_pinfo(item: dict[str, Any]) -> None:
+            try:
+                res = _get_cached_or_fetch("MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy", {"pid": pguid, "episodeGUID": item["vid"]}, 30)
+                if isinstance(res, dict):
+                    item["pinfo"] = res
+            except Exception:
+                pass
+
+        def _load_sheets(item: dict[str, Any]) -> None:
+            try:
+                res = _get_cached_or_fetch("MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets", {"from": q_from, "to": q_to, "episode": item["vid"], "conditionGUID": item["cid"]}, 45)
+                if isinstance(res, list):
+                    item["sheets"] = res
+            except Exception as exc:
+                log(f"[HMIS Fetch] Med reports warn: {exc}", level="warning")
+
+        def _load_orders(item: dict[str, Any]) -> None:
+            try:
+                res = _get_cached_or_fetch("MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster", {"patienId": pguid, "condition": item["cid"], "episodeGUID": item["vid"], "datefrom": q_from, "dateTo": q_to}, 60)
+                if isinstance(res, dict):
+                    item["orders"] = res
+            except Exception:
+                pass
+
+        def _load_inv(item: dict[str, Any]) -> None:
+            try:
+                item["inv_hdr"] = _get_cached_or_fetch("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": item["vid"]}, 60)
+            except Exception:
+                item["inv_hdr"] = None
+
+        futs = []
+        for item in ep_items:
+            futs.append(pool.submit(_load_pinfo, item))
+            if want_med:
+                futs.append(pool.submit(_load_sheets, item))
+            if want_rad or want_lab:
+                futs.append(pool.submit(_load_orders, item))
+            want_ep_inv = (want_any_ip and "inpatient" in item["type_low"]) or (want_any_er and ("emergency" in item["type_low"] or item["type_low"] == "er"))
+            if want_ep_inv and item["vid"]:
+                futs.append(pool.submit(_load_inv, item))
+        for f in futs:
+            f.result()
+
+        # 2. Stream INVOICES immediately (usually 0 HMIS calls from Preview cache!)
+        inv_ip_sections: list[tuple[str, str]] = []
+        inv_er_sections: list[tuple[str, str]] = []
+        seen_inv: set[str] = set()
+        for item in ep_items:
+            vid = item["vid"]
+            inv_hdr = item["inv_hdr"]
+            want_ip = want_any_ip and "inpatient" in item["type_low"]
+            want_er = want_any_er and ("emergency" in item["type_low"] or item["type_low"] == "er")
+            if not (want_ip or want_er) or not vid or vid in seen_inv:
+                continue
+            if not (isinstance(inv_hdr, dict) and (inv_hdr.get("PatientInvoiceGUID") or inv_hdr.get("InvoiceDetails"))):
+                continue
+            inv_kind = "inpatient" if want_ip else "er"
+            all_lines = [ln for ln in (inv_hdr.get("InvoiceDetails") or []) if isinstance(ln, dict) and not ln.get("IsRemoved")]
+            date_note = ""
+            if date_mode != "all":
+                day_lines = [ln for ln in all_lines if hmis_matches_date_filter(ln.get("LineDate") or ln.get("CreationDateTime"), date_mode, target_date)]
+                hdr_match = (
+                    hmis_matches_date_filter(inv_hdr.get("DateFrom"), date_mode, target_date)
+                    or hmis_matches_date_filter(inv_hdr.get("CloseDate"), date_mode, target_date)
+                    or hmis_matches_date_filter(item["ep_date"], date_mode, target_date)
+                )
+                if day_lines:
+                    render_lines = day_lines
+                    date_note = f"Filtered to {len(day_lines)} of {len(all_lines)} line items for selected date range."
+                elif hdr_match:
+                    render_lines = all_lines
+                else:
+                    continue
+            else:
+                render_lines = all_lines
+            seen_inv.add(vid)
+            inv_date = hmis_extract_iso_date(inv_hdr.get("DateFrom")) or item["ep_date"]
+            inv_code_str = str(inv_hdr.get("PatientInvoiceCode") or vid[:8])
+            target_list = inv_ip_sections if inv_kind == "inpatient" else inv_er_sections
+            if invoice_mode == "summarized":
+                target_list.append((f"{inv_date} — Summarized Invoice {inv_code_str}", _hmis_build_invoice_summarized_section(logo_uri, item["pinfo"], inv_kind, inv_hdr, render_lines, date_note=date_note)))
+            elif invoice_mode == "both":
+                target_list.append((f"{inv_date} — Summarized Invoice {inv_code_str}", _hmis_build_invoice_summarized_section(logo_uri, item["pinfo"], inv_kind, inv_hdr, render_lines, date_note=date_note)))
+                target_list.append((f"{inv_date} — Detailed Date Invoice {inv_code_str}", _hmis_build_invoice_section(logo_uri, item["pinfo"], inv_kind, inv_hdr, render_lines, date_note=date_note)))
+            else:
+                target_list.append((f"{inv_date} — Detailed Date Invoice {inv_code_str}", _hmis_build_invoice_section(logo_uri, item["pinfo"], inv_kind, inv_hdr, render_lines, date_note=date_note)))
+        _send_category("Inpatient_Invoice", "Inpatient Invoice", inv_ip_sections)
+        _send_category("ER_Invoice", "ER Invoice", inv_er_sections)
+
+        # 3. Stream RADIOLOGY immediately (0 HMIS calls from Preview cache!)
+        rad_sections: list[tuple[str, str]] = []
+        if want_rad:
+            seen_rad: set[str] = set()
+            for item in ep_items:
+                orders = item["orders"]
+                rad_orders = sorted(
+                    [o for o in (orders.get("RadOrders") or []) if isinstance(o, dict)],
+                    key=lambda o: (str(o.get("CreationDatetime") or ""), int(o.get("SeqID") or 0)),
+                )
+                for ro in rad_orders:
+                    rid = str(ro.get("PatientMIOrderDetailGUID") or ro.get("SeqID") or "").strip()
+                    if (rid and rid in seen_rad) or not hmis_matches_date_filter(ro.get("CreationDatetime"), date_mode, target_date):
+                        continue
+                    raw_rep = (ro.get("ReportHTML") or "").strip() or (ro.get("Report") or "").strip()
+                    if not raw_rep:
+                        continue
+                    if rid:
+                        seen_rad.add(rid)
+                    inv_name, note = _hmis_split_investigation_label(ro.get("MIInvestigationName") or "")
+                    lbl = f"{hmis_extract_iso_date(ro.get('CreationDatetime'))} — {inv_name}"
+                    rad_sections.append((lbl, _hmis_build_rad_section(logo_uri, item["pinfo"], ro, inv_name, note, _hmis_clean_rad_html(raw_rep))))
+        _send_category("Radiology", "Radiology Reports", rad_sections)
+
+        # 4. Fetch & stream MEDICAL REPORTS in parallel
+        med_sections: list[tuple[str, str]] = []
+        if want_med:
+            seen_med: set[str] = set()
+            med_tasks: list[tuple[dict[str, Any], dict[str, Any], str, Any]] = []
+            for item in ep_items:
+                med_sheets = sorted(
+                    [s for s in item["sheets"] if _hmis_is_medical_report_sheet(s)],
+                    key=lambda x: str(x.get("CreationDate") or ""),
+                )
+                for sh in med_sheets:
+                    sh_id = str(sh.get("ID") or "").strip()
+                    sh_dt = sh.get("CreationDate") or sh.get("DateOnly")
+                    if not sh_id or sh_id in seen_med or not hmis_matches_date_filter(sh_dt, date_mode, target_date):
+                        continue
+                    seen_med.add(sh_id)
+                    med_tasks.append((item["pinfo"], sh, sh_id, sh_dt))
+
+            def _fetch_sheet(task: tuple[dict[str, Any], dict[str, Any], str, Any]) -> Optional[tuple[str, str]]:
+                pinfo_t, sh_t, sh_id_t, sh_dt_t = task
+                try:
+                    full_sh = _get_cached_or_fetch("ClinicalSheets/api/JsonClinicalSheets/GetSheetByID", {"sheetid": sh_id_t}, 30) or {}
+                    lbl = f"{hmis_extract_iso_date(sh_dt_t)} — {sh_t.get('Title') or 'Medical Report'}"
+                    return (lbl, _hmis_build_med_report_section(logo_uri, pinfo_t, sh_t, full_sh))
+                except Exception:
+                    return None
+
+            for res in pool.map(_fetch_sheet, med_tasks):
+                if res is not None:
+                    med_sections.append(res)
+        _send_category("Medical_Reports", "Medical Reports", med_sections)
+
+        # 5. Fetch & stream LAB ORDERS in parallel (Details + Master concurrently)
+        lab_sections: list[tuple[str, str]] = []
+        if want_lab:
+            seen_lab: set[str] = set()
+            lab_tasks: list[tuple[dict[str, Any], str, dict[str, Any]]] = []
+            for item in ep_items:
+                lab_groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+                for lo in sorted([o for o in (item["orders"].get("LabOrders") or []) if isinstance(o, dict)], key=lambda x: str(x.get("CreationDatetime") or "")):
+                    lg = str(lo.get("PatientLabOrderGUID") or "").strip()
+                    if not lg or lg in seen_lab or not hmis_matches_date_filter(lo.get("CreationDatetime"), date_mode, target_date):
+                        continue
+                    lab_groups.setdefault(lg, lo)
+                for lg, lo_meta in lab_groups.items():
+                    seen_lab.add(lg)
+                    lab_tasks.append((item["pinfo"], lg, lo_meta))
+
+            def _fetch_lab(task: tuple[dict[str, Any], str, dict[str, Any]]) -> Optional[tuple[str, str]]:
+                pinfo_t, lg_t, lo_meta_t = task
+                try:
+                    details = _get_cached_or_fetch("LaboratoryModule/api/LabResult/GetLabResultPrintDetails", {"LabOrderGUID": lg_t, "LabInvestigationGUID": ""}, 45) or []
+                    valid = [d for d in details if isinstance(d, dict) and str(d.get("Value") or "").strip() != ""] if isinstance(details, list) else []
+                    if not valid:
+                        return None
+                    master_info = dict(lo_meta_t)
+                    try:
+                        m_res = _get_cached_or_fetch("LaboratoryModule/api/LabResult/GetLabResultPrintMaster", {"LabOrderGUID": lg_t}, 30)
+                        if isinstance(m_res, list) and m_res and isinstance(m_res[0], dict):
+                            master_info.update(m_res[0])
+                        elif isinstance(m_res, dict):
+                            master_info.update(m_res)
+                    except Exception:
+                        pass
+                    lbl = f"{hmis_extract_iso_date(lo_meta_t.get('CreationDatetime'))} — {valid[0].get('InvestigationName') or 'Lab Order'}"
+                    return (lbl, _hmis_build_lab_section(logo_uri, pinfo_t, lg_t, master_info, valid))
+                except Exception:
+                    return None
+
+            for res in pool.map(_fetch_lab, lab_tasks):
+                if res is not None:
+                    lab_sections.append(res)
+        _send_category("Lab_Orders", "Laboratory Reports", lab_sections)
+
+    _hmis_post_callback({
+        "event": "complete",
+        "sessionId": session_id,
+        "chatId": chat_id,
+        "statusMessageId": status_msg_id,
+        "patientName": pname,
+        "mrn": mrn,
+        "filesSent": files_sent,
+        "deliveryErrors": delivery_errors,
+        "counts": {
+            "medical_reports": len(med_sections),
+            "radiology": len(rad_sections),
+            "lab": len(lab_sections),
+            "invoice_inpatient": len(inv_ip_sections),
+            "invoice_er": len(inv_er_sections),
+        },
+    })
 
 
 def _hmis_process_job(job: dict[str, Any]) -> None:
@@ -9620,13 +10007,58 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 raw_eps = hmis_get_patient_episodes(compact_patients[0]["patientGuid"])
                 compact_eps = [_hmis_compact_episode(e) for e in raw_eps]
                 cb["episodes"] = compact_eps
-                if len(compact_eps) == 1:
+                if compact_eps:
+                    # Auto-preview the latest episode immediately (user can still tap "🔄 Episode")
                     inv_counts, date_range = hmis_scan_patient_inventory(
-                        compact_patients[0]["patientGuid"], compact_eps, "all", None
+                        compact_patients[0]["patientGuid"], compact_eps[:1], "all", None
                     )
+                    cb["selectedEpisodeIdx"] = 0
                     cb["inventoryCounts"] = inv_counts
                     cb["dateRange"] = date_range
             _hmis_post_callback(cb)
+            return
+
+        if action == "quick_fetch":
+            query = str(payload.get("query") or "").strip()
+            selected = set(payload.get("selectedTypes") or [])
+            invoice_mode = str(payload.get("invoiceMode") or "detailed_date").strip().lower()
+            if invoice_mode not in ("detailed_date", "summarized", "both"):
+                invoice_mode = "detailed_date"
+            matches = hmis_search_patients(query)
+            compact_patients = [_hmis_compact_patient(m) for m in matches[:15]]
+            if len(compact_patients) != 1:
+                _hmis_post_callback({
+                    "event": "search_results",
+                    "sessionId": session_id,
+                    "chatId": chat_id,
+                    "query": query,
+                    "patients": compact_patients,
+                })
+                return
+            patient = compact_patients[0]
+            raw_eps = hmis_get_patient_episodes(patient["patientGuid"])
+            compact_eps = [_hmis_compact_episode(e) for e in raw_eps]
+            if not compact_eps:
+                _hmis_post_callback({
+                    "event": "search_results",
+                    "sessionId": session_id,
+                    "chatId": chat_id,
+                    "query": query,
+                    "patients": compact_patients,
+                    "episodes": [],
+                })
+                return
+            _hmis_execute_fetch(
+                session_id=session_id,
+                chat_id=chat_id,
+                patient=patient,
+                episodes=compact_eps[:1],
+                selected=selected,
+                date_mode="all",
+                target_date=None,
+                invoice_mode=invoice_mode,
+                status_msg_id=payload.get("statusMessageId"),
+            )
             return
 
         if action == "episodes":
@@ -9665,9 +10097,6 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
 
         if action == "fetch":
             patient = payload.get("patient") or {}
-            pguid = str(patient.get("patientGuid") or "").strip()
-            pname = str(patient.get("name") or "Patient").strip()
-            mrn = str(patient.get("mrn") or "UnknownMRN").strip()
             episodes = payload.get("episodes") if isinstance(payload.get("episodes"), list) else []
             selected = set(payload.get("selectedTypes") or [])
             date_mode = str(payload.get("dateMode") or "all")
@@ -9675,245 +10104,18 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             invoice_mode = str(payload.get("invoiceMode") or "detailed_date").strip().lower()
             if invoice_mode not in ("detailed_date", "summarized", "both"):
                 invoice_mode = "detailed_date"
-            status_msg_id = payload.get("statusMessageId")
-            q_from, q_to = hmis_resolve_date_bounds(date_mode, target_date)
-            logo_uri = _hmis_fetch_logo_data_uri()
-            slug = hmis_sanitize_filename(f"{pname}_{mrn}", max_len=45)
-
-            def _emit_progress(msg: str) -> None:
-                if status_msg_id:
-                    _hmis_post_callback({
-                        "event": "progress",
-                        "sessionId": session_id,
-                        "chatId": chat_id,
-                        "statusMessageId": status_msg_id,
-                        "message": msg,
-                    })
-
-            _emit_progress(f"⏳ Fetching HMIS documents for {pname} (MRN: {mrn})...")
-
-            med_sections: list[tuple[str, str]] = []
-            rad_sections: list[tuple[str, str]] = []
-            lab_sections: list[tuple[str, str]] = []
-            inv_ip_sections: list[tuple[str, str]] = []
-            inv_er_sections: list[tuple[str, str]] = []
-
-            seen_med: set[str] = set()
-            seen_rad: set[str] = set()
-            seen_lab: set[str] = set()
-            seen_inv: set[str] = set()
-
-            for ep in episodes:
-                vid = str(ep.get("visitGuid") or ep.get("VisitGUID") or "").strip()
-                cid = str(ep.get("conditionGuid") or ep.get("ConditionGUID") or "").strip()
-                ep_type_low = str(ep.get("type") or ep.get("AdmissionTypeGUID") or "").lower()
-                ep_date = hmis_extract_iso_date(ep.get("date") or ep.get("CreatedAtDate"))
-
-                try:
-                    pinfo = _hmis_get_json(
-                        "MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy",
-                        params={"pid": pguid, "episodeGUID": vid},
-                        timeout=30,
-                    )
-                    if not isinstance(pinfo, dict):
-                        pinfo = dict(patient)
-                except Exception:
-                    pinfo = dict(patient)
-
-                if "medical_reports" in selected:
-                    try:
-                        sheets = _hmis_get_json(
-                            "MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets",
-                            params={"from": q_from, "to": q_to, "episode": vid, "conditionGUID": cid},
-                            timeout=45,
-                        ) or []
-                        if isinstance(sheets, list):
-                            med_sheets = sorted(
-                                [s for s in sheets if _hmis_is_medical_report_sheet(s)],
-                                key=lambda x: str(x.get("CreationDate") or ""),
-                            )
-                            for sh in med_sheets:
-                                sh_id = str(sh.get("ID") or "").strip()
-                                sh_dt = sh.get("CreationDate") or sh.get("DateOnly")
-                                if not sh_id or sh_id in seen_med or not hmis_matches_date_filter(sh_dt, date_mode, target_date):
-                                    continue
-                                seen_med.add(sh_id)
-                                try:
-                                    full_sh = _hmis_get_json(
-                                        "ClinicalSheets/api/JsonClinicalSheets/GetSheetByID",
-                                        params={"sheetid": sh_id},
-                                        timeout=30,
-                                    ) or {}
-                                    lbl = f"{hmis_extract_iso_date(sh_dt)} — {sh.get('Title') or 'Medical Report'}"
-                                    med_sections.append((lbl, _hmis_build_med_report_section(logo_uri, pinfo, sh, full_sh)))
-                                except Exception:
-                                    continue
-                    except Exception as exc:
-                        log(f"[HMIS Fetch] Med reports warn: {exc}", level="warning")
-
-                if "radiology" in selected or "lab" in selected:
-                    try:
-                        orders = _hmis_get_json(
-                            "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
-                            params={"patienId": pguid, "condition": cid, "episodeGUID": vid, "datefrom": q_from, "dateTo": q_to},
-                            timeout=60,
-                        ) or {}
-                    except Exception:
-                        orders = {}
-
-                    if "radiology" in selected and isinstance(orders, dict):
-                        rad_orders = sorted(
-                            [o for o in (orders.get("RadOrders") or []) if isinstance(o, dict)],
-                            key=lambda o: (str(o.get("CreationDatetime") or ""), int(o.get("SeqID") or 0)),
-                        )
-                        for ro in rad_orders:
-                            rid = str(ro.get("PatientMIOrderDetailGUID") or ro.get("SeqID") or "").strip()
-                            if (rid and rid in seen_rad) or not hmis_matches_date_filter(ro.get("CreationDatetime"), date_mode, target_date):
-                                continue
-                            raw_rep = (ro.get("ReportHTML") or "").strip() or (ro.get("Report") or "").strip()
-                            if not raw_rep:
-                                continue
-                            if rid:
-                                seen_rad.add(rid)
-                            inv_name, note = _hmis_split_investigation_label(ro.get("MIInvestigationName") or "")
-                            lbl = f"{hmis_extract_iso_date(ro.get('CreationDatetime'))} — {inv_name}"
-                            rad_sections.append((lbl, _hmis_build_rad_section(logo_uri, pinfo, ro, inv_name, note, _hmis_clean_rad_html(raw_rep))))
-
-                    if "lab" in selected and isinstance(orders, dict):
-                        lab_groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
-                        for lo in sorted([o for o in (orders.get("LabOrders") or []) if isinstance(o, dict)], key=lambda x: str(x.get("CreationDatetime") or "")):
-                            lg = str(lo.get("PatientLabOrderGUID") or "").strip()
-                            if not lg or lg in seen_lab or not hmis_matches_date_filter(lo.get("CreationDatetime"), date_mode, target_date):
-                                continue
-                            lab_groups.setdefault(lg, lo)
-                        for lg, lo_meta in lab_groups.items():
-                            seen_lab.add(lg)
-                            try:
-                                details = _hmis_get_json(
-                                    "LaboratoryModule/api/LabResult/GetLabResultPrintDetails",
-                                    params={"LabOrderGUID": lg, "LabInvestigationGUID": ""},
-                                    timeout=45,
-                                ) or []
-                                valid = [d for d in details if isinstance(d, dict) and str(d.get("Value") or "").strip() != ""] if isinstance(details, list) else []
-                                if not valid:
-                                    continue
-                                master_info = dict(lo_meta)
-                                try:
-                                    m_res = _hmis_get_json(
-                                        "LaboratoryModule/api/LabResult/GetLabResultPrintMaster",
-                                        params={"LabOrderGUID": lg},
-                                        timeout=30,
-                                    )
-                                    if isinstance(m_res, list) and m_res and isinstance(m_res[0], dict):
-                                        master_info.update(m_res[0])
-                                    elif isinstance(m_res, dict):
-                                        master_info.update(m_res)
-                                except Exception:
-                                    pass
-                                lbl = f"{hmis_extract_iso_date(lo_meta.get('CreationDatetime'))} — {valid[0].get('InvestigationName') or 'Lab Order'}"
-                                lab_sections.append((lbl, _hmis_build_lab_section(logo_uri, pinfo, lg, master_info, valid)))
-                            except Exception:
-                                continue
-
-                want_ip = "invoice_inpatient" in selected and "inpatient" in ep_type_low
-                want_er = "invoice_er" in selected and ("emergency" in ep_type_low or ep_type_low == "er")
-                if (want_ip or want_er) and vid and vid not in seen_inv:
-                    inv_kind = "inpatient" if want_ip else "er"
-                    try:
-                        inv_hdr = _hmis_get_json(
-                            "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
-                            params={"admissionGUID": vid},
-                            timeout=60,
-                        )
-                    except Exception:
-                        inv_hdr = None
-                    if isinstance(inv_hdr, dict) and (inv_hdr.get("PatientInvoiceGUID") or inv_hdr.get("InvoiceDetails")):
-                        all_lines = [ln for ln in (inv_hdr.get("InvoiceDetails") or []) if isinstance(ln, dict) and not ln.get("IsRemoved")]
-                        date_note = ""
-                        if date_mode != "all":
-                            day_lines = [ln for ln in all_lines if hmis_matches_date_filter(ln.get("LineDate") or ln.get("CreationDateTime"), date_mode, target_date)]
-                            hdr_match = (
-                                hmis_matches_date_filter(inv_hdr.get("DateFrom"), date_mode, target_date)
-                                or hmis_matches_date_filter(inv_hdr.get("CloseDate"), date_mode, target_date)
-                                or hmis_matches_date_filter(ep_date, date_mode, target_date)
-                            )
-                            if day_lines:
-                                render_lines = day_lines
-                                date_note = f"Filtered to {len(day_lines)} of {len(all_lines)} line items for selected date range."
-                            elif hdr_match:
-                                render_lines = all_lines
-                            else:
-                                continue
-                        else:
-                            render_lines = all_lines
-                        seen_inv.add(vid)
-                        inv_date = hmis_extract_iso_date(inv_hdr.get("DateFrom")) or ep_date
-                        inv_code_str = str(inv_hdr.get("PatientInvoiceCode") or vid[:8])
-                        target_list = inv_ip_sections if inv_kind == "inpatient" else inv_er_sections
-                        if invoice_mode == "summarized":
-                            lbl = f"{inv_date} — Summarized Invoice {inv_code_str}"
-                            sec_html = _hmis_build_invoice_summarized_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
-                            target_list.append((lbl, sec_html))
-                        elif invoice_mode == "both":
-                            lbl_sum = f"{inv_date} — Summarized Invoice {inv_code_str}"
-                            sec_sum = _hmis_build_invoice_summarized_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
-                            target_list.append((lbl_sum, sec_sum))
-                            lbl_det = f"{inv_date} — Detailed Date Invoice {inv_code_str}"
-                            sec_det = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
-                            target_list.append((lbl_det, sec_det))
-                        else:
-                            lbl = f"{inv_date} — Detailed Date Invoice {inv_code_str}"
-                            sec_html = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, inv_hdr, render_lines, date_note=date_note)
-                            target_list.append((lbl, sec_html))
-
-            categories = [
-                ("Medical_Reports", "Medical Reports", med_sections),
-                ("Radiology", "Radiology Reports", rad_sections),
-                ("Lab_Orders", "Laboratory Reports", lab_sections),
-                ("Inpatient_Invoice", "Inpatient Invoice", inv_ip_sections),
-                ("ER_Invoice", "ER Invoice", inv_er_sections),
-            ]
-            files_sent = 0
-            delivery_errors: list[str] = []
-            for file_prefix, cat_label, secs in categories:
-                if not secs:
-                    continue
-                _emit_progress(f"📤 Sending {cat_label} ({len(secs)} item(s)) for {pname}...")
-                fname = f"{file_prefix}_{slug}.html"
-                combined_html = hmis_combine_category_html(
-                    f"{cat_label} - {pname}", cat_label, pname, mrn, secs
-                )
-                ok, err_msg = _hmis_post_callback({
-                    "event": "document",
-                    "sessionId": session_id,
-                    "chatId": chat_id,
-                    "fileName": fname,
-                    "category": cat_label,
-                    "caption": f"{cat_label} ({len(secs)} item(s)) — {pname} ({mrn})",
-                    "htmlContent": combined_html,
-                })
-                if ok:
-                    files_sent += 1
-                else:
-                    delivery_errors.append(f"{cat_label}: {err_msg}")
-
-            _hmis_post_callback({
-                "event": "complete",
-                "sessionId": session_id,
-                "chatId": chat_id,
-                "statusMessageId": status_msg_id,
-                "patientName": pname,
-                "mrn": mrn,
-                "filesSent": files_sent,
-                "deliveryErrors": delivery_errors,
-                "counts": {
-                    "medical_reports": len(med_sections),
-                    "radiology": len(rad_sections),
-                    "lab": len(lab_sections),
-                    "invoice_inpatient": len(inv_ip_sections),
-                    "invoice_er": len(inv_er_sections),
-                },
-            })
+            _hmis_execute_fetch(
+                session_id=session_id,
+                chat_id=chat_id,
+                patient=patient,
+                episodes=episodes,
+                selected=selected,
+                date_mode=date_mode,
+                target_date=target_date,
+                invoice_mode=invoice_mode,
+                status_msg_id=payload.get("statusMessageId"),
+            )
+            return
     except Exception as exc:
         log(f"[HMIS Crawler] Job {action} failed: {exc}", level="error")
         _hmis_post_callback({
@@ -9926,7 +10128,7 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
 
 
 def _hmis_poll_queue_once() -> None:
-    global _hmis_last_queue_updated_at
+    global _hmis_last_queue_updated_at, _hmis_burst_until, _hmis_job_executor
     if not SUPABASE_KEY or not HMIS_USER or not HMIS_PASS:
         return
     try:
@@ -9960,13 +10162,20 @@ def _hmis_poll_queue_once() -> None:
         if not pending:
             return
 
+        # Extend adaptive burst window (1s poll for 90s while user is actively interacting)
+        _hmis_burst_until = time.time() + HMIS_CRAWLER_BURST_WINDOW_SEC
+
+        if _hmis_job_executor is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _hmis_job_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="hmis-job")
+
         for job in pending:
             jid = str(job["jobId"])
             _hmis_processed_job_ids.add(jid)
             log(f"[HMIS Crawler] Running job {jid} (action={job.get('action')})")
-            _hmis_process_job(job)
+            _hmis_job_executor.submit(_hmis_process_job, job)
 
-        # Prune processed jobs from Supabase queue
+        # Prune processed jobs from Supabase queue immediately so follow-up taps stay fast
         remaining = [j for j in jobs if isinstance(j, dict) and j.get("jobId") not in _hmis_processed_job_ids]
         if len(remaining) != len(jobs):
             session.post(
@@ -9981,10 +10190,13 @@ def _hmis_poll_queue_once() -> None:
 
 
 def _hmis_crawler_worker_loop() -> None:
-    log(f"[HMIS Crawler] Background queue worker started (poll every {HMIS_CRAWLER_POLL_SEC:.0f}s).")
+    log(
+        f"[HMIS Crawler] Background queue worker started "
+        f"(adaptive poll: {HMIS_CRAWLER_BURST_POLL_SEC:.1f}s active / {HMIS_CRAWLER_IDLE_POLL_SEC:.1f}s idle)."
+    )
     while True:
         _hmis_poll_queue_once()
-        time.sleep(max(2.0, HMIS_CRAWLER_POLL_SEC))
+        time.sleep(max(0.5, _hmis_get_poll_interval()))
 
 
 def _start_hmis_crawler_worker() -> None:

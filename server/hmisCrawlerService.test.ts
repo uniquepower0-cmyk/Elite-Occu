@@ -11,6 +11,7 @@ import {
   HMIS_PDF_CALLBACK_DATA,
   nextInvoiceMode,
   normalizeHmisDigits,
+  parseHmisCommandInput,
   parseHmisDateInput,
   pruneHmisJobs,
   totalInventoryCount,
@@ -31,6 +32,37 @@ describe('hmisCrawlerService helpers', () => {
     expect(parseHmisDateInput('21/12/2026')).toBe('2026-12-21');
     expect(parseHmisDateInput('٢١/١٢/٢٠٢٦')).toBe('2026-12-21');
     expect(parseHmisDateInput('not-a-date')).toBeNull();
+  });
+
+  it('parses one-shot /hmis shortcuts and invoice style overrides', () => {
+    expect(parseHmisCommandInput('31550')).toEqual({
+      query: '31550',
+      invoiceMode: 'detailed_date',
+    });
+    expect(parseHmisCommandInput('احمد محمد')).toEqual({
+      query: 'احمد محمد',
+      invoiceMode: 'detailed_date',
+    });
+    expect(parseHmisCommandInput('31550 inv')).toEqual({
+      query: '31550',
+      quickCategories: ['invoice_inpatient', 'invoice_er'],
+      invoiceMode: 'detailed_date',
+    });
+    expect(parseHmisCommandInput('31550 inv sum')).toEqual({
+      query: '31550',
+      quickCategories: ['invoice_inpatient', 'invoice_er'],
+      invoiceMode: 'summarized',
+    });
+    expect(parseHmisCommandInput('احمد علي lab')).toEqual({
+      query: 'احمد علي',
+      quickCategories: ['lab'],
+      invoiceMode: 'detailed_date',
+    });
+    expect(parseHmisCommandInput('31550 all')).toEqual({
+      query: '31550',
+      quickCategories: ['radiology', 'lab', 'medical_reports', 'invoice_inpatient', 'invoice_er'],
+      invoiceMode: 'detailed_date',
+    });
   });
 
   it('builds preview-first keyboards with counts and category defaults', () => {
