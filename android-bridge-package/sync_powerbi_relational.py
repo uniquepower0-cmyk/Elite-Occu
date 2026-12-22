@@ -8133,8 +8133,6 @@ HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
     "medicalreport",
     "ermedicalreport",
     "medicalreporthandover",
-    "dischargesummary",
-    "dischargecard",
 }
 _HMIS_ARABIC_INDIC_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
@@ -8605,10 +8603,18 @@ _HMIS_FIELD_LABELS: Final[dict[str, str]] = {
 }
 
 _HMIS_SUBTABLE_SPECS: Final[dict[str, tuple[str, list[tuple[str, list[str]]]]]] = {
+    "ProgressNotes": (
+        "Hospital Course / Progress Notes (تطور الحالة)",
+        [
+            ("Date (التاريخ)", ["Date", "CreationDate", "CreationDatetime"]),
+            ("Note / Event (التطور)", ["Result", "Notes", "Description", "Name"]),
+            ("By", ["By", "Physician", "EnglishFullName"]),
+        ],
+    ),
     "SignificantLabResults": (
         "Significant Lab Investigations (الفحوصات المعملية الهامة)",
         [
-            ("Test (الفحص)", ["TestName", "Name", "InvestigationName", "Test", "ComponentName"]),
+            ("Test (الفحص)", ["Lab", "TestName", "Name", "InvestigationName", "Test", "ComponentName"]),
             ("Result (النتيجه)", ["Result", "Value", "ResultString"]),
             ("Date (التاريخ)", ["Date", "CreationDate", "CreationDatetime", "OrderDate"]),
         ],
@@ -8616,7 +8622,7 @@ _HMIS_SUBTABLE_SPECS: Final[dict[str, tuple[str, list[tuple[str, list[str]]]]]] 
     "SignificantRadResults": (
         "Significant Rad Investigations (فحوصات الأشعة والتصوير الطبي الهامة)",
         [
-            ("Investigation (الفحص)", ["Investigation", "Name", "MIInvestigationName", "TestName"]),
+            ("Investigation (الفحص)", ["Investigation", "Rad", "Name", "MIInvestigationName", "TestName"]),
             ("Result (النتيجه)", ["Result", "Report", "ReportHTML", "Findings"]),
             ("Date (التاريخ)", ["Date", "CreationDate", "CreationDatetime"]),
         ],
@@ -8633,7 +8639,7 @@ _HMIS_SUBTABLE_SPECS: Final[dict[str, tuple[str, list[tuple[str, list[str]]]]]] 
         "Consultations (الاستشارات الطبية أثناء الاقامة في المستشفى)",
         [
             ("Specialty", ["Specialty", "Speciality", "Department", "ClinicName"]),
-            ("Physician", ["Physician", "Doctor", "PhysicianName", "EnglishFullName"]),
+            ("Physician", ["By", "Physician", "Doctor", "PhysicianName", "EnglishFullName"]),
             ("Findings / Notes", ["Findings", "Notes", "ConsultationNotes", "Result"]),
             ("Date", ["Date", "CreationDate", "CreationDatetime"]),
         ],
@@ -9280,9 +9286,9 @@ def _hmis_build_med_report_section(logo_uri: str, pinfo: dict[str, Any], sheet_m
     used_keys = set(skip_keys)
     sections_html: list[str] = []
 
-    # 1. Standard bilingual clinical text sections in exact HMIS order
+    # 1. Standard bilingual clinical text sections in exact HMIS order (skip subtable keys handled below)
     for key, label in _HMIS_FIELD_LABELS.items():
-        if key not in parsed:
+        if key not in parsed or key in _HMIS_SUBTABLE_SPECS:
             continue
         text = _hmis_format_sheet_value(parsed.get(key))
         if not text:
@@ -9751,11 +9757,12 @@ def _hmis_build_invoice_summarized_section(
 
 
 def _hmis_is_medical_report_sheet(sh: dict[str, Any]) -> bool:
+    """Matches strictly official Medical Report sheets (excludes DischargeSummary / DischargeCard / DischargeOrder)."""
     if not isinstance(sh, dict) or sh.get("IsRemoved"):
         return False
-    title_low = str(sh.get("Title") or "").lower()
-    title_compact = title_low.replace(" ", "")
-    return title_compact in HMIS_MEDICAL_REPORT_TITLES or "medicalreport" in title_compact or "discharge" in title_low
+    title_low = str(sh.get("Title") or "").lower().strip()
+    title_compact = re.sub(r"[\s_-]+", "", title_low)
+    return title_compact in HMIS_MEDICAL_REPORT_TITLES or "medicalreport" in title_compact
 
 
 def hmis_scan_patient_inventory(

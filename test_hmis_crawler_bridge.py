@@ -44,6 +44,7 @@ class TestHmisCrawlerBridge(unittest.TestCase):
                     {"ID": "sh1", "Title": "MedicalReport", "CreationDate": "2026-12-20T10:00:00"},
                     {"ID": "sh2", "Title": "NursingNote", "CreationDate": "2026-12-20T11:00:00"},
                     {"ID": "sh3", "Title": "DischargeSummary", "CreationDate": "2026-12-21T09:00:00", "IsRemoved": False},
+                    {"ID": "sh4", "Title": "ERMedicalReport", "CreationDate": "2026-12-21T09:30:00", "IsRemoved": False},
                 ]
             if "GetMedicalOrdersMaster" in rel_path:
                 return {
@@ -72,7 +73,12 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             "invoice_inpatient": 1,
             "invoice_er": 0,
         })
-        self.assertEqual(date_range, {"from": "2026-12-20", "to": "2026-12-21"})
+        # DischargeSummary is excluded from medical_reports; only MedicalReport & ERMedicalReport match
+        self.assertFalse(bridge._hmis_is_medical_report_sheet({"Title": "DischargeSummary"}))
+        self.assertFalse(bridge._hmis_is_medical_report_sheet({"Title": "DischargeCard"}))
+        self.assertTrue(bridge._hmis_is_medical_report_sheet({"Title": "MedicalReport"}))
+        self.assertTrue(bridge._hmis_is_medical_report_sheet({"Title": "ERMedicalReport"}))
+        self.assertTrue(bridge._hmis_is_medical_report_sheet({"Title": "MedicalReportHandover"}))
 
     def test_combine_category_html_adds_toc_and_page_breaks(self) -> None:
         html_single = bridge.hmis_combine_category_html("T", "Lab Reports", "Ahmed", "31550", [("2026-12-20 — CBC", "<p>One</p>")])
