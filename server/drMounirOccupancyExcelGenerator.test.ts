@@ -106,6 +106,9 @@ describe('drMounirOccupancyExcelGenerator', () => {
       // Excluded entries:
       ['OR 1', 'Excluded OR', 'Dr. OR', 'Cash', '22-12-2026 10:00'],
       ['Room 302 Companion', 'Excluded Companion', 'Dr. C', 'Cash', '22-12-2026 10:00'],
+      ['HomeCare 14', 'Excluded HomeCare Room', 'Other Ex. Physician', 'Cash', '22-12-2026 10:00'],
+      ['Room 305', 'Excluded HomeCare Contractor', 'Dr. HC', 'Home Care - Cash', '22-12-2026 10:00'],
+      ['رعاية منزلية 2', 'Excluded Arabic HomeCare', 'Dr. HC2', 'Cash', '22-12-2026 10:00'],
       ['Bed', 'Patient', 'Physician', 'Contractor', 'Date'],
     ]);
 

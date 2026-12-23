@@ -206,6 +206,19 @@ interface DrMounirPatientRow {
   group: DrMounirGroupInfo;
 }
 
+const HOMECARE_KEYWORDS = [
+  'homecare',
+  'home care',
+  'home_care',
+  'رعاية منزلية',
+  'رعايه منزليه',
+];
+
+function isHomeCareCase(room: string, contractor: string): boolean {
+  const combined = `${room} ${contractor}`.toLowerCase();
+  return HOMECARE_KEYWORDS.some((kw) => combined.includes(kw));
+}
+
 /**
  * Filters, sorts, and prepares patient rows from getOccupancyRows() output.
  */
@@ -234,6 +247,7 @@ export function prepareDrMounirRows(occupancyRows: any[][]): DrMounirPatientRow[
       if (isHeader) return false;
       if (isOperatingRoom(p.room)) return false;
       if (isCompanionBed(p.room)) return false;
+      if (isHomeCareCase(p.room, p.contractor)) return false;
       const rowAsString = `${p.room} ${p.name} ${p.physician} ${p.contractor} ${String(p.date || '')}`.toLowerCase();
       return !KEYWORDS_TO_EXCLUDE.some((kw) => rowAsString.includes(kw));
     })
