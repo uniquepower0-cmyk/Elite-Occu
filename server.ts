@@ -133,6 +133,7 @@ import {
 } from './historyManager.js';
 import { normalizeSpecialty } from './server/specialtyNormalizer.js';
 import { getResponsibleOfficer, formatDateForSheet, cleanContractorForDisplay } from './server/contractorOfficers.js';
+import { buildDrMounirOccupancyWorkbook } from './server/drMounirOccupancyExcelGenerator.js';
 import { cumulativeOccupancy } from './server/cumulativeOccupancy/service.js';
 import { isLastDayOfMonth } from './server/cumulativeOccupancy/calculator.js';
 import { computeFeedFreshness, dedupeProcedureCases, enrichOpdLiveWithScheduleCapacity } from './server/newFeedsLogic.js';
@@ -19925,6 +19926,28 @@ app.get('/api/reports/combined', async (req, res) => {
     res.send(buffer);
   } catch (error: any) {
     console.error('Combined Report Error:', error);
+    if (!res.headersSent) {
+      res.status(error?.statusCode || 500).json({ error: error.message });
+    }
+  }
+});
+
+app.get('/api/reports/dr-mounir-occupancy', async (req, res) => {
+  const reqDate = req.query.date ? String(req.query.date).trim() : null;
+  try {
+    const ds = await resolveOccupancyDataset(reqDate);
+    if (!ds.hospitalData || ds.hospitalData.length === 0) {
+      return res.status(400).json({ error: `No occupancy data available for date: ${reqDate || 'current'}.` });
+    }
+    const workbook = await buildDrMounirOccupancyWorkbook(getOccupancyRows(ds.hospitalData));
+    const dateLabel = ds.dateLabel || getCairoDateTime().dateStr;
+    const fileName = `Dr_Mounir_Occupancy_Sheet_${dateLabel}.xlsx`;
+    const buffer = Buffer.from(await workbook.xlsx.writeBuffer());
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(buffer);
+  } catch (error: any) {
+    console.error('Dr. Mounir Occupancy Report Error:', error);
     if (!res.headersSent) {
       res.status(error?.statusCode || 500).json({ error: error.message });
     }

@@ -507,6 +507,51 @@ class TestHmisCrawlerBridge(unittest.TestCase):
             self.assertFalse(bridge._hmis_sync_control_dirty.is_set())
             self.assertFalse(bridge._hmis_ec_control_dirty.is_set())
 
+    def test_hmis_callback_402_cooldown_skips_disabled_primary(self):
+        bridge._APP_NODE_HEALTH_CACHE.clear()
+        bridge._APP_NODE_DISABLED_UNTIL.clear()
+
+        called_urls: list[str] = []
+
+        def fake_post(url, data=None, headers=None, timeout=None):
+            called_urls.append(url)
+            if "elite-occu.vercel.app" in url:
+                return MagicMock(status_code=402, text="Payment required\nDEPLOYMENT_DISABLED")
+            return MagicMock(status_code=200, text="ok")
+
+        with (
+            patch.object(bridge, "SUPABASE_KEY", "test-secret"),
+            patch.object(
+                bridge,
+                "get_app_base_urls",
+                return_value=[
+                    "https://elite-occu.vercel.app",
+                    "https://elite-occu-mirror.vercel.app",
+                ],
+            ),
+        ):
+            # First call hits primary -> 402 -> fails over to mirror -> 200
+            ok1, err1 = bridge._hmis_post_callback({"type": "search_result"}, post_fn=fake_post)
+            self.assertTrue(ok1)
+            self.assertEqual(err1, "")
+            self.assertEqual(
+                called_urls,
+                [
+                    "https://elite-occu.vercel.app/api/internal/hmis-crawler-callback",
+                    "https://elite-occu-mirror.vercel.app/api/internal/hmis-crawler-callback",
+                ],
+            )
+
+            # Second call goes directly to healthy mirror (0 calls to 402-disabled primary)
+            called_urls.clear()
+            ok2, err2 = bridge._hmis_post_callback({"type": "preview_result"}, post_fn=fake_post)
+            self.assertTrue(ok2)
+            self.assertEqual(err2, "")
+            self.assertEqual(
+                called_urls,
+                ["https://elite-occu-mirror.vercel.app/api/internal/hmis-crawler-callback"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

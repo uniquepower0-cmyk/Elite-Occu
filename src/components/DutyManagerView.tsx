@@ -6,15 +6,18 @@ export interface DutyManagerViewProps {
   processing: string | null;
   onDownloadCombinedReport: () => void;
   onDownloadMedicalPlans: () => void;
+  onDownloadDrMounirOccupancy: () => void;
 }
 
 export function DutyManagerView({
   processing,
   onDownloadCombinedReport,
   onDownloadMedicalPlans,
+  onDownloadDrMounirOccupancy,
 }: DutyManagerViewProps) {
   const isDownloadingCombined = processing === 'Downloading Combined Sheet';
   const isDownloadingPlans = processing === 'Downloading Medical Plans';
+  const isDownloadingDrMounir = processing === 'Downloading Dr. Mounir Occupancy Sheet';
 
   return (
     <section>
@@ -36,6 +39,15 @@ export function DutyManagerView({
           onAction={onDownloadMedicalPlans}
           disabled={!!processing}
           isLoading={isDownloadingPlans}
+        />
+        <WorkflowCard
+          title="Dr. Mounir Occupancy sheet"
+          description="Formatted occupancy sheet (الاشغال) grouped by ICU units and floors for Dr. Mounir."
+          icon={<FileText />}
+          actionLabel={isDownloadingDrMounir ? 'Generating...' : 'Download sheet'}
+          onAction={onDownloadDrMounirOccupancy}
+          disabled={!!processing}
+          isLoading={isDownloadingDrMounir}
         />
       </div>
     </section>

@@ -2162,6 +2162,32 @@ export default function App() {
     }
   };
 
+  const downloadDrMounirOccupancyReport = async () => {
+    setProcessing('Downloading Dr. Mounir Occupancy Sheet');
+    try {
+      const res = await fetch('/api/reports/dr-mounir-occupancy');
+      if (!res.ok) {
+        const errorData = await res.json();
+        throw new Error(errorData.error || 'Failed to generate report');
+      }
+
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Dr_Mounir_Occupancy_Sheet_${getCairoDateString()}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err: any) {
+      console.error(err);
+      toast.error(`Download failed: ${err.message}`);
+    } finally {
+      setProcessing(null);
+    }
+  };
+
   const downloadRefinedCombinedReport = async () => {
     setProcessing('Downloading Refined Combined Sheet');
     try {
@@ -5846,6 +5872,7 @@ export default function App() {
                         processing={processing}
                         onDownloadCombinedReport={downloadCombinedReport}
                         onDownloadMedicalPlans={downloadMedicalPlansReport}
+                        onDownloadDrMounirOccupancy={downloadDrMounirOccupancyReport}
                       />
                     </React.Suspense>
                   </ErrorBoundary>

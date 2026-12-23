@@ -254,6 +254,8 @@ DEFAULT_APP_URL: Final[str] = "https://elite-occu.vercel.app"
 DEFAULT_MIRROR_APP_URL: Final[str] = "https://elite-occu-mirror.vercel.app"
 _APP_NODE_HEALTH_CACHE: dict[str, tuple[float, bool, str]] = {}
 _APP_NODE_HEALTH_TTL_SEC: Final[float] = 60.0
+_APP_NODE_DISABLED_UNTIL: dict[str, float] = {}
+_APP_NODE_DISABLED_COOLDOWN_SEC: Final[float] = 600.0
 
 
 def _is_static_gateway_url(url: str) -> bool:
@@ -302,6 +304,9 @@ def probe_app_node(base_url: str, get_fn: Optional[Any] = None, force: bool = Fa
     """Probes `{base_url}/api/ping` with 60s cache to verify node health & label ('primary' | 'mirror')."""
     base = base_url.strip().rstrip("/")
     now = time.time()
+    disabled_until = _APP_NODE_DISABLED_UNTIL.get(base, 0.0)
+    if not force and now < disabled_until:
+        return False, "disabled"
     cached = _APP_NODE_HEALTH_CACHE.get(base)
     if not force and cached and (now - cached[0]) < _APP_NODE_HEALTH_TTL_SEC:
         return cached[1], cached[2]
@@ -309,17 +314,48 @@ def probe_app_node(base_url: str, get_fn: Optional[Any] = None, force: bool = Fa
     fetcher = get_fn or requests.get
     try:
         res = fetcher(f"{base}/api/ping", timeout=3)
-        if getattr(res, "status_code", 0) == 200:
+        status = getattr(res, "status_code", 0)
+        if status == 200:
             body = res.json() if hasattr(res, "json") else {}
             if isinstance(body, dict) and body.get("ok") is True:
                 label = str(body.get("node") or "primary").strip() or "primary"
+                _APP_NODE_DISABLED_UNTIL.pop(base, None)
                 _APP_NODE_HEALTH_CACHE[base] = (now, True, label)
                 return True, label
+        elif status == 402 or "DEPLOYMENT_DISABLED" in str(getattr(res, "text", "")):
+            _APP_NODE_DISABLED_UNTIL[base] = now + _APP_NODE_DISABLED_COOLDOWN_SEC
+            _APP_NODE_HEALTH_CACHE[base] = (now, False, "disabled")
+            return False, "disabled"
     except Exception:
         pass
 
     _APP_NODE_HEALTH_CACHE[base] = (now, False, "unknown")
     return False, "unknown"
+
+
+def _order_app_base_urls_by_health(bases: list[str]) -> list[str]:
+    """Orders app base URLs so healthy/unprobed nodes are tried before recently unhealthy or 402-disabled nodes."""
+    now = time.time()
+    healthy: list[str] = []
+    unknown: list[str] = []
+    unhealthy: list[str] = []
+    disabled: list[str] = []
+    for raw in bases:
+        base = raw.strip().rstrip("/")
+        if not base:
+            continue
+        if now < _APP_NODE_DISABLED_UNTIL.get(base, 0.0):
+            disabled.append(base)
+            continue
+        cached = _APP_NODE_HEALTH_CACHE.get(base)
+        if cached and (now - cached[0]) < _APP_NODE_HEALTH_TTL_SEC:
+            if cached[1]:
+                healthy.append(base)
+            else:
+                unhealthy.append(base)
+        else:
+            unknown.append(base)
+    return healthy + unknown + unhealthy + disabled
 
 
 def get_vip_sync_events_urls() -> list[str]:
@@ -10040,16 +10076,30 @@ def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) 
 
     poster = post_fn or _hmis_get_callback_session().post
     last_err = "no app URLs"
-    for base in get_app_base_urls():
+    ordered_bases = _order_app_base_urls_by_health(get_app_base_urls())
+    for idx, base in enumerate(ordered_bases):
         url = f"{base}/api/internal/hmis-crawler-callback"
         try:
             res = poster(url, data=raw_bytes, headers=headers, timeout=45)
-            if 200 <= getattr(res, "status_code", 0) < 300:
+            status = getattr(res, "status_code", 0)
+            if 200 <= status < 300:
+                _APP_NODE_DISABLED_UNTIL.pop(base, None)
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), True, "hmis")
                 return True, ""
-            last_err = f"HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:120]}"
-            log(f"[HMIS Crawler] Callback {url} {last_err}", level="warning")
+            body_preview = str(getattr(res, "text", ""))[:120]
+            last_err = f"HTTP {status}: {body_preview}"
+            now = time.time()
+            if status == 402 or "DEPLOYMENT_DISABLED" in body_preview:
+                _APP_NODE_DISABLED_UNTIL[base] = now + _APP_NODE_DISABLED_COOLDOWN_SEC
+                _APP_NODE_HEALTH_CACHE[base] = (now, False, "disabled")
+                next_hint = f" Failing over to {ordered_bases[idx + 1]} (cooldown {int(_APP_NODE_DISABLED_COOLDOWN_SEC)}s)." if idx + 1 < len(ordered_bases) else ""
+                log(f"[HMIS Crawler] Callback {url} {last_err}.{next_hint}", level="warning")
+            else:
+                _APP_NODE_HEALTH_CACHE[base] = (now, False, "error")
+                log(f"[HMIS Crawler] Callback {url} {last_err}", level="warning")
         except Exception as exc:
             last_err = str(exc)[:120]
+            _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, "error")
             log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
     return False, last_err
 
