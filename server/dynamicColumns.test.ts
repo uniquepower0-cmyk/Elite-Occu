@@ -2,19 +2,28 @@ import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import ExcelJS from 'exceljs';
+import * as XLSX from 'xlsx';
 import { buildColumnIndexResolver, buildDeterministicUnknownMrn, formatMrnForSheet, formatRoomForSheet } from './columnResolver.js';
 import { getOccupancyRows, getOccupancyRowsUnfiltered } from './occupancyLogic.js';
 import { addRefinedDebtsSheet } from './excelGenerators.js';
 
-// Load test_occupancy.xlsx data via python exporter or json
+// Load test_occupancy.xlsx data via SheetJS (pure Node, handles PowerBI-exported xlsx cleanly)
 function loadTestOccupancyRows(): any[][] {
   const xlsxPath = path.resolve(process.cwd(), 'test_occupancy.xlsx');
   if (!fs.existsSync(xlsxPath)) {
     throw new Error('test_occupancy.xlsx not found in root');
   }
-  const cmd = `python3 -c "import openpyxl, json; wb=openpyxl.load_workbook('${xlsxPath}', data_only=True); s=wb.active; r=[[cell.isoformat() if hasattr(cell, 'isoformat') else ('' if cell is None else str(cell).strip()) for cell in row] for row in s.iter_rows(values_only=True)]; print(json.dumps(r))"`;
-  const output = require('child_process').execSync(cmd).toString();
-  return JSON.parse(output);
+  const wb = XLSX.readFile(xlsxPath, { cellDates: true });
+  const sheetName = wb.SheetNames[0];
+  if (!sheetName) return [];
+  const raw: any[][] = XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, defval: '' });
+  return raw.map((row) =>
+    row.map((cell) => {
+      if (cell instanceof Date) return cell.toISOString();
+      if (cell === null || cell === undefined) return '';
+      return String(cell).trim();
+    })
+  );
 }
 
 describe('Dynamic Column Detection on Occupancy Sheets', () => {
