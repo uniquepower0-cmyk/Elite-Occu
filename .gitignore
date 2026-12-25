@@ -8,14 +8,27 @@ coverage/
 .env*
 !.env.example
 service-account-key.json
-service-account-key.json
-service-account-key.json
 __pycache__/
 *.pyc
 .impeccable
 .vercel
 
 .venv/
+
+# Scratch dumps, patches, and one-off debug scripts
+*.orig
+*.patch
+bun.lock
+hist.json
+occ.json
+occ_full.json
+temp_data.json
+status.json
+patch_*.ts
+patch_*.py
+check_db.*
+test_db*
+dump_keys.py
 
 # Local Android bridge deployment bundle (contains .env secrets)
 android-bridge-package.zip
