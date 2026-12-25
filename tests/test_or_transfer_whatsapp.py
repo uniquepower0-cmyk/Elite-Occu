@@ -148,11 +148,19 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
         self.assertEqual(c1, [])
         self.assertIn("mrn:3003", sightings)
 
-        # Once OR row disappears and patient remains in 401 -> triggers once
-        c2, sightings = bridge.detect_or_to_room_transfers(
+        # Brief 1-min bounce-back to same room is suppressed (prevents HMIS pre-assignment noise)
+        c_brief, _ = bridge.detect_or_to_room_transfers(
             records=[make_rec("Sami Youssef", "401", "3003")],
             prev_sightings=sightings,
             now_ms=t0 + 60_000,
+        )
+        self.assertEqual(c_brief, [])
+
+        # Once OR row disappears after >= 10 min surgery and patient remains in 401 -> triggers once
+        c2, sightings = bridge.detect_or_to_room_transfers(
+            records=[make_rec("Sami Youssef", "401", "3003")],
+            prev_sightings=sightings,
+            now_ms=t0 + 15 * 60_000,
         )
         self.assertEqual(len(c2), 1)
         self.assertEqual(c2[0]["fromRoom"], "OR-3")
@@ -328,11 +336,20 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
                 )
                 self.assertEqual(len(dispatched), 1)
 
-                # Tick 5: Returned to Room 305 -> 1 dispatch (or_to_room)
+                # Tick 5: Returned to Room 305 (1st poll absent from OR -> waits for 2nd consecutive poll confirmation)
                 bridge.run_fast_or_transfer_watcher(
                     fetch_df_fn=lambda: make_df([["305", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
                     dispatch_fn=fake_dispatch,
                     now_ms=t0 + 720_000,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(dispatched), 1)
+
+                # Tick 6: Confirmed still in Room 305 (2nd consecutive poll) -> 1 dispatch (or_to_room)
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df([["305", "5001", "VIP Ahmed", "Dr. Khaled", "Bupa"]]),
+                    dispatch_fn=fake_dispatch,
+                    now_ms=t0 + 900_000,
                     state_file=state_path,
                 )
                 self.assertEqual(len(dispatched), 2)
@@ -487,6 +504,40 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
                 bridge._in_memory_or_watcher_sent_at.update(old_sent)
                 bridge._in_memory_vip_cases_text = old_vip
                 bridge._or_watcher_state_loaded = old_loaded
+
+    def test_fast_vip_watcher_rejects_old_admission_dates_hmis_discharged_and_homecare(self):
+        t0 = 1_766_656_800_000  # 2026-12-25 12:00 Cairo
+        vip_text = "فارس ابراهيم عبدالمنعم\nمحمد عبدالوهاب محمد\nجومانه اسلام عبدالفتاح\nمريض جديد اليوم"
+
+        old_rec = make_rec("فارس ابراهيم عبدالمنعم", "Bed 331", "280547")
+        old_rec.admission_date = "24-12-2026 10:06"
+
+        discharging_rec = make_rec("محمد عبدالوهاب محمد", "Bed 324", "280520")
+        discharging_rec.admission_date = "25-12-2026 08:43"
+
+        homecare_rec = make_rec("جومانه اسلام عبدالفتاح", "HomeCare 3", "75389")
+        homecare_rec.admission_date = "25-12-2026 09:00"
+
+        today_rec = make_rec("مريض جديد اليوم", "Bed 401", "280999")
+        today_rec.admission_date = "25-12-2026 11:55"
+
+        prev_inp = {
+            "mrn:1001": {"name": "Baseline Patient", "mrn": "1001", "room": "301", "seenAt": t0 - 180_000},
+        }
+        adms, discs = bridge.detect_fast_vip_admissions_and_discharges(
+            records=[old_rec, discharging_rec, homecare_rec, today_rec],
+            prev_inpatient_rooms=prev_inp,
+            prev_sightings={},
+            vip_cases_text=vip_text,
+            hmis_pending_cases=[
+                {"mrn": "280520", "name": "محمد عبدالوهاب محمد", "room": "Bed 324"},
+                {"mrn": "75389", "name": "جومانه اسلام عبدالفتاح", "room": "HomeCare 3"},
+            ],
+            now_ms=t0,
+            cairo_date_str="2026-12-25",
+        )
+        self.assertEqual([a["mrn"] for a in adms], ["280999"])
+        self.assertEqual([d["mrn"] for d in discs], ["280520"])
 
     def test_all_three_bridge_copies_are_in_sync(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

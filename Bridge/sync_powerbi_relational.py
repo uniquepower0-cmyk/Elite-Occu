@@ -546,8 +546,10 @@ def dispatch_vip_sync_events_to_vercel(
     return False
 
 
-# --- ROLLING 24-HOUR DEDUP & OR-TO-ROOM TRANSFER WHATSAPP DISPATCHER ---
-ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours
+# --- ROLLING DEDUP & OR-TO-ROOM TRANSFER WHATSAPP DISPATCHER ---
+ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours (OR transfers)
+ROLLING_VIP_DEDUP_TTL_MS: Final[int] = 7 * 24 * 60 * 60 * 1000  # 7 days (prevents 24h re-alerts for multi-day VIPs)
+SAME_ROOM_OR_MIN_DWELL_MS: Final[int] = 10 * 60 * 1000  # 10 minutes (suppresses brief same-room OR bounce-backs)
 OR_TRANSFER_WHATSAPP_ENABLED: Final[bool] = (
     os.getenv("OR_TRANSFER_WHATSAPP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 )
@@ -662,11 +664,13 @@ def detect_fast_vip_admissions_and_discharges(
     hmis_pending_cases: Optional[list[dict[str, str]]] = None,
     now_ms: Optional[int] = None,
     ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+    cairo_date_str: Optional[str] = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Detects VIP Admissions and VIP Discharges locally on 3-min watcher ticks.
 
     - Admissions: VIP patients newly present in an inpatient bed (not in prev_inpatient_rooms
-      and not returning from OR sightings). Only active once prev_inpatient_rooms is seeded.
+      and not returning from OR sightings). When admission_date is present, MUST match today
+      in Cairo time so old multi-day inpatients never fire false admission alerts.
     - Discharges (Power BI): VIP patients in prev_inpatient_rooms who disappeared from ALL
       current Power BI rows (including OR/Recovery), guarded by a >=60% snapshot sanity floor.
     - Discharges (HMIS Pending): VIP patients with HMIS AdmissionStatus == FinancialDischarge.
@@ -675,8 +679,30 @@ def detect_fast_vip_admissions_and_discharges(
         return [], []
 
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    today_cairo = str(cairo_date_str or "").strip()
+    if not today_cairo:
+        today_cairo = datetime.datetime.fromtimestamp(
+            cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+        ).strftime("%Y-%m-%d")
+
     prev_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
     or_map = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+
+    # Pre-collect HMIS pending discharges so a patient being discharged in this tick
+    # is never simultaneously emitted as a "New VIP Patient Admitted".
+    hmis_pending_keys: set[str] = set()
+    hmis_pending_names: list[str] = []
+    for hc in hmis_pending_cases or []:
+        if not isinstance(hc, dict):
+            continue
+        hn = str(hc.get("name") or "").strip()
+        hm = clean_mrn_str(str(hc.get("mrn") or ""))
+        if hm.startswith("UNKNOWN-"):
+            hm = ""
+        if hm:
+            hmis_pending_keys.add(f"mrn:{hm}")
+        if hn:
+            hmis_pending_names.append(hn)
 
     all_present_keys: set[str] = set()
     all_present_names: list[str] = []
@@ -721,6 +747,13 @@ def detect_fast_vip_admissions_and_discharges(
             name = str(getattr(rec, "name", "") or "").strip()
             if not is_local_vip_candidate(name, vip_cases_text):
                 continue
+            # Never emit admission for a patient already flagged as FinancialDischarge in HMIS
+            if p_key in hmis_pending_keys or any(is_name_match(name, hn) for hn in hmis_pending_names):
+                continue
+            # Guard: when admission_date is available, ONLY admit if admitted today (Cairo)
+            adm_date = str(getattr(rec, "admission_date", "") or "").strip()
+            if adm_date and not is_date_today_cairo(adm_date, today_cairo):
+                continue
             was_prev = (p_key in prev_map) or any(is_name_match(name, pn) for pn in prev_names)
             was_in_or = (p_key in or_map) or any(is_name_match(name, on) for on in or_names)
             if not was_prev and not was_in_or:
@@ -730,6 +763,7 @@ def detect_fast_vip_admissions_and_discharges(
                     "mrn": str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "").strip(),
                     "physician": str(getattr(rec, "physician", "") or "").strip(),
                     "contractor": str(getattr(rec, "contractor", "") or "").strip(),
+                    "date": adm_date,
                 })
 
         # 2. VIP Discharges from Power BI drop (guarded against partial/glitched exports)
@@ -793,7 +827,11 @@ def detect_fast_vip_admissions_and_discharges(
             if not h_contractor:
                 h_contractor = str(pv.get("contractor") or "").strip()
 
-        if h_room and (is_companion_bed(h_room) or is_procedure_or_temporary_room(h_room)):
+        if h_room and (
+            is_companion_bed(h_room)
+            or is_procedure_or_temporary_room(h_room)
+            or is_excluded_from_inpatient_census(h_room, "", h_contractor, "", h_name)
+        ):
             continue
 
         dk = _build_local_vip_dedup_key("disc", h_mrn, h_name)
@@ -897,17 +935,39 @@ def detect_or_to_room_transfers(
     prev_sightings: Any,
     now_ms: Optional[int] = None,
     ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+    prev_inpatient_rooms: Any = None,
+    min_missing_polls: int = 1,
+    min_same_room_dwell_ms: int = SAME_ROOM_OR_MIN_DWELL_MS,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Read-only side-channel detector for patients moving from OR/Recovery to an Ordinary Room or ICU.
 
+    Includes consecutive-poll confirmation (`min_missing_polls`) and a same-room bounce-back guard
+    (`min_same_room_dwell_ms`) so brief HMIS pre-assignment flickers never fire false return alerts.
     Does not mutate records, census, or cumulative_transfers.
     """
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    req_missing = max(1, int(min_missing_polls))
+    req_same_room_dwell = max(0, int(min_same_room_dwell_ms))
     sightings = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+    prev_inp_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
 
     current_or_keys: set[str] = set()
     current_or_names: list[str] = []
     current_inpatient_by_key: dict[str, Any] = {}
+
+    # First pass: collect current inpatient beds so we know when an OR sighting is simultaneous
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name or is_or_or_recovery_bed(bed) or is_companion_bed(bed):
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if p_key and p_key != "name:":
+            current_inpatient_by_key[p_key] = rec
 
     for rec in records or []:
         bed = clean_room_str(getattr(rec, "bed", "") or "")
@@ -932,22 +992,33 @@ def detect_or_to_room_transfers(
                 if isinstance(existing_entry, dict) and is_operating_room_bed(str(existing_entry.get("orRoom") or ""))
                 else bed
             )
+            prev_orig_room = ""
+            if isinstance(existing_entry, dict) and str(existing_entry.get("fromInpatientRoom") or "").strip():
+                prev_orig_room = str(existing_entry.get("fromInpatientRoom") or "").strip()
+            elif p_key in prev_inp_map:
+                prev_orig_room = clean_room_str(str(prev_inp_map[p_key].get("room") or ""))
+            elif p_key in current_inpatient_by_key:
+                prev_orig_room = clean_room_str(getattr(current_inpatient_by_key[p_key], "bed", "") or "")
+
+            has_sim_inp = p_key in current_inpatient_by_key
+            prev_first_seen = int(float(existing_entry.get("firstSeenAt", cur_ms))) if isinstance(existing_entry, dict) else cur_ms
+            prev_confirm = int(float(existing_entry.get("confirmCount", 0))) if isinstance(existing_entry, dict) else 0
+            prev_sim = bool(existing_entry.get("simultaneousInpatient", False)) if isinstance(existing_entry, dict) else has_sim_inp
+
             sightings[p_key] = {
                 "name": name,
                 "mrn": clean_m or str(getattr(rec, "mrn", "") or ""),
                 "orRoom": preserved_or_room or bed,
                 "seenAt": cur_ms,
+                "firstSeenAt": prev_first_seen,
+                "confirmCount": prev_confirm + 1,
+                "fromInpatientRoom": prev_orig_room,
+                "missingPolls": 0,
+                "simultaneousInpatient": (prev_sim and has_sim_inp) if isinstance(existing_entry, dict) else has_sim_inp,
                 "physician": str(getattr(rec, "physician", "") or "").strip(),
                 "contractor": str(getattr(rec, "contractor", "") or "").strip(),
             }
             continue
-
-        # Any non-OR/Recovery, non-companion room is a valid post-OR destination
-        # (Ordinary Rooms, ICU/SICU/CCU/PICU/NICU, Day Case, Room 323, ER, Well-Baby, etc.)
-        if is_companion_bed(bed):
-            continue
-
-        current_inpatient_by_key[p_key] = rec
 
     transfers: list[dict[str, Any]] = []
     keys_to_remove: list[str] = []
@@ -974,7 +1045,34 @@ def detect_or_to_room_transfers(
                     break
 
         if matched_rec is not None:
+            next_missing = int(float(s_info.get("missingPolls", 0))) + 1
+            if next_missing < req_missing:
+                updated_entry = dict(s_info)
+                updated_entry["missingPolls"] = next_missing
+                sightings[s_key] = updated_entry
+                continue
+
             dest_room = clean_room_str(getattr(matched_rec, "bed", "") or "")
+            from_inp_room = clean_room_str(str(s_info.get("fromInpatientRoom") or ""))
+            first_seen_at = int(float(s_info.get("firstSeenAt", s_info.get("seenAt", cur_ms))))
+            confirm_count = int(float(s_info.get("confirmCount", 1)))
+            dwell_ms = max(0, cur_ms - first_seen_at)
+
+            # Same-room bounce-back guard: suppress noisy return to exact original room
+            # if the OR sighting was brief (< req_same_room_dwell) and only seen once.
+            norm_from_inp = normalize_room(from_inp_room).lower() if from_inp_room else ""
+            norm_dest = normalize_room(dest_room).lower() if dest_room else ""
+            if (
+                norm_from_inp
+                and norm_dest
+                and norm_from_inp == norm_dest
+                and req_same_room_dwell > 0
+                and dwell_ms < req_same_room_dwell
+                and confirm_count < 2
+            ):
+                keys_to_remove.append(s_key)
+                continue
+
             transfers.append({
                 "name": str(getattr(matched_rec, "name", "") or s_name).strip(),
                 "mrn": str(getattr(matched_rec, "clean_mrn", "") or getattr(matched_rec, "mrn", "") or s_mrn).strip(),
@@ -1017,10 +1115,13 @@ def detect_room_to_or_transfers(
     prev_sightings: Any,
     now_ms: Optional[int] = None,
     ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+    require_confirm_for_simultaneous: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Read-only side-channel detector for patients moving FROM an inpatient room/ICU INTO OR/Recovery.
 
     Emits `direction='room_to_or'` candidates (the server sends WhatsApp only for VIP-marked cases).
+    When `require_confirm_for_simultaneous=True`, patients holding BOTH an active inpatient bed and
+    an OR bed in the same snapshot are deferred 1 poll so temporary HMIS pre-assignments don't alert.
     Does not mutate records, census, or cumulative_transfers.
     """
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -1028,6 +1129,23 @@ def detect_room_to_or_transfers(
     existing_or = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
     prev_or_keys = set(existing_or.keys())
     prev_or_names = [str(v.get("name") or "").strip() for v in existing_or.values() if str(v.get("name") or "").strip()]
+
+    # Pre-scan current inpatient beds so we know if an OR row is simultaneous with an inpatient bed
+    current_inpatient_keys: set[str] = set()
+    current_inpatient_names: list[str] = []
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name or is_or_or_recovery_bed(bed) or is_companion_bed(bed):
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if p_key and p_key != "name:":
+            current_inpatient_keys.add(p_key)
+        current_inpatient_names.append(name)
 
     transfers: list[dict[str, Any]] = []
     seen_emitted: set[str] = set()
@@ -1048,8 +1166,19 @@ def detect_room_to_or_transfers(
         if is_or_or_recovery_bed(bed):
             if p_key in seen_emitted:
                 continue
+            existing_sighting = existing_or.get(p_key)
+            has_sim_inp = (p_key in current_inpatient_keys) or any(is_name_match(name, cn) for cn in current_inpatient_names)
+            was_deferred_sim = bool(
+                isinstance(existing_sighting, dict)
+                and existing_sighting.get("simultaneousInpatient")
+                and int(float(existing_sighting.get("confirmCount", 1))) == 1
+            )
+
             already_in_or = (p_key in prev_or_keys) or any(is_name_match(name, on) for on in prev_or_names)
-            if already_in_or:
+            if already_in_or and not was_deferred_sim:
+                continue
+
+            if require_confirm_for_simultaneous and has_sim_inp and not was_deferred_sim:
                 continue
 
             prev_info = inpatient_map.get(p_key)
@@ -1062,20 +1191,24 @@ def detect_room_to_or_transfers(
                         prev_info = pv
                         break
 
+            from_room = ""
             if prev_info is not None:
                 from_room = clean_room_str(str(prev_info.get("room") or ""))
-                if from_room and not is_or_or_recovery_bed(from_room) and not is_companion_bed(from_room):
-                    seen_emitted.add(p_key)
-                    transfers.append({
-                        "name": name,
-                        "mrn": clean_m or str(getattr(rec, "mrn", "") or prev_info.get("mrn") or "").strip(),
-                        "fromRoom": from_room,
-                        "toRoom": bed,
-                        "roomType": "OR",
-                        "direction": "room_to_or",
-                        "physician": str(getattr(rec, "physician", "") or prev_info.get("physician") or "").strip(),
-                        "contractor": str(getattr(rec, "contractor", "") or prev_info.get("contractor") or "").strip(),
-                    })
+            elif isinstance(existing_sighting, dict):
+                from_room = clean_room_str(str(existing_sighting.get("fromInpatientRoom") or ""))
+
+            if from_room and not is_or_or_recovery_bed(from_room) and not is_companion_bed(from_room):
+                seen_emitted.add(p_key)
+                transfers.append({
+                    "name": name,
+                    "mrn": clean_m or str(getattr(rec, "mrn", "") or (prev_info.get("mrn") if prev_info else "") or "").strip(),
+                    "fromRoom": from_room,
+                    "toRoom": bed,
+                    "roomType": "OR",
+                    "direction": "room_to_or",
+                    "physician": str(getattr(rec, "physician", "") or (prev_info.get("physician") if prev_info else "") or "").strip(),
+                    "contractor": str(getattr(rec, "contractor", "") or (prev_info.get("contractor") if prev_info else "") or "").strip(),
+                })
             continue
 
         if is_companion_bed(bed):
@@ -1093,8 +1226,29 @@ def detect_room_to_or_transfers(
     return transfers, inpatient_map
 
 
+def _prune_watcher_sent_map(raw_map: Any, now_ms: int) -> dict[str, int]:
+    """Prunes local watcher dedup map using 7-day TTL for VIP alerts and 24-hour TTL for OR transfers."""
+    result: dict[str, int] = {}
+    if not isinstance(raw_map, dict):
+        return result
+    vip_cutoff = now_ms - ROLLING_VIP_DEDUP_TTL_MS
+    or_cutoff = now_ms - ROLLING_DEDUP_TTL_MS
+    for k, v in raw_map.items():
+        key = str(k or "").strip()
+        if not key:
+            continue
+        try:
+            ts = int(float(v))
+        except (TypeError, ValueError):
+            continue
+        cutoff = vip_cutoff if key.startswith(("vip_adm:", "vip_disc:")) else or_cutoff
+        if ts >= cutoff:
+            result[key] = ts
+    return result
+
+
 def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
-    """Hydrates local OR/inpatient sightings, cached VIP list, and 24h sent dedup map from disk (0 cloud calls)."""
+    """Hydrates local OR/inpatient sightings, cached VIP list, and rolling sent dedup map from disk (0 cloud calls)."""
     global _or_watcher_state_loaded, _in_memory_vip_cases_text
     if _or_watcher_state_loaded:
         return
@@ -1109,7 +1263,7 @@ def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
         now_ms = int(time.time() * 1000)
         _in_memory_or_sightings.update(_prune_or_sightings(raw.get("orSightings"), now_ms=now_ms))
         _in_memory_inpatient_rooms.update(_prune_or_sightings(raw.get("inpatientRooms"), now_ms=now_ms))
-        _in_memory_or_watcher_sent_at.update(prune_rolling_dedup_map(raw.get("sentAt"), now_ms=now_ms))
+        _in_memory_or_watcher_sent_at.update(_prune_watcher_sent_map(raw.get("sentAt"), now_ms=now_ms))
         if isinstance(raw.get("vipCasesText"), str) and raw.get("vipCasesText").strip() and not _in_memory_vip_cases_text:
             _in_memory_vip_cases_text = raw["vipCasesText"]
     except Exception as exc:
@@ -1117,7 +1271,7 @@ def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
 
 
 def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE) -> None:
-    """Persists compact local OR/inpatient sightings, cached VIP list, and 24h dedup map to disk (atomic write)."""
+    """Persists compact local OR/inpatient sightings, cached VIP list, and rolling dedup map to disk (atomic write)."""
     try:
         if not state_file:
             return
@@ -1125,7 +1279,7 @@ def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
         payload = {
             "orSightings": _prune_or_sightings(_in_memory_or_sightings, now_ms=now_ms),
             "inpatientRooms": _prune_or_sightings(_in_memory_inpatient_rooms, now_ms=now_ms),
-            "sentAt": prune_rolling_dedup_map(_in_memory_or_watcher_sent_at, now_ms=now_ms),
+            "sentAt": _prune_watcher_sent_map(_in_memory_or_watcher_sent_at, now_ms=now_ms),
             "vipCasesText": _in_memory_vip_cases_text,
             "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
@@ -1206,6 +1360,8 @@ def parse_lightweight_or_watcher_records(df: Any) -> list[Any]:
             clean_m = ""
         physician = _get(row, ["Treating Physician", "TreatingPhysicianName", "Physician", "Doctor", "Unnamed: 22", "Unnamed: 14"])
         contractor = _get(row, ["Contractor", "ContractorName", "Company", "Insurance", "Unnamed: 12", "Unnamed: 6"])
+        raw_adm_date = _get(row, ["Admission Date", "Adm Date", "Entry Date", "Date", "No filters applied", "Unnamed: 0"])
+        admission_date = clean_date(raw_adm_date) if raw_adm_date else ""
         records.append(SimpleNamespace(
             name=name,
             bed=bed,
@@ -1213,6 +1369,7 @@ def parse_lightweight_or_watcher_records(df: Any) -> list[Any]:
             clean_mrn=clean_m,
             physician=physician,
             contractor=contractor,
+            admission_date=admission_date or "",
         ))
     return records
 
@@ -1285,6 +1442,9 @@ def run_fast_or_transfer_watcher(
             records=records,
             prev_sightings=prev_or_snapshot,
             now_ms=cur_ms,
+            prev_inpatient_rooms=prev_inpatient_snapshot,
+            min_missing_polls=2,
+            min_same_room_dwell_ms=SAME_ROOM_OR_MIN_DWELL_MS,
         )
 
         # Bonus optimization: when local VIP list is cached, only dispatch Room->OR for VIP patients
@@ -1321,7 +1481,7 @@ def run_fast_or_transfer_watcher(
         _in_memory_inpatient_rooms.clear()
         _in_memory_inpatient_rooms.update(updated_inpatient)
 
-        pruned_sent = prune_rolling_dedup_map(_in_memory_or_watcher_sent_at, now_ms=cur_ms)
+        pruned_sent = _prune_watcher_sent_map(_in_memory_or_watcher_sent_at, now_ms=cur_ms)
         _in_memory_or_watcher_sent_at.clear()
         _in_memory_or_watcher_sent_at.update(pruned_sent)
 
@@ -2532,15 +2692,15 @@ def fetch_existing_supabase_state(
         or_transfer_notified_at: dict[str, int] = {}
         or_recent_sightings: dict[str, dict[str, Any]] = {}
     else:
-        # Preserve rolling 24h dedup maps across daily rollover (never wipe at midnight/11:59 PM)
+        # Preserve rolling 7-day VIP dedup maps & 24h OR dedup map across daily rollover
         vip_discharge_notified_at = prune_rolling_dedup_map(
-            meta.get("vipDischargeNotifiedAt"), meta.get("vipDischargeNotified"), now_ms=now_ms
+            meta.get("vipDischargeNotifiedAt"), meta.get("vipDischargeNotified"), now_ms=now_ms, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS
         )
         vip_admission_notified_at = prune_rolling_dedup_map(
-            meta.get("vipAdmissionNotifiedAt"), meta.get("vipAdmissionNotified"), now_ms=now_ms
+            meta.get("vipAdmissionNotifiedAt"), meta.get("vipAdmissionNotified"), now_ms=now_ms, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS
         )
         or_transfer_notified_at = prune_rolling_dedup_map(
-            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms
+            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=ROLLING_DEDUP_TTL_MS
         )
         or_recent_sightings = _prune_or_sightings(meta.get("orRecentSightings"), now_ms=now_ms)
     vip_discharge_notified = list(vip_discharge_notified_at.keys())
@@ -4428,6 +4588,43 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
             except Exception:
                 pass
 
+            # Union-merge latest VIP & OR dedup maps from Supabase right before upserting state/metadata
+            # so a full sync never clobbers keys written concurrently by the 3-min watcher or Vercel.
+            merged_vip_disc_at: dict[str, int] = {}
+            merged_vip_adm_at: dict[str, int] = {}
+            merged_or_tr_at: dict[str, int] = {}
+            if not existing.get("is_system_reset"):
+                now_ms_meta = int(time.time() * 1000)
+                merged_vip_disc_at = prune_rolling_dedup_map(
+                    existing.get("vip_discharge_notified_at"), existing.get("vip_discharge_notified"),
+                    now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS,
+                )
+                merged_vip_adm_at = prune_rolling_dedup_map(
+                    existing.get("vip_admission_notified_at"), existing.get("vip_admission_notified"),
+                    now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS,
+                )
+                merged_or_tr_at = prune_rolling_dedup_map(
+                    existing.get("or_transfer_notified_at"), None,
+                    now_ms=now_ms_meta, ttl_ms=ROLLING_DEDUP_TTL_MS,
+                )
+                try:
+                    fresh_meta_resp = session.get(
+                        f"{SUPABASE_REST_URL}?path=eq.state/metadata&select=data",
+                        timeout=8,
+                        verify=SUPABASE_SSL_VERIFY,
+                    )
+                    if fresh_meta_resp.status_code == 200 and fresh_meta_resp.json():
+                        fm = fresh_meta_resp.json()[0].get("data") or {}
+                        if isinstance(fm, dict):
+                            for k, v in prune_rolling_dedup_map(fm.get("vipDischargeNotifiedAt"), fm.get("vipDischargeNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
+                                merged_vip_disc_at[k] = max(merged_vip_disc_at.get(k, 0), v)
+                            for k, v in prune_rolling_dedup_map(fm.get("vipAdmissionNotifiedAt"), fm.get("vipAdmissionNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
+                                merged_vip_adm_at[k] = max(merged_vip_adm_at.get(k, 0), v)
+                            for k, v in prune_rolling_dedup_map(fm.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=ROLLING_DEDUP_TTL_MS).items():
+                                merged_or_tr_at[k] = max(merged_or_tr_at.get(k, 0), v)
+                except Exception as merge_meta_err:
+                    log(f"[Sync] Non-fatal metadata dedup union-merge warning: {merge_meta_err}", level="warning")
+
             granular_nodes = [
                 {"path": "state/occupancy", "data": {"current": legacy_occupancy_rows, "previous": previous_occupancy}, "updated_at": now_iso},
                 {"path": "state/debts", "data": {"items": cash_debts}, "updated_at": now_iso},
@@ -4449,11 +4646,11 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                         "lastActiveDate": cairo_date_str,
                         "manuallyDischargedNames": manual_names,
                         "restoredHmisOverrides": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else restored_hmis_overrides,
-                        "vipDischargeNotified": [] if existing.get("is_system_reset") else (existing.get("vip_discharge_notified") or []),
-                        "vipAdmissionNotified": [] if existing.get("is_system_reset") else (existing.get("vip_admission_notified") or []),
-                        "vipDischargeNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("vip_discharge_notified_at") or {}),
-                        "vipAdmissionNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("vip_admission_notified_at") or {}),
-                        "orTransferNotifiedAt": {} if existing.get("is_system_reset") else (existing.get("or_transfer_notified_at") or {}),
+                        "vipDischargeNotified": list(merged_vip_disc_at.keys()),
+                        "vipAdmissionNotified": list(merged_vip_adm_at.keys()),
+                        "vipDischargeNotifiedAt": merged_vip_disc_at,
+                        "vipAdmissionNotifiedAt": merged_vip_adm_at,
+                        "orTransferNotifiedAt": merged_or_tr_at,
                         "orRecentSightings": {} if existing.get("is_system_reset") else updated_or_sightings,
                         "orTransferAutomationPaused": bool(existing.get("or_transfer_automation_paused", False)),
                         "orToRoomTransfers": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else (existing.get("or_to_room_transfers") or []),

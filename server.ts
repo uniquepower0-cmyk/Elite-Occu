@@ -156,10 +156,12 @@ import {
   resolveDeploymentNodeLabel,
   isPrimaryNodeHealthy,
   pruneRollingDedupMap,
+  ROLLING_VIP_DEDUP_TTL_MS,
 } from './server/vipDischargeNotifier.js';
 import nodeCrypto from 'crypto';
 import {
   OR_TRANSFER_MONITOR_PATH,
+  ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
   notifyOrToRoomTransfers,
   isOrTransferWhatsappEnabled,
   buildOrTransferDedupKeys,
@@ -10734,6 +10736,66 @@ function getYesterdayCairoDateStr(): string {
   return `${yStr}-${mStr}-${dStr}`;
 }
 
+// ─── Atomic Postgres Lock Helpers for VIP & OR Transfer Deduplication ───
+// Uses INSERT-only unique `path` rows in `rtdb_nodes` (checking Postgres 23505)
+// so concurrent Vercel instances, 3-min bridge watcher, and full sync never race.
+async function claimAtomicRtdbLock(lockPath: string, nowMs: number, ttlMs: number): Promise<boolean> {
+  if (!supabaseAdmin || !lockPath) return true;
+  const nowIso = new Date(nowMs).toISOString();
+  const payload = { claimedAt: nowMs, expiresAt: nowMs + Math.max(60_000, ttlMs) };
+
+  const attemptInsert = async () =>
+    supabaseAdmin
+      .from('rtdb_nodes')
+      .insert({ path: lockPath, data: payload, updated_at: nowIso });
+
+  const { error } = await attemptInsert();
+  if (!error) return true;
+
+  // Unique constraint violation (23505) means a lock row already exists
+  const isDuplicate = error.code === '23505' || /duplicate key/i.test(String(error.message || ''));
+  if (!isDuplicate) {
+    console.warn(`[Atomic Lock] Insert error for ${lockPath}:`, error.message || error);
+    return false;
+  }
+
+  // Check if existing lock is expired; if still active, another caller owns it
+  try {
+    const { data: existing } = await supabaseAdmin
+      .from('rtdb_nodes')
+      .select('data, updated_at')
+      .eq('path', lockPath)
+      .maybeSingle();
+    const exp = Number((existing?.data as any)?.expiresAt || 0);
+    if (Number.isFinite(exp) && exp > nowMs) {
+      return false;
+    }
+    if (existing?.updated_at) {
+      await supabaseAdmin
+        .from('rtdb_nodes')
+        .delete()
+        .eq('path', lockPath)
+        .eq('updated_at', existing.updated_at);
+    } else {
+      await supabaseAdmin.from('rtdb_nodes').delete().eq('path', lockPath);
+    }
+    const retry = await attemptInsert();
+    return !retry.error;
+  } catch (err: any) {
+    console.warn(`[Atomic Lock] Conflict check error for ${lockPath}:`, err?.message || err);
+    return false;
+  }
+}
+
+async function releaseAtomicRtdbLock(lockPath: string): Promise<void> {
+  if (!supabaseAdmin || !lockPath) return;
+  try {
+    await supabaseAdmin.from('rtdb_nodes').delete().eq('path', lockPath);
+  } catch (err: any) {
+    console.warn(`[Atomic Lock] Non-fatal release error for ${lockPath}:`, err?.message || err);
+  }
+}
+
 // ─── App-Owned VIP WhatsApp Reconciliation, OPD 9:59 PM Auto-Purge & Procedures 11:59 PM Rollover ───
 
 function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissionNotified') {
@@ -10749,6 +10811,7 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
       vipAdmissionNotified = nextKeys;
     }
   };
+  const lockPathFor = (key: string) => `locks/vip_alert/${field}/${key}`;
 
   const claimKeyFn = async (key: string): Promise<boolean> => {
     if (!key) return false;
@@ -10764,6 +10827,12 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
       return true;
     }
     try {
+      // 1. Atomic insert-only lock prevents concurrent callers from racing
+      const lockWon = await claimAtomicRtdbLock(lockPathFor(key), nowMs, ROLLING_VIP_DEDUP_TTL_MS);
+      if (!lockWon) {
+        return false;
+      }
+
       const { data: metaRow } = await supabaseAdmin
         .from('rtdb_nodes')
         .select('data')
@@ -10786,6 +10855,7 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
         .select('updated_at');
       if (error) {
         console.warn(`[VIP Claim] Supabase upsert error for ${field}:`, error.message);
+        await releaseAtomicRtdbLock(lockPathFor(key));
         return false;
       }
       const dbTs = upData?.[0]?.updated_at ? String(upData[0].updated_at) : nowIso;
@@ -10796,6 +10866,7 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
       return true;
     } catch (err: any) {
       console.warn(`[VIP Claim] Exception claiming ${field}/${key}:`, err?.message || err);
+      await releaseAtomicRtdbLock(lockPathFor(key));
       return false;
     }
   };
@@ -10807,6 +10878,7 @@ function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissi
     delete localMap[key];
     setLocalState(localMap);
     if (!supabaseAdmin) return;
+    await releaseAtomicRtdbLock(lockPathFor(key));
     try {
       const { data: metaRow } = await supabaseAdmin
         .from('rtdb_nodes')
@@ -10891,12 +10963,14 @@ async function ensureOrTransferMonitorLoaded(force = false): Promise<Record<stri
 }
 
 function createSupabaseOrTransferClaimHooks() {
+  const lockPathFor = (key: string) => `locks/or_transfer/${key}`;
+
   const claimKeyFn = async (keys: string[]): Promise<boolean> => {
     const cleanKeys = (keys || []).map((k) => String(k || '').trim()).filter(Boolean);
     if (cleanKeys.length === 0) return false;
     const nowMs = Date.now();
     if (!supabaseAdmin) {
-      const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+      const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
       if (cleanKeys.some((k) => k in localMap)) {
         orTransferNotifiedAt = localMap;
         return false;
@@ -10905,9 +10979,23 @@ function createSupabaseOrTransferClaimHooks() {
       orTransferNotifiedAt = localMap;
       return true;
     }
+    const acquiredLocks: string[] = [];
     try {
+      // 1. Atomically claim lock rows for every dedup key (MRN + Name)
+      for (const k of cleanKeys) {
+        const lp = lockPathFor(k);
+        const won = await claimAtomicRtdbLock(lp, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
+        if (!won) {
+          for (const prevLp of acquiredLocks) {
+            await releaseAtomicRtdbLock(prevLp);
+          }
+          return false;
+        }
+        acquiredLocks.push(lp);
+      }
+
       const monitorData = await ensureOrTransferMonitorLoaded(true);
-      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
+      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
       if (cleanKeys.some((k) => k in existingMap)) {
         orTransferNotifiedAt = existingMap;
         return false;
@@ -10925,6 +11013,7 @@ function createSupabaseOrTransferClaimHooks() {
         .upsert({ path: OR_TRANSFER_MONITOR_PATH, data: updatedMonitor, updated_at: nowIso });
       if (error) {
         console.warn('[OR Transfer Claim] Supabase upsert error:', error.message);
+        for (const lp of acquiredLocks) await releaseAtomicRtdbLock(lp);
         return false;
       }
       orTransferNotifiedAt = nextMap;
@@ -10932,6 +11021,7 @@ function createSupabaseOrTransferClaimHooks() {
       return true;
     } catch (err: any) {
       console.warn(`[OR Transfer Claim] Exception claiming ${cleanKeys[0]}:`, err?.message || err);
+      for (const lp of acquiredLocks) await releaseAtomicRtdbLock(lp);
       return false;
     }
   };
@@ -10940,13 +11030,16 @@ function createSupabaseOrTransferClaimHooks() {
     const cleanKeys = (keys || []).map((k) => String(k || '').trim()).filter(Boolean);
     if (cleanKeys.length === 0) return;
     const nowMs = Date.now();
-    const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs);
+    const localMap = pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     for (const k of cleanKeys) delete localMap[k];
     orTransferNotifiedAt = localMap;
     if (!supabaseAdmin) return;
+    for (const k of cleanKeys) {
+      await releaseAtomicRtdbLock(lockPathFor(k));
+    }
     try {
       const monitorData = await ensureOrTransferMonitorLoaded(true);
-      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
+      const existingMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
       if (!cleanKeys.some((k) => k in existingMap)) return;
       for (const k of cleanKeys) delete existingMap[k];
       const nowIso = new Date().toISOString();
@@ -11207,6 +11300,8 @@ async function reconcileAndNotifyVipEvents(params: {
       isVipFn: isPatientVip,
       notifiedKeys: vipAdmissionNotified,
       paused: vipDischargeAutomationPaused,
+      cairoToday: getCairoDateTime().dateStr,
+      alreadyDischargedKeys: vipDischargeNotified,
       claimKeyFn: admHooks.claimKeyFn,
       releaseKeyFn: admHooks.releaseKeyFn,
     });
@@ -20185,6 +20280,8 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           isVipFn: isPatientVip,
           notifiedKeys: prevAdmNotified,
           paused,
+          cairoToday: getCairoDateTime().dateStr,
+          alreadyDischargedKeys: prevDiscNotified,
           claimKeyFn: admHooks.claimKeyFn,
           releaseKeyFn: admHooks.releaseKeyFn,
         })

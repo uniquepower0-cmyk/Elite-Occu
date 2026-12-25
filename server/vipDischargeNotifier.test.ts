@@ -353,24 +353,29 @@ describe('vipDischargeNotifier', () => {
   });
 });
 
-describe('Rolling 24-hour VIP deduplication across daily rollover', () => {
-  it('preserves keys notified within 24 hours and expires older entries', () => {
-    const now = Date.UTC(2026, 11, 14, 0, 5, 0); // 00:05 after rollover
-    const oneHourAgo = now - 60 * 60 * 1000; // 23:05 before rollover
+describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient / date guards', () => {
+  it('preserves keys notified within 7 days (including >24h multi-day stays) and expires entries older than 7 days', () => {
+    const now = Date.UTC(2026, 11, 25, 12, 0, 0);
+    const oneHourAgo = now - 60 * 60 * 1000;
     const twentyFiveHoursAgo = now - 25 * 60 * 60 * 1000;
+    const eightDaysAgo = now - 8 * 24 * 60 * 60 * 1000;
 
     const pruned = pruneRollingDedupMap(
       {
         'mrn:1001': oneHourAgo,
-        'mrn:9999': twentyFiveHoursAgo,
+        'mrn:280527': twentyFiveHoursAgo,
+        'mrn:9999': eightDaysAgo,
       },
       undefined,
       now,
       ROLLING_VIP_DEDUP_TTL_MS,
     );
 
-    expect(pruned).toEqual({ 'mrn:1001': oneHourAgo });
-    expect(getActiveDedupKeys(pruned, undefined, now)).toEqual(['mrn:1001']);
+    expect(pruned).toEqual({
+      'mrn:1001': oneHourAgo,
+      'mrn:280527': twentyFiveHoursAgo,
+    });
+    expect(getActiveDedupKeys(pruned, undefined, now)).toEqual(['mrn:1001', 'mrn:280527']);
   });
 
   it('migrates legacy string[] keys without timestamps so existing VIP alerts never resend', () => {
@@ -378,5 +383,48 @@ describe('Rolling 24-hour VIP deduplication across daily rollover', () => {
     const pruned = pruneRollingDedupMap(undefined, ['mrn:2002', 'name:vip patient'], now);
     expect(pruned['mrn:2002']).toBe(now);
     expect(pruned['name:vip patient']).toBe(now);
+  });
+
+  it('excludes HomeCare, Well Baby, Day Case, old multi-day admission dates, and already-discharged VIPs', async () => {
+    const sendFn = vi.fn().mockResolvedValue(undefined);
+    const isVipFn = () => true;
+
+    const admRes = await notifyPowerBiVipAdmissions({
+      admissions: [
+        { name: 'جومانه اسلام', room: 'HomeCare 3', mrn: '75389', date: '25-12-2026 09:00' },
+        { name: 'بنت سما احمد', room: 'Well Baby Bed 1', mrn: '280575', date: '25-12-2026 09:00' },
+        { name: 'مريض يوم واحد', room: 'Day Case 1', mrn: '90001', date: '25-12-2026 09:00' },
+        { name: 'فارس ابراهيم', room: 'Bed 331', mrn: '280547', date: '24-12-2026 10:06' }, // yesterday!
+        { name: 'محمد عبدالوهاب', room: 'Bed 324', mrn: '280520', date: '25-12-2026 08:43' }, // already discharged today!
+        { name: 'مريض جديد اليوم', room: 'Bed 401', mrn: '280999', date: '25-12-2026 14:10' }, // valid today!
+      ],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      cairoToday: '2026-12-25',
+      alreadyDischargedKeys: ['mrn:280520'],
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+      cairoTime: '2026-12-25 14:15',
+    });
+
+    expect(admRes.sentCount).toBe(1);
+    expect(admRes.notifiedKeys).toEqual(['mrn:280999']);
+    expect(sendFn).toHaveBeenCalledTimes(1);
+    expect(sendFn.mock.calls[0][0]).toContain('مريض جديد اليوم');
+
+    const discRes = await notifyPowerBiVipDischarges({
+      discharges: [
+        { name: 'جومانه اسلام', room: 'HomeCare 3', mrn: '75389', dischargeType: 'auto' },
+        { name: 'بنت سما احمد', room: 'Well Baby Bed 1', mrn: '280575', dischargeType: 'auto' },
+      ],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(discRes.sentCount).toBe(0);
+    expect(sendFn).toHaveBeenCalledTimes(1);
   });
 });

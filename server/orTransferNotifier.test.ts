@@ -325,7 +325,7 @@ describe('OR to Room Transfer Notifier', () => {
         { 'Unnamed: 1': '401', 'Unnamed: 2': '3003', 'Unnamed: 3': 'Sami Youssef' },
       ],
       c1.updatedSightings,
-      t0 + 60_000,
+      t0 + 15 * 60_000,
     );
     expect(c2.transfers).toHaveLength(2);
     expect(c2.transfers.find((t) => t.mrn === '1001')).toMatchObject({
@@ -342,7 +342,7 @@ describe('OR to Room Transfer Notifier', () => {
     const c3 = detectOrToRoomTransfersFromRows(
       [{ 'Unnamed: 1': 'ICU 4', 'Unnamed: 2': '2002', 'Unnamed: 3': 'Mona Hassan' }],
       c2.updatedSightings,
-      t0 + 120_000,
+      t0 + 20 * 60_000,
     );
     expect(c3.transfers).toHaveLength(1);
     expect(c3.transfers[0]).toMatchObject({
@@ -350,6 +350,31 @@ describe('OR to Room Transfer Notifier', () => {
       toRoom: 'ICU 4',
       roomType: 'ICU',
     });
+  });
+
+  it('suppresses brief simultaneous Room+OR pre-assignment flickers and requires 2-poll confirmation when minMissingPolls=2', () => {
+    const t0 = 1_765_670_000_000;
+    const prevRows = [
+      { 'Unnamed: 1': 'Bed 310', 'Unnamed: 2': '275802', 'Unnamed: 3': 'سوزان شكري صالح محمد' },
+    ];
+    // Poll 1: Patient holds BOTH Bed 310 and OR - 5 simultaneously (HMIS pre-assignment) -> deferred!
+    const simRows = [
+      { 'Unnamed: 1': 'Bed 310', 'Unnamed: 2': '275802', 'Unnamed: 3': 'سوزان شكري صالح محمد' },
+      { 'Unnamed: 1': 'OR - 5', 'Unnamed: 2': '275802', 'Unnamed: 3': 'سوزان شكري صالح محمد' },
+    ];
+    const r2oPoll1 = detectRoomToOrTransfersFromRows(simRows, {}, t0, undefined, prevRows);
+    expect(r2oPoll1).toHaveLength(0);
+    const orPoll1 = detectOrToRoomTransfersFromRows(simRows, {}, t0, undefined, prevRows, { minMissingPolls: 2 });
+    expect(orPoll1.transfers).toHaveLength(0);
+
+    // Poll 2 (3 min later): OR - 5 vanished, still in Bed 310 (same room, <10 min dwell, confirmCount=1) -> NO false return alert!
+    const backRows = [
+      { 'Unnamed: 1': 'Bed 310', 'Unnamed: 2': '275802', 'Unnamed: 3': 'سوزان شكري صالح محمد' },
+    ];
+    const orPoll2 = detectOrToRoomTransfersFromRows(backRows, orPoll1.updatedSightings, t0 + 3 * 60_000, undefined, simRows, { minMissingPolls: 2 });
+    expect(orPoll2.transfers).toHaveLength(0);
+    const orPoll3 = detectOrToRoomTransfersFromRows(backRows, orPoll2.updatedSightings, t0 + 6 * 60_000, undefined, backRows, { minMissingPolls: 2 });
+    expect(orPoll3.transfers).toHaveLength(0);
   });
 
   it('triggers for OR -> any non-OR room (SICU, Day Case, Room 323, ER) while skipping OR-to-OR and companions', () => {

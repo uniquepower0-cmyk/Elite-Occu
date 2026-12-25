@@ -14,11 +14,11 @@ import {
   formatCairoDischargeTime,
   normalizeContractorForVipAlert,
   resolveDeploymentNodeLabel,
-  ROLLING_VIP_DEDUP_TTL_MS,
 } from './vipDischargeNotifier.js';
 
 export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
-export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = ROLLING_VIP_DEDUP_TTL_MS; // 24 hours
+export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
 export type OrTransferDirection = 'or_to_room' | 'room_to_or';
@@ -55,6 +55,11 @@ export interface OrSightingEntry {
   mrn: string;
   orRoom: string;
   seenAt: number;
+  firstSeenAt?: number;
+  confirmCount?: number;
+  fromInpatientRoom?: string;
+  missingPolls?: number;
+  simultaneousInpatient?: boolean;
   physician?: string;
   contractor?: string;
 }
@@ -411,6 +416,11 @@ export function pruneOrSightings(
           mrn: String(v.mrn || '').trim(),
           orRoom: String(v.orRoom || 'OR').trim(),
           seenAt,
+          firstSeenAt: Number.isFinite(Number(v.firstSeenAt)) && Number(v.firstSeenAt) > 0 ? Number(v.firstSeenAt) : seenAt,
+          confirmCount: Number.isFinite(Number(v.confirmCount)) && Number(v.confirmCount) > 0 ? Number(v.confirmCount) : 1,
+          fromInpatientRoom: String(v.fromInpatientRoom || '').trim() || undefined,
+          missingPolls: Number.isFinite(Number(v.missingPolls)) && Number(v.missingPolls) >= 0 ? Number(v.missingPolls) : 0,
+          simultaneousInpatient: Boolean(v.simultaneousInpatient),
           physician: String(v.physician || '').trim(),
           contractor: String(v.contractor || '').trim(),
         };
@@ -491,6 +501,15 @@ function parseRawRowForOrDetection(row: any): ParsedRawRow | null {
   return { name, mrn: cleanMrn || mrn, cleanMrn, bed, physician, contractor };
 }
 
+export interface OrTransferDetectionOptions {
+  /** Require this many consecutive polls absent from OR before emitting `or_to_room` (default 1 for 30-min sync, 2 for 3-min watcher). */
+  minMissingPolls?: number;
+  /** Minimum dwell time (ms) in OR before emitting a return to the EXACT same pre-OR room (default 0 when fromInpatientRoom unknown, 10 min when bounce-back guard is active). */
+  minSameRoomDwellMs?: number;
+  /** Require 2 polls if patient simultaneously holds both an inpatient bed and an OR bed (default true). */
+  requireConfirmForSimultaneous?: boolean;
+}
+
 /**
  * Pure TypeScript port of the BI bridge's `detect_or_to_room_transfers`.
  * Scans ALL raw rows (before inpatient deduplication) so simultaneous OR + reserved room
@@ -502,11 +521,27 @@ export function detectOrToRoomTransfersFromRows(
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
   prevRows?: any[],
+  options?: OrTransferDetectionOptions,
 ): {
   transfers: OrTransferCandidate[];
   updatedSightings: Record<string, OrSightingEntry>;
 } {
+  const minMissingPolls = Math.max(1, options?.minMissingPolls ?? 1);
+  const minSameRoomDwellMs = Math.max(0, options?.minSameRoomDwellMs ?? DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS);
   const sightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
+
+  // Track previous inpatient rooms so we know each patient's pre-OR room for bounce-back protection
+  const prevInpatientRoomByKey = new Map<string, string>();
+  for (const rawPrev of prevRows || []) {
+    const rec = parseRawRowForOrDetection(rawPrev);
+    if (!rec) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+    if (!isOrOrRecoveryBed(rec.bed) && !isCompanionBed(rec.bed)) {
+      prevInpatientRoomByKey.set(pKey, rec.bed);
+    }
+  }
 
   // Seed OR/Recovery sightings from previous snapshot first so any transition
   // that occurred between syncs is still caught cleanly.
@@ -522,6 +557,11 @@ export function detectOrToRoomTransfersFromRows(
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: rec.bed,
         seenAt: nowMs,
+        firstSeenAt: nowMs,
+        confirmCount: 1,
+        fromInpatientRoom: prevInpatientRoomByKey.get(pKey),
+        missingPolls: 0,
+        simultaneousInpatient: prevInpatientRoomByKey.has(pKey),
         physician: rec.physician,
         contractor: rec.contractor,
       };
@@ -530,6 +570,17 @@ export function detectOrToRoomTransfersFromRows(
   const currentOrKeys = new Set<string>();
   const currentOrNormNames = new Set<string>();
   const currentInpatientByKey = new Map<string, ParsedRawRow>();
+
+  // First pass: collect current inpatient beds so we know if an OR row is simultaneous
+  for (const rawRow of rows || []) {
+    const rec = parseRawRowForOrDetection(rawRow);
+    if (!rec) continue;
+    if (isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (!pKey || pKey === 'name:') continue;
+    currentInpatientByKey.set(pKey, rec);
+  }
 
   for (const rawRow of rows || []) {
     const rec = parseRawRowForOrDetection(rawRow);
@@ -544,24 +595,25 @@ export function detectOrToRoomTransfersFromRows(
       const existing = sightings[pKey];
       const preservedOrRoom =
         existing && isOperatingRoom(existing.orRoom) ? existing.orRoom : rec.bed;
+      const fromRoom =
+        existing?.fromInpatientRoom ||
+        prevInpatientRoomByKey.get(pKey) ||
+        currentInpatientByKey.get(pKey)?.bed;
       sightings[pKey] = {
         name: rec.name,
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: preservedOrRoom || rec.bed,
         seenAt: nowMs,
+        firstSeenAt: existing?.firstSeenAt ?? nowMs,
+        confirmCount: (existing?.confirmCount ?? 0) + 1,
+        fromInpatientRoom: fromRoom,
+        missingPolls: 0,
+        simultaneousInpatient: existing ? (existing.simultaneousInpatient && currentInpatientByKey.has(pKey)) : currentInpatientByKey.has(pKey),
         physician: rec.physician,
         contractor: rec.contractor,
       };
       continue;
     }
-
-    // Any non-OR/Recovery, non-companion room is a valid post-OR destination
-    // (Ordinary Rooms, ICU/SICU/CCU/PICU/NICU, Day Case, Room 323, ER, Well-Baby, etc.)
-    if (isCompanionBed(rec.bed)) {
-      continue;
-    }
-
-    currentInpatientByKey.set(pKey, rec);
   }
 
   const transfers: OrTransferCandidate[] = [];
@@ -585,6 +637,29 @@ export function detectOrToRoomTransfersFromRows(
     }
 
     if (matched) {
+      const nextMissing = (sInfo.missingPolls ?? 0) + 1;
+      if (nextMissing < minMissingPolls) {
+        sightings[sKey] = { ...sInfo, missingPolls: nextMissing };
+        continue;
+      }
+
+      // Same-room bounce-back guard: if the patient never truly stayed in OR (only a brief
+      // simultaneous/single-poll OR sighting < minSameRoomDwellMs) and is back in their exact
+      // original room, suppress the noisy bounce-back instead of firing a false return alert.
+      const prevOrigRoom = normalizeRoomForKey(sInfo.fromInpatientRoom);
+      const destNormRoom = normalizeRoomForKey(matched.bed);
+      const dwellMs = Math.max(0, nowMs - (sInfo.firstSeenAt ?? sInfo.seenAt));
+      const isBriefSameRoomBounce =
+        Boolean(prevOrigRoom && destNormRoom && prevOrigRoom === destNormRoom) &&
+        minSameRoomDwellMs > 0 &&
+        dwellMs < minSameRoomDwellMs &&
+        (sInfo.confirmCount ?? 1) < 2;
+
+      if (isBriefSameRoomBounce) {
+        keysToRemove.push(sKey);
+        continue;
+      }
+
       transfers.push({
         name: matched.name || sInfo.name,
         mrn: matched.cleanMrn || matched.mrn || sCleanMrn,
@@ -615,7 +690,9 @@ export function detectRoomToOrTransfersFromRows(
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
   prevRows?: any[],
+  options?: OrTransferDetectionOptions,
 ): OrTransferCandidate[] {
+  const requireConfirmForSimultaneous = options?.requireConfirmForSimultaneous ?? true;
   const existingSightings = pruneOrSightings(prevSightings, nowMs, ttlMs);
   const prevOrKeys = new Set<string>(Object.keys(existingSightings));
   const prevOrNormNames = new Set<string>(
@@ -639,6 +716,17 @@ export function detectRoomToOrTransfersFromRows(
     prevInpatientByKey.set(pKey, rec);
   }
 
+  const currentInpatientKeys = new Set<string>();
+  const currentInpatientNormNames = new Set<string>();
+  for (const rawRow of rows || []) {
+    const rec = parseRawRowForOrDetection(rawRow);
+    if (!rec || isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    const normName = normalizeNameForOrKey(rec.name);
+    const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
+    if (pKey && pKey !== 'name:') currentInpatientKeys.add(pKey);
+    if (normName) currentInpatientNormNames.add(normName);
+  }
+
   const transfers: OrTransferCandidate[] = [];
   const seenKeys = new Set<string>();
 
@@ -649,8 +737,29 @@ export function detectRoomToOrTransfersFromRows(
     const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
     if (!pKey || pKey === 'name:' || seenKeys.has(pKey)) continue;
 
-    // Skip if already in OR/Recovery in the previous cycle
-    if (prevOrKeys.has(pKey) || (normName && prevOrNormNames.has(normName))) continue;
+    const existingSighting = existingSightings[pKey];
+    const hasSimultaneousInpatient =
+      currentInpatientKeys.has(pKey) || Boolean(normName && currentInpatientNormNames.has(normName));
+
+    // If patient was already seen in OR on a prior poll:
+    // - Normally skip (already emitted on first sighting)
+    // - Exception: if their first sighting was deferred because they still held an inpatient bed simultaneously
+    //   (`confirmCount === 1 && simultaneousInpatient`), confirm and emit now on poll 2!
+    const wasDeferredSimultaneous = Boolean(
+      existingSighting &&
+      existingSighting.simultaneousInpatient &&
+      (existingSighting.confirmCount ?? 1) === 1,
+    );
+
+    if (!wasDeferredSimultaneous && (prevOrKeys.has(pKey) || (normName && prevOrNormNames.has(normName)))) {
+      continue;
+    }
+
+    // Defer 1 poll when patient still has an active inpatient bed in the same snapshot
+    // (prevents false alerts from temporary HMIS OR pre-assignments).
+    if (requireConfirmForSimultaneous && hasSimultaneousInpatient && !wasDeferredSimultaneous) {
+      continue;
+    }
 
     let prevRec = prevInpatientByKey.get(pKey);
     if (!prevRec && normName) {
@@ -663,16 +772,17 @@ export function detectRoomToOrTransfersFromRows(
       }
     }
 
-    if (prevRec) {
+    const fromRoom = prevRec?.bed || existingSighting?.fromInpatientRoom || '';
+    if (fromRoom && !isOrOrRecoveryBed(fromRoom) && !isCompanionBed(fromRoom)) {
       seenKeys.add(pKey);
       transfers.push({
-        name: rec.name || prevRec.name,
-        mrn: rec.cleanMrn || rec.mrn || prevRec.cleanMrn || prevRec.mrn,
-        fromRoom: prevRec.bed,
+        name: rec.name || prevRec?.name || existingSighting?.name || '',
+        mrn: rec.cleanMrn || rec.mrn || prevRec?.cleanMrn || prevRec?.mrn || existingSighting?.mrn || '',
+        fromRoom,
         toRoom: rec.bed,
         direction: 'room_to_or',
-        physician: rec.physician || prevRec.physician || '',
-        contractor: rec.contractor || prevRec.contractor || '',
+        physician: rec.physician || prevRec?.physician || existingSighting?.physician || '',
+        contractor: rec.contractor || prevRec?.contractor || existingSighting?.contractor || '',
       });
     }
   }

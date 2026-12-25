@@ -20,6 +20,8 @@ export interface VipAdmissionCandidate {
   mrn?: string | null;
   physician?: string | null;
   contractor?: string | null;
+  date?: string | null;
+  admissionDate?: string | null;
 }
 
 export interface NotifyVipDischargesParams {
@@ -44,6 +46,8 @@ export interface NotifyVipAdmissionsParams {
   dryRun?: boolean;
   targetGroups?: string[];
   cairoTime?: string;
+  cairoToday?: string;
+  alreadyDischargedKeys?: string[];
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
   claimKeyFn?: (key: string) => Promise<boolean>;
   releaseKeyFn?: (key: string) => Promise<void>;
@@ -253,7 +257,66 @@ export function formatVipAdmissionMessage(params: {
   ].join('\n');
 }
 
-export const ROLLING_VIP_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const ROLLING_VIP_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (prevents 24h re-alerts for multi-day VIP stays)
+
+/**
+ * Returns true for non-inpatient / excluded beds that must never trigger VIP Admission or Discharge alerts
+ * (Companions, Dialysis Room 323, Home Care, Well Baby, Day Case).
+ */
+export function isExcludedFromVipAlertsRoom(room?: string | null): boolean {
+  const raw = String(room || '').trim();
+  if (!raw) return false;
+  if (isCompanionBed(raw)) return true;
+  if (raw.includes('323')) return true;
+  const low = raw.toLowerCase();
+  return (
+    low.includes('homecare') ||
+    low.includes('home care') ||
+    low.includes('رعاية منزلية') ||
+    low.includes('رعايه منزليه') ||
+    low.includes('wellbaby') ||
+    low.includes('well baby') ||
+    low.includes('well-baby') ||
+    low.includes('daycase') ||
+    low.includes('day case')
+  );
+}
+
+/**
+ * Checks whether a raw admission date string (YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, M/D/YY)
+ * matches the target Cairo date (`YYYY-MM-DD`).
+ */
+export function isAdmissionDateMatchingCairoDay(
+  rawDate: string | null | undefined,
+  cairoToday: string,
+): boolean {
+  const s = String(rawDate || '').trim();
+  const target = String(cairoToday || '').trim();
+  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(target)) return false;
+
+  // 1) ISO: YYYY-MM-DD[...]
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) {
+    const norm = `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+    return norm === target;
+  }
+
+  // 2) DD-MM-YYYY or DD/MM/YYYY or M/D/YY
+  const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/);
+  if (dmy) {
+    const first = parseInt(dmy[1], 10);
+    const second = parseInt(dmy[2], 10);
+    const yearRaw = parseInt(dmy[3], 10);
+    const fullYear = yearRaw < 100 ? 2000 + yearRaw : yearRaw;
+    const isUsShort = dmy[3].length === 2 && first <= 12;
+    const day = isUsShort ? second : first;
+    const month = isUsShort ? first : second;
+    const norm = `${fullYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    return norm === target;
+  }
+
+  return false;
+}
 
 /**
  * Merges a legacy string[] key list with a timestamp map (`Record<string, number>`)
@@ -413,8 +476,7 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
     const bed = String(p.bed || room).trim();
     if (!name) continue;
 
-    if (isCompanionBed(bed) || isCompanionBed(room)) continue;
-    if (room.includes('323')) continue;
+    if (isExcludedFromVipAlertsRoom(bed) || isExcludedFromVipAlertsRoom(room)) continue;
 
     if (!params.isVipFn(name)) continue;
 
@@ -526,6 +588,9 @@ export async function notifyPowerBiVipDischarges(
 export async function notifyPowerBiVipAdmissions(
   params: NotifyVipAdmissionsParams
 ): Promise<NotifyVipEventsResult> {
+  const dischargedSet = new Set<string>(
+    Array.isArray(params.alreadyDischargedKeys) ? params.alreadyDischargedKeys : [],
+  );
   return processVipAlertBatch({
     items: params.admissions || [],
     isVipFn: params.isVipFn,
@@ -539,7 +604,14 @@ export async function notifyPowerBiVipAdmissions(
     label: 'admission',
     shouldSkipItem: (p) => {
       const room = String(p.room || p.bed || '').trim();
-      return Boolean(room && isProcedureOrTemporaryRoom(room));
+      if (room && isProcedureOrTemporaryRoom(room)) return true;
+      const key = buildVipDischargeKey(p);
+      if (key && dischargedSet.has(key)) return true;
+      const rawDate = String(p.admissionDate || p.date || '').trim();
+      if (params.cairoToday && rawDate && !isAdmissionDateMatchingCairoDay(rawDate, params.cairoToday)) {
+        return true;
+      }
+      return false;
     },
     formatMessage: (p) =>
       formatVipAdmissionMessage({
