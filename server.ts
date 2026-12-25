@@ -21480,7 +21480,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const runners = Array.isArray(hs?.runners) ? hs.runners : [];
       const hasOnline = runners.some((r: any) => {
         const ts = Date.parse(r?.lastHeartbeatAt || '');
-        return Number.isFinite(ts) && Date.now() - ts < 3 * 60 * 1000;
+        return Number.isFinite(ts) && Date.now() - ts < 7 * 60 * 1000;
       });
       if (!hasOnline && runners.length > 0) {
         offlineHint = '\n⚠️ Note: The on-prem Android bridge heartbeat looks stale — your request is queued and will run when it reconnects.';
@@ -22696,9 +22696,10 @@ const handleSetupTelegramWebhook = async (req: express.Request, res: express.Res
     }
 
     const explicitUrl = String(req.query.url || req.body?.url || '').trim();
-    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    const webhookUrl = explicitUrl || (host ? `${proto}://${host}/api/telegram/webhook` : '');
+    const gatewayDefaultUrl = String(
+      process.env.TELEGRAM_GATEWAY_WEBHOOK_URL || 'https://elite-occu-gateway.pages.dev/api/telegram/webhook'
+    ).trim();
+    const webhookUrl = explicitUrl || gatewayDefaultUrl;
 
     if (!webhookUrl || !webhookUrl.startsWith('https://')) {
       return res.status(400).json({
