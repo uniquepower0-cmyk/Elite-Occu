@@ -409,7 +409,7 @@ describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient 
     });
 
     expect(admRes.sentCount).toBe(1);
-    expect(admRes.notifiedKeys).toEqual(['mrn:280999']);
+    expect(admRes.notifiedKeys).toEqual(['mrn:280999@2026-12-25']);
     expect(sendFn).toHaveBeenCalledTimes(1);
     expect(sendFn.mock.calls[0][0]).toContain('مريض جديد اليوم');
 
@@ -426,5 +426,62 @@ describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient 
     });
     expect(discRes.sentCount).toBe(0);
     expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows VIP readmission & re-discharge on a later date within 7 days while blocking same-stay duplicates', async () => {
+    const sendFn = vi.fn().mockResolvedValue(undefined);
+    const isVipFn = () => true;
+
+    // Stay 1: Admitted & discharged on 2026-12-25
+    const admDay1 = await notifyPowerBiVipAdmissions({
+      admissions: [{ name: 'فارس ابراهيم', room: 'Bed 331', mrn: '280547', date: '25-12-2026 09:00' }],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      cairoToday: '2026-12-25',
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(admDay1.sentCount).toBe(1);
+    expect(admDay1.notifiedKeys).toEqual(['mrn:280547@2026-12-25']);
+
+    const discDay1 = await notifyPowerBiVipDischarges({
+      discharges: [{ name: 'فارس ابراهيم', room: 'Bed 331', mrn: '280547', dischargeType: 'auto', dischargeDate: '25-12-2026 18:00' }],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      cairoToday: '2026-12-25',
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(discDay1.sentCount).toBe(1);
+    expect(discDay1.notifiedKeys).toEqual(['mrn:280547@2026-12-25']);
+
+    // Stay 2: Readmitted on 2026-12-27 (only 2 days later, within 7-day TTL) -> MUST alert!
+    const admDay3 = await notifyPowerBiVipAdmissions({
+      admissions: [{ name: 'فارس ابراهيم', room: 'Bed 402', mrn: '280547', date: '27-12-2026 11:00' }],
+      isVipFn,
+      notifiedKeys: admDay1.notifiedKeys,
+      paused: false,
+      cairoToday: '2026-12-27',
+      alreadyDischargedKeys: discDay1.notifiedKeys, // discharged 2 days ago, NOT today!
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(admDay3.sentCount).toBe(1);
+    expect(admDay3.notifiedKeys).toEqual(['mrn:280547@2026-12-25', 'mrn:280547@2026-12-27']);
+
+    // Discharged again on 2026-12-28 -> MUST alert!
+    const discDay4 = await notifyPowerBiVipDischarges({
+      discharges: [{ name: 'فارس ابراهيم', room: 'Bed 402', mrn: '280547', dischargeType: 'auto', dischargeDate: '28-12-2026 14:00' }],
+      isVipFn,
+      notifiedKeys: discDay1.notifiedKeys,
+      paused: false,
+      cairoToday: '2026-12-28',
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(discDay4.sentCount).toBe(1);
+    expect(discDay4.notifiedKeys).toEqual(['mrn:280547@2026-12-25', 'mrn:280547@2026-12-28']);
   });
 });

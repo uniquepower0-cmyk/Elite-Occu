@@ -539,6 +539,28 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
         self.assertEqual([a["mrn"] for a in adms], ["280999"])
         self.assertEqual([d["mrn"] for d in discs], ["280520"])
 
+    def test_vip_date_scoped_local_keys_and_6h_or_cooldown(self):
+        # VIP keys are date-scoped so a readmission on a later day gets a fresh key
+        k_day1 = bridge._build_local_vip_dedup_key("adm", "280547", "فارس ابراهيم", "25-12-2026 09:00")
+        k_day3 = bridge._build_local_vip_dedup_key("adm", "280547", "فارس ابراهيم", "27-12-2026 11:00")
+        self.assertEqual(k_day1, "vip_adm:mrn:280547@2026-12-25")
+        self.assertEqual(k_day3, "vip_adm:mrn:280547@2026-12-27")
+        self.assertNotEqual(k_day1, k_day3)
+
+        # _prune_watcher_sent_map keeps VIP keys for 7 days and expires OR keys after 6 hours
+        t0 = 1_766_656_800_000
+        raw = {
+            k_day1: t0 - (2 * 24 * 60 * 60 * 1000),          # 2 days old VIP -> KEPT
+            "vip_adm:mrn:old@2026-12-10": t0 - (8 * 24 * 60 * 60 * 1000),  # 8 days old VIP -> EXPIRED
+            "mrn:275802->room:310": t0 - (2 * 60 * 60 * 1000),             # 2h old OR -> KEPT
+            "to_or:mrn:275802->or:or - 5": t0 - (7 * 60 * 60 * 1000),      # 7h old OR -> EXPIRED (allows next-day OR)
+        }
+        pruned = bridge._prune_watcher_sent_map(raw, now_ms=t0)
+        self.assertIn(k_day1, pruned)
+        self.assertNotIn("vip_adm:mrn:old@2026-12-10", pruned)
+        self.assertIn("mrn:275802->room:310", pruned)
+        self.assertNotIn("to_or:mrn:275802->or:or - 5", pruned)
+
     def test_all_three_bridge_copies_are_in_sync(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         main_script = os.path.join(root, "sync_powerbi_relational.py")

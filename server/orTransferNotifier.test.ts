@@ -16,8 +16,10 @@ import {
   mergeOrToRoomTransferLogs,
   normalizeOrTransferSource,
   notifyOrToRoomTransfers,
+  ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
   shouldNodeRunBackgroundOrTransferAutomation,
 } from './orTransferNotifier.js';
+import { pruneRollingDedupMap } from './vipDischargeNotifier.js';
 import { generateFormattedOrToRoomExcel } from './excelGenerators.js';
 
 describe('OR to Room Transfer Notifier', () => {
@@ -529,5 +531,22 @@ describe('OR to Room Transfer Notifier', () => {
     expect(emptyActive).not.toBe(emptyPaused);
     expect(emptyActive).not.toBe(oneActive);
     expect(oneActive).not.toBe(twoActive);
+  });
+
+  it('uses a 6-hour OR transfer cooldown so next-day surgeries (same OR & room) alert while same-surgery retries stay deduped', () => {
+    expect(ROLLING_OR_TRANSFER_DEDUP_TTL_MS).toBe(6 * 60 * 60 * 1000);
+    const day1At4pm = Date.UTC(2026, 11, 25, 14, 0, 0); // 16:00 Cairo
+    const twoHoursLater = day1At4pm + 2 * 60 * 60 * 1000;
+    const nextMorning10am = day1At4pm + 18 * 60 * 60 * 1000; // 10:00 Cairo next day (<24h, >6h)
+
+    const initialMap = {
+      'to_or:mrn:275802->or:or - 5': day1At4pm,
+      'mrn:275802->room:310': day1At4pm,
+    };
+
+    // 2 hours later: still deduplicated
+    expect(Object.keys(pruneRollingDedupMap(initialMap, undefined, twoHoursLater, ROLLING_OR_TRANSFER_DEDUP_TTL_MS))).toHaveLength(2);
+    // 18 hours later (next morning): expired so tomorrow's OR trip fires cleanly!
+    expect(Object.keys(pruneRollingDedupMap(initialMap, undefined, nextMorning10am, ROLLING_OR_TRANSFER_DEDUP_TTL_MS))).toHaveLength(0);
   });
 });

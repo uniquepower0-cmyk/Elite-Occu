@@ -17,7 +17,7 @@ import {
 } from './vipDischargeNotifier.js';
 
 export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
-export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (dedups retries/midnight, allows next-day OR trips)
 export const DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';

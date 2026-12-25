@@ -547,8 +547,9 @@ def dispatch_vip_sync_events_to_vercel(
 
 
 # --- ROLLING DEDUP & OR-TO-ROOM TRANSFER WHATSAPP DISPATCHER ---
-ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours (OR transfers)
-ROLLING_VIP_DEDUP_TTL_MS: Final[int] = 7 * 24 * 60 * 60 * 1000  # 7 days (prevents 24h re-alerts for multi-day VIPs)
+ROLLING_DEDUP_TTL_MS: Final[int] = 24 * 60 * 60 * 1000  # 24 hours (OR sightings & inpatient room baselines)
+OR_TRANSFER_DEDUP_TTL_MS: Final[int] = 6 * 60 * 60 * 1000  # 6 hours (dedups retries/midnight, allows next-day OR trips)
+ROLLING_VIP_DEDUP_TTL_MS: Final[int] = 7 * 24 * 60 * 60 * 1000  # 7 days (stay-scoped VIP admission/discharge dedup)
 SAME_ROOM_OR_MIN_DWELL_MS: Final[int] = 10 * 60 * 1000  # 10 minutes (suppresses brief same-room OR bounce-backs)
 OR_TRANSFER_WHATSAPP_ENABLED: Final[bool] = (
     os.getenv("OR_TRANSFER_WHATSAPP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -645,7 +646,25 @@ def is_local_vip_candidate(patient_name: str, vip_text: str = "") -> bool:
     return False
 
 
-def _build_local_vip_dedup_key(kind: str, mrn: str, name: str) -> str:
+def _extract_iso_date_part(raw_date: Any) -> str:
+    s = str(raw_date or "").strip()
+    if not s:
+        return ""
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_iso:
+        return f"{m_iso.group(1)}-{m_iso.group(2).zfill(2)}-{m_iso.group(3).zfill(2)}"
+    m_dmy = re.match(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", s)
+    if m_dmy:
+        first, second, yr = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        full_yr = 2000 + yr if yr < 100 else yr
+        is_us_short = len(m_dmy.group(3)) == 2 and first <= 12
+        day = second if is_us_short else first
+        month = first if is_us_short else second
+        return f"{full_yr}-{str(month).zfill(2)}-{str(day).zfill(2)}"
+    return ""
+
+
+def _build_local_vip_dedup_key(kind: str, mrn: str, name: str, date_str: str = "") -> str:
     clean_m = clean_mrn_str(str(mrn or ""))
     if clean_m.startswith("UNKNOWN-"):
         clean_m = ""
@@ -653,7 +672,9 @@ def _build_local_vip_dedup_key(kind: str, mrn: str, name: str) -> str:
     ident = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
     if not ident or ident == "name:":
         return ""
-    return f"vip_{kind}:{ident}"
+    iso_d = _extract_iso_date_part(date_str)
+    suffix = f"@{iso_d}" if iso_d else ""
+    return f"vip_{kind}:{ident}{suffix}"
 
 
 def detect_fast_vip_admissions_and_discharges(
@@ -1227,12 +1248,12 @@ def detect_room_to_or_transfers(
 
 
 def _prune_watcher_sent_map(raw_map: Any, now_ms: int) -> dict[str, int]:
-    """Prunes local watcher dedup map using 7-day TTL for VIP alerts and 24-hour TTL for OR transfers."""
+    """Prunes local watcher dedup map using 7-day TTL for VIP stay alerts and 6-hour TTL for OR transfers."""
     result: dict[str, int] = {}
     if not isinstance(raw_map, dict):
         return result
     vip_cutoff = now_ms - ROLLING_VIP_DEDUP_TTL_MS
-    or_cutoff = now_ms - ROLLING_DEDUP_TTL_MS
+    or_cutoff = now_ms - OR_TRANSFER_DEDUP_TTL_MS
     for k, v in raw_map.items():
         key = str(k or "").strip()
         if not key:
@@ -1502,15 +1523,19 @@ def run_fast_or_transfer_watcher(
                     if dk:
                         _in_memory_or_watcher_sent_at[dk] = cur_ms
 
+        today_cairo_watcher = datetime.datetime.fromtimestamp(
+            cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+        ).strftime("%Y-%m-%d")
+
         fresh_vip_adm = [
             a for a in vip_admissions
-            if _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
-            and _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or "")) not in _in_memory_or_watcher_sent_at
+            if _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("date") or today_cairo_watcher))
+            and _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("date") or today_cairo_watcher)) not in _in_memory_or_watcher_sent_at
         ]
         fresh_vip_disc = [
             d for d in vip_discharges
-            if _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
-            and _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or "")) not in _in_memory_or_watcher_sent_at
+            if _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
+            and _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher)) not in _in_memory_or_watcher_sent_at
         ]
 
         if fresh_vip_adm or fresh_vip_disc:
@@ -1522,11 +1547,11 @@ def run_fast_or_transfer_watcher(
             vip_ok = vip_sender(discharges=fresh_vip_disc, admissions=fresh_vip_adm)
             if vip_ok:
                 for a in fresh_vip_adm:
-                    dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
+                    dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("date") or today_cairo_watcher))
                     if dk:
                         _in_memory_or_watcher_sent_at[dk] = cur_ms
                 for d in fresh_vip_disc:
-                    dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+                    dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
                     if dk:
                         _in_memory_or_watcher_sent_at[dk] = cur_ms
 
@@ -2700,7 +2725,7 @@ def fetch_existing_supabase_state(
             meta.get("vipAdmissionNotifiedAt"), meta.get("vipAdmissionNotified"), now_ms=now_ms, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS
         )
         or_transfer_notified_at = prune_rolling_dedup_map(
-            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=ROLLING_DEDUP_TTL_MS
+            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS
         )
         or_recent_sightings = _prune_or_sightings(meta.get("orRecentSightings"), now_ms=now_ms)
     vip_discharge_notified = list(vip_discharge_notified_at.keys())
@@ -4605,7 +4630,7 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                 )
                 merged_or_tr_at = prune_rolling_dedup_map(
                     existing.get("or_transfer_notified_at"), None,
-                    now_ms=now_ms_meta, ttl_ms=ROLLING_DEDUP_TTL_MS,
+                    now_ms=now_ms_meta, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS,
                 )
                 try:
                     fresh_meta_resp = session.get(
@@ -4620,7 +4645,7 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                                 merged_vip_disc_at[k] = max(merged_vip_disc_at.get(k, 0), v)
                             for k, v in prune_rolling_dedup_map(fm.get("vipAdmissionNotifiedAt"), fm.get("vipAdmissionNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
                                 merged_vip_adm_at[k] = max(merged_vip_adm_at.get(k, 0), v)
-                            for k, v in prune_rolling_dedup_map(fm.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=ROLLING_DEDUP_TTL_MS).items():
+                            for k, v in prune_rolling_dedup_map(fm.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS).items():
                                 merged_or_tr_at[k] = max(merged_or_tr_at.get(k, 0), v)
                 except Exception as merge_meta_err:
                     log(f"[Sync] Non-fatal metadata dedup union-merge warning: {merge_meta_err}", level="warning")
@@ -4722,11 +4747,11 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                     )
                     if vip_ok:
                         for a in powerbi_vip_admission_candidates:
-                            dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""))
+                            dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("date") or cairo_date_str))
                             if dk:
                                 _in_memory_or_watcher_sent_at[dk] = now_ms_vip
                         for d in powerbi_vip_discharge_candidates:
-                            dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+                            dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or cairo_date_str))
                             if dk:
                                 _in_memory_or_watcher_sent_at[dk] = now_ms_vip
                         save_local_or_watcher_state()

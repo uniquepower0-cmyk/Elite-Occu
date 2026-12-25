@@ -11,6 +11,8 @@ export interface VipDischargeCandidate {
   contractor?: string | null;
   dischargeType?: string | null;
   source?: string | null;
+  dischargeDate?: string | null;
+  date?: string | null;
 }
 
 export interface VipAdmissionCandidate {
@@ -33,6 +35,7 @@ export interface NotifyVipDischargesParams {
   dryRun?: boolean;
   targetGroups?: string[];
   cairoTime?: string;
+  cairoToday?: string;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
   claimKeyFn?: (key: string) => Promise<boolean>;
   releaseKeyFn?: (key: string) => Promise<void>;
@@ -283,25 +286,18 @@ export function isExcludedFromVipAlertsRoom(room?: string | null): boolean {
 }
 
 /**
- * Checks whether a raw admission date string (YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, M/D/YY)
- * matches the target Cairo date (`YYYY-MM-DD`).
+ * Extracts a normalized `YYYY-MM-DD` date string from common Power BI / HMIS formats
+ * (`YYYY-MM-DD`, `DD-MM-YYYY`, `DD/MM/YYYY`, `M/D/YY`). Returns `''` if unparseable.
  */
-export function isAdmissionDateMatchingCairoDay(
-  rawDate: string | null | undefined,
-  cairoToday: string,
-): boolean {
+export function extractIsoDatePart(rawDate?: string | null): string {
   const s = String(rawDate || '').trim();
-  const target = String(cairoToday || '').trim();
-  if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(target)) return false;
+  if (!s) return '';
 
-  // 1) ISO: YYYY-MM-DD[...]
   const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (iso) {
-    const norm = `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
-    return norm === target;
+    return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
   }
 
-  // 2) DD-MM-YYYY or DD/MM/YYYY or M/D/YY
   const dmy = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/);
   if (dmy) {
     const first = parseInt(dmy[1], 10);
@@ -311,11 +307,40 @@ export function isAdmissionDateMatchingCairoDay(
     const isUsShort = dmy[3].length === 2 && first <= 12;
     const day = isUsShort ? second : first;
     const month = isUsShort ? first : second;
-    const norm = `${fullYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    return norm === target;
+    return `${fullYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
   }
 
-  return false;
+  return '';
+}
+
+/**
+ * Checks whether a raw admission date string (YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, M/D/YY)
+ * matches the target Cairo date (`YYYY-MM-DD`).
+ */
+export function isAdmissionDateMatchingCairoDay(
+  rawDate: string | null | undefined,
+  cairoToday: string,
+): boolean {
+  const target = String(cairoToday || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(target)) return false;
+  const norm = extractIsoDatePart(rawDate);
+  return Boolean(norm && norm === target);
+}
+
+/**
+ * Builds a stay/date-scoped VIP deduplication key (`mrn:<digits>@<YYYY-MM-DD>`) when a valid
+ * date is available, falling back to the canonical base key (`mrn:<digits>` / `name:<norm>`).
+ * Scoping by date ensures multi-day stays never re-alert while genuine readmissions on a later
+ * date always trigger fresh admission & discharge alerts.
+ */
+export function buildVipEventDedupKey(
+  patient: { mrn?: string | null; name?: string | null },
+  scopeDate?: string | null,
+): string {
+  const baseKey = buildVipDischargeKey(patient);
+  if (!baseKey) return '';
+  const isoDate = extractIsoDatePart(scopeDate);
+  return isoDate ? `${baseKey}@${isoDate}` : baseKey;
 }
 
 /**
@@ -450,6 +475,7 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
   claimKeyFn?: (key: string) => Promise<boolean>;
   releaseKeyFn?: (key: string) => Promise<void>;
   shouldSkipItem?: (item: T) => boolean;
+  getKey?: (item: T) => string;
   formatMessage: (item: T) => string;
   label: string;
 }): Promise<NotifyVipEventsResult> {
@@ -480,8 +506,12 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
 
     if (!params.isVipFn(name)) continue;
 
-    const key = buildVipDischargeKey(p);
-    if (!key || notifiedSet.has(key)) continue;
+    const key = params.getKey ? params.getKey(p) : buildVipDischargeKey(p);
+    const baseKey = buildVipDischargeKey(p);
+    // Respect exact stay-scoped key; also respect legacy bare key ONLY if key itself is bare
+    // (if key is date-scoped like `mrn:123@2026-12-27`, a bare legacy key won't block a new stay,
+    //  unless the caller explicitly included it in notifiedKeys for the same day).
+    if (!key || notifiedSet.has(key) || (key === baseKey && notifiedSet.has(baseKey))) continue;
 
     if (params.paused) {
       console.log(`[VIP WhatsApp] Automation is paused; suppressing ${params.label} alert for ${name} (${room || '—'})`);
@@ -568,6 +598,10 @@ export async function notifyPowerBiVipDischarges(
     claimKeyFn: params.claimKeyFn,
     releaseKeyFn: params.releaseKeyFn,
     label: 'discharge',
+    getKey: (p) => {
+      const discDate = extractIsoDatePart(p.dischargeDate) || extractIsoDatePart(params.cairoToday);
+      return buildVipEventDedupKey(p, discDate);
+    },
     shouldSkipItem: (p) =>
       !params.includeManualDischarges &&
       p.dischargeType === 'manual' &&
@@ -591,6 +625,8 @@ export async function notifyPowerBiVipAdmissions(
   const dischargedSet = new Set<string>(
     Array.isArray(params.alreadyDischargedKeys) ? params.alreadyDischargedKeys : [],
   );
+  const todayIso = extractIsoDatePart(params.cairoToday);
+
   return processVipAlertBatch({
     items: params.admissions || [],
     isVipFn: params.isVipFn,
@@ -602,11 +638,18 @@ export async function notifyPowerBiVipAdmissions(
     claimKeyFn: params.claimKeyFn,
     releaseKeyFn: params.releaseKeyFn,
     label: 'admission',
+    getKey: (p) => {
+      const admDate = extractIsoDatePart(p.admissionDate || p.date) || todayIso;
+      return buildVipEventDedupKey(p, admDate);
+    },
     shouldSkipItem: (p) => {
       const room = String(p.room || p.bed || '').trim();
       if (room && isProcedureOrTemporaryRoom(room)) return true;
-      const key = buildVipDischargeKey(p);
-      if (key && dischargedSet.has(key)) return true;
+      const baseKey = buildVipDischargeKey(p);
+      const todayDiscKey = todayIso && baseKey ? `${baseKey}@${todayIso}` : '';
+      // Only block an admission if this patient was discharged TODAY (not on a previous stay!)
+      if (todayDiscKey && dischargedSet.has(todayDiscKey)) return true;
+      if (baseKey && dischargedSet.has(baseKey)) return true;
       const rawDate = String(p.admissionDate || p.date || '').trim();
       if (params.cairoToday && rawDate && !isAdmissionDateMatchingCairoDay(rawDate, params.cairoToday)) {
         return true;

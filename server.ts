@@ -150,6 +150,8 @@ import {
   notifyPowerBiVipDischarges,
   notifyPowerBiVipAdmissions,
   buildVipDischargeKey,
+  buildVipEventDedupKey,
+  extractIsoDatePart,
   verifyVipSyncEventRequest,
   getVipDischargeTargetGroups,
   shouldNodeRunBackgroundVipAutomation,
@@ -3479,7 +3481,7 @@ async function executeLoadData(force = false) {
         vipAdmissionNotifiedAt = pruneRollingDedupMap(parsed.vipAdmissionNotifiedAt, parsed.vipAdmissionNotified);
         vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
         vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
-        orTransferNotifiedAt = pruneRollingDedupMap(parsed.orTransferNotifiedAt);
+        orTransferNotifiedAt = pruneRollingDedupMap(parsed.orTransferNotifiedAt, undefined, Date.now(), ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
         if (parsed.orRecentSightings && typeof parsed.orRecentSightings === 'object') orRecentSightings = parsed.orRecentSightings;
         if (typeof parsed.orTransferAutomationPaused === 'boolean') orTransferAutomationPaused = parsed.orTransferAutomationPaused;
         if (Array.isArray(parsed.orToRoomTransfers)) cumulativeOrToRoomTransfers = parsed.orToRoomTransfers;
@@ -3724,7 +3726,7 @@ async function executeLoadData(force = false) {
         // Legacy fallback only: dedicated state/or_transfer_monitor is authoritative once hydrated
         if (!orTransferMonitorHydrated) {
           if (meta.orTransferNotifiedAt && typeof meta.orTransferNotifiedAt === 'object' && Object.keys(orTransferNotifiedAt).length === 0) {
-            orTransferNotifiedAt = pruneRollingDedupMap(meta.orTransferNotifiedAt);
+            orTransferNotifiedAt = pruneRollingDedupMap(meta.orTransferNotifiedAt, undefined, Date.now(), ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
           }
           if (meta.orRecentSightings && typeof meta.orRecentSightings === 'object' && Object.keys(orRecentSightings).length === 0) {
             orRecentSightings = meta.orRecentSightings;
@@ -3747,7 +3749,7 @@ async function executeLoadData(force = false) {
         orTransferMonitorHydrated = true;
         orTransferMonitorLoadedAt = nowMs;
         orRecentSightings = pruneOrSightings(m.orRecentSightings, nowMs);
-        orTransferNotifiedAt = pruneRollingDedupMap(m.orTransferNotifiedAt, undefined, nowMs);
+        orTransferNotifiedAt = pruneRollingDedupMap(m.orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
         if (typeof m.orTransferAutomationPaused === 'boolean') {
           orTransferAutomationPaused = m.orTransferAutomationPaused;
         }
@@ -10944,7 +10946,7 @@ async function ensureOrTransferMonitorLoaded(force = false): Promise<Record<stri
   if (d) {
     cacheOrTransferMonitorState(d);
     orRecentSightings = pruneOrSightings(d.orRecentSightings, nowMs);
-    orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs);
+    orTransferNotifiedAt = pruneRollingDedupMap(d.orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     if (typeof d.orTransferAutomationPaused === 'boolean') {
       orTransferAutomationPaused = d.orTransferAutomationPaused;
     }
@@ -10956,7 +10958,7 @@ async function ensureOrTransferMonitorLoaded(force = false): Promise<Record<stri
   return {
     dayKey: getCairoDateTime().dateStr,
     orRecentSightings: pruneOrSightings(orRecentSightings, nowMs),
-    orTransferNotifiedAt: pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs),
+    orTransferNotifiedAt: pruneRollingDedupMap(orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS),
     orToRoomTransfers: cumulativeOrToRoomTransfers || [],
     orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
   };
@@ -11124,7 +11126,7 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
   const transfers = [...roomToOrTransfers, ...orToRoomTransfers];
   const sightingsChanged = !arePayloadsEqual(prevSightings, updatedSightings);
 
-  const activeNotifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt ?? orTransferNotifiedAt, undefined, nowMs);
+  const activeNotifiedMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt ?? orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
   const unnotifiedTransfers = transfers.filter((t) => {
     const keys = buildOrTransferDedupKeys(t);
     return keys.length > 0 && !keys.some((k) => k in activeNotifiedMap);
@@ -11180,7 +11182,7 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
         ...latestMonitor,
         dayKey: cairoToday,
         orRecentSightings: updatedSightings,
-        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs),
+        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextNotifiedMap), nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS),
         orToRoomTransfers: mergedLogs,
         orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
         lastTransferAt: hasNewTransfer && latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
@@ -11251,6 +11253,8 @@ async function reconcileAndNotifyVipEvents(params: {
   const admissions = Array.isArray(params.admissions) ? params.admissions : [];
   const includeManual = Boolean(params.includeManualDischarges);
 
+  const cairoToday = getCairoDateTime().dateStr;
+
   // Fast in-memory pre-check so 99.9% of calls perform 0 Supabase reads/writes
   const discNotifiedSet = new Set(vipDischargeNotified || []);
   const admNotifiedSet = new Set(vipAdmissionNotified || []);
@@ -11259,14 +11263,14 @@ async function reconcileAndNotifyVipEvents(params: {
     if (!p || !p.name) return false;
     if (!includeManual && p.dischargeType === 'manual' && p.source !== 'hmis_pending_discharge') return false;
     if (!isPatientVip(p.name)) return false;
-    const k = buildVipDischargeKey(p);
+    const k = buildVipEventDedupKey(p, extractIsoDatePart(p.dischargeDate) || cairoToday);
     return Boolean(k && !discNotifiedSet.has(k));
   });
 
   const candidateAdmissions = admissions.filter((p) => {
     if (!p || !p.name) return false;
     if (!isPatientVip(p.name)) return false;
-    const k = buildVipDischargeKey(p);
+    const k = buildVipEventDedupKey(p, extractIsoDatePart(p.admissionDate || p.date) || cairoToday);
     return Boolean(k && !admNotifiedSet.has(k));
   });
 
@@ -11287,6 +11291,7 @@ async function reconcileAndNotifyVipEvents(params: {
       notifiedKeys: vipDischargeNotified,
       paused: vipDischargeAutomationPaused,
       includeManualDischarges: includeManual,
+      cairoToday,
       claimKeyFn: discHooks.claimKeyFn,
       releaseKeyFn: discHooks.releaseKeyFn,
     });
@@ -11295,13 +11300,22 @@ async function reconcileAndNotifyVipEvents(params: {
   }
 
   if (candidateAdmissions.length > 0) {
+    const todayDischargedKeys = Object.entries(vipDischargeNotifiedAt || {})
+      .filter(([k, ts]) => {
+        if (k.endsWith(`@${cairoToday}`)) return true;
+        if (!k.includes('@') && Number.isFinite(ts)) {
+          return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date(ts)) === cairoToday;
+        }
+        return false;
+      })
+      .map(([k]) => k);
     const admRes = await notifyPowerBiVipAdmissions({
       admissions: candidateAdmissions,
       isVipFn: isPatientVip,
       notifiedKeys: vipAdmissionNotified,
       paused: vipDischargeAutomationPaused,
-      cairoToday: getCairoDateTime().dateStr,
-      alreadyDischargedKeys: vipDischargeNotified,
+      cairoToday,
+      alreadyDischargedKeys: todayDischargedKeys,
       claimKeyFn: admHooks.claimKeyFn,
       releaseKeyFn: admHooks.releaseKeyFn,
     });
@@ -11645,7 +11659,7 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
     vipAdmissionNotifiedAt = pruneRollingDedupMap(vipAdmissionNotifiedAt, vipAdmissionNotified, rolloverNowMs);
     vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
     vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
-    orTransferNotifiedAt = pruneRollingDedupMap(orTransferNotifiedAt, undefined, rolloverNowMs);
+    orTransferNotifiedAt = pruneRollingDedupMap(orTransferNotifiedAt, undefined, rolloverNowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     cumulativeOrToRoomTransfers = [];
     cumulativeDialysis = [];
     cumulativeTransfers = [];
@@ -20262,6 +20276,17 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
     const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
     const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
 
+    const cairoToday = getCairoDateTime().dateStr;
+    const todayDischargedKeys = Object.entries(prevDiscMap)
+      .filter(([k, ts]) => {
+        if (k.endsWith(`@${cairoToday}`)) return true;
+        if (!k.includes('@') && Number.isFinite(ts)) {
+          return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date(ts)) === cairoToday;
+        }
+        return false;
+      })
+      .map(([k]) => k);
+
     const discRes = discharges.length > 0
       ? await notifyPowerBiVipDischarges({
           discharges,
@@ -20269,6 +20294,7 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           notifiedKeys: prevDiscNotified,
           paused,
           includeManualDischarges: true,
+          cairoToday,
           claimKeyFn: discHooks.claimKeyFn,
           releaseKeyFn: discHooks.releaseKeyFn,
         })
@@ -20280,8 +20306,8 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           isVipFn: isPatientVip,
           notifiedKeys: prevAdmNotified,
           paused,
-          cairoToday: getCairoDateTime().dateStr,
-          alreadyDischargedKeys: prevDiscNotified,
+          cairoToday,
+          alreadyDischargedKeys: todayDischargedKeys,
           claimKeyFn: admHooks.claimKeyFn,
           releaseKeyFn: admHooks.releaseKeyFn,
         })
@@ -20360,7 +20386,7 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
 
     const paused = Boolean(monitorData.orTransferAutomationPaused);
     orTransferAutomationPaused = paused;
-    const prevMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs);
+    const prevMap = pruneRollingDedupMap(monitorData.orTransferNotifiedAt, undefined, nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     const prevKeys = Object.keys(prevMap);
     const hooks = createSupabaseOrTransferClaimHooks();
 
@@ -20396,7 +20422,7 @@ app.post('/api/whatsapp/or-transfer-events', async (req: any, res) => {
       const updatedMonitor = {
         ...latestMonitor,
         dayKey: getCairoDateTime().dateStr,
-        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextMap), nowMs),
+        orTransferNotifiedAt: pruneRollingDedupMap(latestMonitor.orTransferNotifiedAt, Object.keys(nextMap), nowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS),
         orToRoomTransfers: mergedLogs,
         orTransferAutomationPaused: paused,
         lastTransferAt: hasNewTransfer && latestItem ? nowIso : (latestMonitor.lastTransferAt || null),
