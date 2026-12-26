@@ -10,6 +10,8 @@ export interface PatientInvoiceSummary {
   patientName: string;
   bed?: string;
   structure?: string;
+  isAdmitted?: boolean;
+  isEr?: boolean;
   status?: string;
   visitTypeGuid?: string;
   medicalEntityGuid?: string;
@@ -18,6 +20,14 @@ export interface PatientInvoiceSummary {
   patientShare?: number;
   remaining?: number;
   date?: string;
+}
+
+function isInvoiceEr(inv: PatientInvoiceSummary): boolean {
+  return Boolean(inv.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${inv.structure || ''} ${inv.bed || ''} ${inv.visitTypeGuid || ''}`);
+}
+
+function isInvoiceAdmitted(inv: PatientInvoiceSummary): boolean {
+  return inv.isAdmitted !== undefined ? Boolean(inv.isAdmitted) : Boolean(inv.bed);
 }
 
 export function buildInvoiceModePickerView(
@@ -93,17 +103,32 @@ export function buildInvoiceListView(
     : listMode === 'open'
     ? 'Open Invoices'
     : 'Pending Invoices';
+  const admCount = invoices.filter((x) => isInvoiceAdmitted(x)).length;
+  const outCount = invoices.length - admCount;
+  const countsLine = invoices.length > 0 ? `• Admitted: ${admCount} · Out: ${outCount}` : '';
   const lines = [
     `💳 HMIS Patient Invoices — ${modeLabel} (${invoices.length})`,
+    ...(countsLine ? [countsLine] : []),
     invoices.length > 0
       ? 'Tap an invoice to view details or run actions:'
       : 'No invoices found. Switch between Open/Pending or tap Search.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   invoices.slice(0, 12).forEach((inv, idx) => {
-    const bedPart = inv.bed ? `🛏 ${inv.bed.slice(0, 10)}` : (inv.invoiceNo ? `#${inv.invoiceNo}` : inv.mrn || 'Inv');
+    const isEr = isInvoiceEr(inv);
+    const isAdm = isInvoiceAdmitted(inv);
+    let prefix: string;
+    if (isAdm) {
+      prefix = inv.bed
+        ? `${isEr ? 'ER ' : ''}🛏 ${inv.bed.slice(0, 10)}`
+        : (isEr ? 'ER' : (inv.invoiceNo ? `#${inv.invoiceNo}` : inv.mrn || 'Inv'));
+    } else {
+      prefix = isEr
+        ? `ER Out${inv.invoiceNo ? ` #${inv.invoiceNo}` : ''}`
+        : `Out${inv.invoiceNo ? ` #${inv.invoiceNo}` : ''}`;
+    }
     const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, 22);
-    rows.push([{ text: `${bedPart} — ${nm}`, callback_data: `cc:pi_i:${sid}:${idx}` }]);
+    rows.push([{ text: `${prefix} — ${nm}`, callback_data: `cc:pi_i:${sid}:${idx}` }]);
   });
   rows.push([
     { text: listMode === 'open' ? '📂 Open ✓' : '📂 Open Invoices', callback_data: `cc:pi_mode:${sid}:open` },
@@ -125,10 +150,19 @@ export function buildInvoiceHubView(
   if (!inv) {
     return buildInvoiceListView(session);
   }
+  const isEr = isInvoiceEr(inv);
+  const isAdm = isInvoiceAdmitted(inv);
+  const locationLine = inv.bed
+    ? `• ${isEr ? 'Location: ER — ' : 'Bed: '}${inv.bed}${inv.structure ? ` (${inv.structure})` : ''}`
+    : isEr
+    ? '• Location: ER'
+    : !isAdm
+    ? '• Admission: Out (Not Admitted)'
+    : '';
   const lines = [
     `💳 Patient Invoice — ${inv.patientName || 'Patient'}`,
     `• MRN: ${inv.mrn || 'N/A'}${inv.invoiceNo ? ` | Inv#: ${inv.invoiceNo}` : ''}`,
-    ...(inv.bed ? [`• Bed: ${inv.bed}${inv.structure ? ` (${inv.structure})` : ''}`] : []),
+    ...(locationLine ? [locationLine] : []),
     ...(inv.status ? [`• Status: ${inv.status}`] : []),
     ...(inv.contractor ? [`• Contractor: ${inv.contractor}`] : []),
     ...(inv.totalAmount ? [`• Net Total: ${Number(inv.totalAmount).toLocaleString()} EGP`] : []),
@@ -177,7 +211,15 @@ export function buildInvoiceSectionView(
   bodyText: string
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const title = INVOICE_SECTION_LABELS[sectionKey] || sectionKey;
-  const bedPart = inv.bed ? ` | 🛏 ${inv.bed}` : '';
+  const isEr = isInvoiceEr(inv);
+  const isAdm = isInvoiceAdmitted(inv);
+  const bedPart = inv.bed
+    ? ` | ${isEr ? 'ER ' : ''}🛏 ${inv.bed}`
+    : isEr
+    ? ' | ER'
+    : !isAdm
+    ? ' | Out'
+    : '';
   const header = `💳 ${title}\n• ${inv.patientName || 'Patient'} | MRN: ${inv.mrn || 'N/A'}${bedPart}${inv.invoiceNo ? ` | #${inv.invoiceNo}` : ''}\n`;
   const trimmed = (bodyText || 'No records found.').slice(0, 3400);
   return {

@@ -9,9 +9,14 @@ export interface PhysicianPortalPatient {
   name: string;
   bed?: string;
   structure?: string;
+  isEr?: boolean;
   admissionDate?: string;
   admissionStatus?: string;
   roomCategoryGuid?: string;
+}
+
+function isPhysicianErPatient(p: PhysicianPortalPatient): boolean {
+  return Boolean(p.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${p.structure || ''} ${p.bed || ''} ${p.admissionStatus || ''}`);
 }
 
 export interface PhysicianLookupOption {
@@ -57,7 +62,8 @@ export function buildPhysicianPatientListView(
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   patients.slice(0, 12).forEach((p, idx) => {
-    const prefix = p.bed ? `🛏 ${p.bed.slice(0, 10)} — ` : '';
+    const isEr = isPhysicianErPatient(p);
+    const prefix = p.bed ? `${isEr ? 'ER ' : ''}🛏 ${p.bed.slice(0, 10)} — ` : (isEr ? 'ER — ' : '');
     const label = `${prefix}${(p.name || p.mrn || 'Patient').slice(0, 24)}`;
     rows.push([{ text: label, callback_data: `cc:pp_p:${sid}:${idx}` }]);
   });
@@ -95,9 +101,11 @@ export function buildPhysicianPatientHubView(
       ? [{ text: '↩️ Cancel Medical Discharge', callback_data: `cc:pp_dc:${sid}` }]
       : [{ text: '🏥 Medical Discharge', callback_data: `cc:pp_do:${sid}` }];
 
+  const isEr = isPhysicianErPatient(p);
+  const bedLabel = p.bed ? `${isEr ? 'ER ' : ''}${p.bed}` : (isEr ? 'ER' : '');
   const lines = [
     `🩺 Physician Portal — ${p.name || 'Patient'}`,
-    `• MRN: ${p.mrn || 'N/A'}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+    `• MRN: ${p.mrn || 'N/A'}${bedLabel ? ` | ${p.bed ? 'Bed: ' : 'Location: '}${bedLabel}` : ''}`,
     ...(p.structure ? [`• Unit: ${p.structure}`] : []),
     ...(p.admissionStatus ? [`• Status: ${p.admissionStatus}`] : []),
     ...(p.admissionDate ? [`• Admitted: ${p.admissionDate.replace('T', ' ').split('.')[0]}`] : []),
@@ -140,7 +148,9 @@ export function buildPhysicianSectionView(
   bodyText: string
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const title = PHYSICIAN_SECTION_LABELS[sectionKey] || sectionKey;
-  const header = `🩺 ${title}\n• ${patient.name || 'Patient'} | MRN: ${patient.mrn || 'N/A'}${patient.bed ? ` | ${patient.bed}` : ''}\n`;
+  const isEr = isPhysicianErPatient(patient);
+  const locPart = patient.bed ? ` | ${isEr ? 'ER ' : ''}${patient.bed}` : (isEr ? ' | ER' : '');
+  const header = `🩺 ${title}\n• ${patient.name || 'Patient'} | MRN: ${patient.mrn || 'N/A'}${locPart}\n`;
   const trimmedBody = (bodyText || 'No records found.').slice(0, 3400);
   return {
     text: `${header}\n${trimmedBody}`,

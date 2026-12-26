@@ -10835,6 +10835,15 @@ def _hmis_execute_fetch(
     })
 
 
+_HMIS_ER_TOKEN_RE: Final = re.compile(r"(?:\ber\b|emergency|observation|triage|طوارئ)", re.IGNORECASE)
+
+
+def _hmis_is_er_case(structure: Any = "", bed: Any = "", visit_type: Any = "") -> bool:
+    """Returns True if a patient's structure, bed, or visit type indicates Emergency (ER)."""
+    combined = f"{structure or ''} {bed or ''} {visit_type or ''}".strip()
+    return bool(combined and _HMIS_ER_TOKEN_RE.search(combined))
+
+
 def hmis_list_nurse_discharge_cases(search: str = "") -> list[dict[str, Any]]:
     """Lists live Nurse Portal MedicalDischarge & FinancialDischarge cases (excluding companion beds)."""
     _tok, uid = _hmis_get_token_info(force_refresh=False)
@@ -10878,6 +10887,7 @@ def hmis_list_nurse_discharge_cases(search: str = "") -> list[dict[str, Any]]:
             "nameEn": name_en,
             "bed": bed_name,
             "structure": structure,
+            "isEr": _hmis_is_er_case(structure, bed_name, b.get("VisitTypeGUID") or b.get("EpisodeTypeGUID") or ""),
             "admissionStatus": status,
             "hasDischargeRequest": has_req,
             "admissionDate": str(b.get("AdmissionDate") or "").strip(),
@@ -11029,6 +11039,7 @@ def hmis_list_nurse_inpatients(search: str = "") -> list[dict[str, Any]]:
             "nameEn": name_en,
             "bed": bed_name,
             "structure": structure,
+            "isEr": _hmis_is_er_case(structure, bed_name, b.get("VisitTypeGUID") or b.get("EpisodeTypeGUID") or ""),
             "admittingPhysician": adm_phys,
             "admissionStatus": str(b.get("AdmissionStatus") or "").strip(),
             "admissionDate": str(b.get("AdmissionDate") or "").strip(),
@@ -11238,6 +11249,7 @@ def hmis_pp_list_patients(search: str = "") -> list[dict[str, Any]]:
             "name": str(p.get("name") or p.get("nameEn") or "").strip(),
             "bed": str(p.get("bed") or "").strip(),
             "structure": str(p.get("structure") or "").strip(),
+            "isEr": bool(p.get("isEr")) or _hmis_is_er_case(p.get("structure"), p.get("bed")),
             "admissionDate": str(p.get("admissionDate") or "").strip(),
             "admissionStatus": str(p.get("admissionStatus") or "").strip(),
         })
@@ -11261,12 +11273,15 @@ def hmis_pp_list_patients(search: str = "") -> list[dict[str, Any]]:
                     "name": str(live_inp.get("name") or cp.get("name") or "").strip(),
                     "bed": str(live_inp.get("bed") or "").strip(),
                     "structure": str(live_inp.get("structure") or "").strip(),
+                    "isEr": bool(live_inp.get("isEr")) or _hmis_is_er_case(live_inp.get("structure"), live_inp.get("bed")),
                     "admissionDate": str(live_inp.get("admissionDate") or "").strip(),
                     "admissionStatus": str(live_inp.get("admissionStatus") or "").strip(),
                 })
                 continue
             eps = hmis_get_patient_episodes(pg)
             ep0 = _hmis_compact_episode(eps[0]) if eps else {}
+            ep_clinic = str(ep0.get("clinic") or ep0.get("type") or "").strip()
+            ep_type = str(ep0.get("type") or "").strip()
             out.append({
                 "patientGuid": pg,
                 "episodeGuid": str(ep0.get("visitGuid") or "").strip(),
@@ -11274,9 +11289,10 @@ def hmis_pp_list_patients(search: str = "") -> list[dict[str, Any]]:
                 "mrn": str(cp.get("mrn") or "").strip(),
                 "name": str(cp.get("name") or "").strip(),
                 "bed": "",
-                "structure": str(ep0.get("clinic") or ep0.get("type") or "").strip(),
+                "structure": ep_clinic,
+                "isEr": _hmis_is_er_case(ep_clinic, "", ep_type),
                 "admissionDate": str(ep0.get("date") or "").strip(),
-                "admissionStatus": str(ep0.get("type") or "").strip(),
+                "admissionStatus": ep_type,
             })
     return out[:15]
 
@@ -11758,7 +11774,7 @@ def _hmis_pi_compact_invoice(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _hmis_pi_enrich_beds(invoices: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Enriches invoice records with live patient Bed & Unit from Nurse Portal occupied beds."""
+    """Enriches invoice records with live patient Bed, Unit, isAdmitted, and isEr flags."""
     if not invoices:
         return invoices
     try:
@@ -11774,48 +11790,65 @@ def _hmis_pi_enrich_beds(invoices: list[dict[str, Any]]) -> list[dict[str, Any]]
             if p.get("mrn"):
                 by_mrn[hmis_normalize_mrn_core(p["mrn"])] = p
         for inv in invoices:
-            if inv.get("bed"):
-                continue
             m = (
                 by_ep.get(str(inv.get("episodeGuid") or "").lower())
                 or by_pat.get(str(inv.get("patientGuid") or "").lower())
                 or by_mrn.get(hmis_normalize_mrn_core(inv.get("mrn") or ""))
             )
             if m:
-                inv["bed"] = str(m.get("bed") or "").strip()
+                if not inv.get("bed"):
+                    inv["bed"] = str(m.get("bed") or "").strip()
                 if not inv.get("structure"):
                     inv["structure"] = str(m.get("structure") or "").strip()
+                inv["isAdmitted"] = True
+                inv["isEr"] = bool(m.get("isEr")) or _hmis_is_er_case(
+                    inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid")
+                )
+            else:
+                inv["isAdmitted"] = bool(inv.get("bed"))
+                inv["isEr"] = _hmis_is_er_case(
+                    inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid")
+                )
     except Exception:
-        pass
+        for inv in invoices:
+            inv.setdefault("isAdmitted", bool(inv.get("bed")))
+            inv.setdefault("isEr", _hmis_is_er_case(inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid")))
     return invoices
 
 
+def _hmis_pi_sort_key(inv: dict[str, Any]) -> tuple[int, str, int]:
+    is_adm = bool(inv.get("isAdmitted"))
+    bed = str(inv.get("bed") or "").lower()
+    raw_no = re.sub(r"[^0-9]", "", str(inv.get("invoiceNo") or ""))
+    seq_num = int(raw_no) if raw_no else 0
+    return (0 if is_adm else 1, bed if is_adm else "", -seq_num)
+
+
 def hmis_pi_list_open() -> list[dict[str, Any]]:
-    """Lists Open Invoices from BillingModule/api/PatientInvoice/GetInvoices (status=OpenedInvoices)."""
-    now_c = get_cairo_now()
-    dt_from = (now_c - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
-    dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    """Lists Open Inpatient Invoices (live-verified: EpisodeTypeGUID=Inpatient, empty from/to), admitted first."""
     rows = _hmis_get_json(
         "BillingModule/api/PatientInvoice/GetInvoices",
         {
-            "EpisodeTypeGUID": "",
+            "EpisodeTypeGUID": "Inpatient",
             "Code": "",
             "SelectedContractorGUID": "",
             "SelectedEmployeeGUID": "",
             "patientGUID": "",
             "admission": "",
             "status": "OpenedInvoices",
-            "from": dt_from,
-            "to": dt_to,
+            "from": "",
+            "to": "",
             "pageIndex": 1,
-            "pageSize": 25,
+            "pageSize": 50,
         },
         timeout=45,
     )
     items = rows.get("Items") if isinstance(rows, dict) else (rows if isinstance(rows, list) else [])
     out = [_hmis_pi_compact_invoice(r) for r in (items or []) if isinstance(r, dict)]
-    out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]][:15]
-    return _hmis_pi_enrich_beds(out)
+    out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
+    out = _hmis_pi_enrich_beds(out)
+    out.sort(key=_hmis_pi_sort_key)
+    return out[:24]
 
 
 def hmis_pi_list_pending() -> list[dict[str, Any]]:
@@ -11830,23 +11863,20 @@ def hmis_pi_list_pending() -> list[dict[str, Any]]:
     out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
     if not out:
         try:
-            now_c = get_cairo_now()
-            dt_from = (now_c - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
-            dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
             rows2 = _hmis_get_json(
                 "BillingModule/api/PatientInvoice/GetInvoices",
                 {
-                    "EpisodeTypeGUID": "",
+                    "EpisodeTypeGUID": "Inpatient",
                     "Code": "",
                     "SelectedContractorGUID": "",
                     "SelectedEmployeeGUID": "",
                     "patientGUID": "",
                     "admission": "",
                     "status": "PendingInvoice",
-                    "from": dt_from,
-                    "to": dt_to,
+                    "from": "",
+                    "to": "",
                     "pageIndex": 1,
-                    "pageSize": 25,
+                    "pageSize": 50,
                 },
                 timeout=45,
             )
@@ -11855,7 +11885,9 @@ def hmis_pi_list_pending() -> list[dict[str, Any]]:
             out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
         except Exception:
             pass
-    return _hmis_pi_enrich_beds(out[:15])
+    out = _hmis_pi_enrich_beds(out)
+    out.sort(key=_hmis_pi_sort_key)
+    return out[:24]
 
 
 def hmis_pi_search(query: str) -> list[dict[str, Any]]:
@@ -12010,8 +12042,15 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
             unit_lbl = str(inv.get("structure") or hdr.get("FloorStructureName_EN") or "").strip()
 
             lines.append(f"• Invoice #: {inv_code}")
+            is_er_inv = bool(inv.get("isEr")) or _hmis_is_er_case(unit_lbl, bed_lbl, inv.get("visitTypeGuid"))
+            is_adm_inv = bool(inv.get("isAdmitted")) if "isAdmitted" in inv else bool(bed_lbl)
             if bed_lbl:
-                lines.append(f"• Bed: {bed_lbl}" + (f" ({unit_lbl})" if unit_lbl else ""))
+                er_prefix = "ER — " if is_er_inv else ""
+                lines.append(f"• Bed: {er_prefix}{bed_lbl}" + (f" ({unit_lbl})" if unit_lbl else ""))
+            elif is_er_inv:
+                lines.append("• Location: ER")
+            elif not is_adm_inv:
+                lines.append("• Admission: Out (Not Admitted)")
             lines.extend([
                 f"• Status: {status}",
                 f"• Contractor: {contractor}",
@@ -12406,7 +12445,9 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                     "orders": "🧪 Orders (Lab/Rad/Surg)",
                     "attachments": "📎 Attachments",
                 }
-                bed_s = f" | {patient.get('bed')}" if patient.get("bed") else ""
+                is_er_p = bool(patient.get("isEr")) or _hmis_is_er_case(patient.get("structure"), patient.get("bed"))
+                bed_lbl_p = str(patient.get("bed") or "").strip()
+                bed_s = f" | {'ER ' if is_er_p else ''}{bed_lbl_p}" if bed_lbl_p else (" | ER" if is_er_p else "")
                 hdr_txt = f"🩺 {sec_labels.get(sec, sec)}\n• {patient.get('name') or 'Patient'} | MRN: {patient.get('mrn') or 'N/A'}{bed_s}\n\n{(body_text or 'No records found.')[:3400]}"
                 markup = {
                     "inline_keyboard": [
@@ -12555,7 +12596,16 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                     "log": "📜 Invoice Log",
                     "print_html": "🖨 Print HTML Invoice",
                 }
-                bed_s = f" | 🛏 {inv.get('bed')}" if inv.get("bed") else ""
+                is_er_i = bool(inv.get("isEr")) or _hmis_is_er_case(inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid"))
+                is_adm_i = bool(inv.get("isAdmitted")) if "isAdmitted" in inv else bool(inv.get("bed"))
+                if inv.get("bed"):
+                    bed_s = f" | {'ER ' if is_er_i else ''}🛏 {inv.get('bed')}"
+                elif is_er_i:
+                    bed_s = " | ER"
+                elif not is_adm_i:
+                    bed_s = " | Out"
+                else:
+                    bed_s = ""
                 inv_s = f" | #{inv.get('invoiceNo')}" if inv.get("invoiceNo") else ""
                 hdr_txt = f"💳 {sec_labels.get(sec, sec)}\n• {inv.get('patientName') or 'Patient'} | MRN: {inv.get('mrn') or 'N/A'}{bed_s}{inv_s}\n\n{(body_text or 'No records found.')[:3400]}"
                 markup = {

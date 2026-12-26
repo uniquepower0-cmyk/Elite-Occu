@@ -329,6 +329,73 @@ describe('hmisCrawlerService helpers', () => {
     expect(buildInvoiceHubView(piSession).text).toContain('Bed: 401 (Floor 4)');
     expect(buildInvoiceListView(piSession).text).toContain('Open Invoices');
 
+    // Verify ER badges across all 4 portals & Out badge on non-admitted open invoices
+    const ndErSession: HmisCrawlerSession = {
+      ...dcSession,
+      sessionId: 'nd_er12345',
+      nurseDischargeCases: [
+        {
+          episodeGuid: 'ep-er',
+          bedGuid: 'bed-er',
+          patientGuid: 'pat-er',
+          mrn: '44001',
+          name: 'ER Case',
+          bed: 'Observation 1',
+          structure: 'ER',
+          isEr: true,
+          admissionStatus: 'MedicalDischarge',
+          hasDischargeRequest: false,
+        },
+      ],
+      selectedDischargeIdx: 0,
+    };
+    expect(buildNurseDischargeListView(ndErSession).replyMarkup.inline_keyboard[0][0].text).toContain('ER ');
+    expect(buildNurseDischargeCaseView(ndErSession).text).toContain('ER Observation 1');
+
+    const dcErSession: HmisCrawlerSession = {
+      ...dcSession,
+      doctorCallPatients: [
+        {
+          ...dcSession.doctorCallPatients![0],
+          bed: 'Obs 2',
+          structure: 'Emergency',
+          isEr: true,
+        },
+      ],
+    };
+    expect(buildDoctorCallPatientListView(dcErSession).replyMarkup.inline_keyboard[0][0].text).toContain('ER ');
+    expect(buildDoctorCallGroupView(dcErSession).text).toContain('ER Obs 2');
+
+    const ppErSession: HmisCrawlerSession = {
+      ...ppSession,
+      portalData: {
+        ...ppSession.portalData,
+        patients: [{ patientGuid: 'p-er', episodeGuid: 'e-er', mrn: '44002', name: 'ER Pt', bed: 'Obs 3', structure: 'ER', isEr: true }],
+        selectedPatient: { patientGuid: 'p-er', episodeGuid: 'e-er', mrn: '44002', name: 'ER Pt', bed: 'Obs 3', structure: 'ER', isEr: true },
+      },
+    };
+    expect(buildPhysicianPatientListView(ppErSession).replyMarkup.inline_keyboard[0][0].text).toContain('ER ');
+    expect(buildPhysicianPatientHubView(ppErSession).text).toContain('ER Obs 3');
+
+    const piMixedSession: HmisCrawlerSession = {
+      ...piSession,
+      portalData: {
+        listMode: 'open',
+        invoices: [
+          { invoiceGuid: 'i1', episodeGuid: 'e1', patientGuid: 'p1', invoiceNo: '101', mrn: '1001', patientName: 'Admitted ER', bed: 'Obs 1', structure: 'ER', isAdmitted: true, isEr: true },
+          { invoiceGuid: 'i2', episodeGuid: 'e2', patientGuid: 'p2', invoiceNo: '102', mrn: '1002', patientName: 'Admitted IP', bed: '401', structure: 'Floor 4', isAdmitted: true, isEr: false },
+          { invoiceGuid: 'i3', episodeGuid: 'e3', patientGuid: 'p3', invoiceNo: '103', mrn: '1003', patientName: 'Discharged Out', bed: '', isAdmitted: false, isEr: false },
+        ],
+        selectedInvoice: { invoiceGuid: 'i3', episodeGuid: 'e3', patientGuid: 'p3', invoiceNo: '103', mrn: '1003', patientName: 'Discharged Out', bed: '', isAdmitted: false, isEr: false },
+      },
+    };
+    const mixedList = buildInvoiceListView(piMixedSession);
+    expect(mixedList.text).toContain('Admitted: 2 · Out: 1');
+    expect(mixedList.replyMarkup.inline_keyboard[0][0].text).toContain('ER 🛏 Obs 1');
+    expect(mixedList.replyMarkup.inline_keyboard[1][0].text).toContain('🛏 401');
+    expect(mixedList.replyMarkup.inline_keyboard[2][0].text).toContain('Out #103');
+    expect(buildInvoiceHubView(piMixedSession).text).toContain('Out (Not Admitted)');
+
     // Verify strict conditional Physician Portal discharge button rules
     const hubActive = buildPhysicianPatientHubView({
       ...ppSession,

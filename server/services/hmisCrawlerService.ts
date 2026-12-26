@@ -28,6 +28,7 @@ export interface HmisNurseDischargeCase {
   nameEn?: string;
   bed: string;
   structure?: string;
+  isEr?: boolean;
   admissionStatus: HmisNurseDischargeStatus;
   hasDischargeRequest: boolean;
   admissionDate?: string;
@@ -45,6 +46,7 @@ export interface HmisDoctorCallPatient {
   nameEn?: string;
   bed: string;
   structure?: string;
+  isEr?: boolean;
   admittingPhysician?: string;
   admissionStatus?: string;
   admissionDate?: string;
@@ -743,7 +745,8 @@ export function buildNurseDischargeListView(
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   cases.slice(0, 12).forEach((c, idx) => {
     const badge = c.admissionStatus === 'FinancialDischarge' ? '🟢 Fin' : '🟡 Med';
-    const bed = (c.bed || 'Bed').slice(0, 12);
+    const isEr = Boolean(c.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${c.structure || ''} ${c.bed || ''}`);
+    const bed = `${isEr ? 'ER ' : ''}${c.bed || 'Bed'}`.slice(0, 15);
     const nm = (c.name || c.nameEn || c.mrn || 'Patient').slice(0, 22);
     rows.push([
       {
@@ -777,8 +780,9 @@ export function buildNurseDischargeCaseView(
     c.admissionStatus === 'FinancialDischarge'
       ? `🟢 Financial Discharge${c.hasDischargeRequest ? ' (Discharge Request Ready)' : ' (Awaiting Discharge Request)'}`
       : '🟡 Medical Discharge';
+  const isEr = Boolean(c.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${c.structure || ''} ${c.bed || ''}`);
   const lines = [
-    `🏥 Nurse Portal Case — ${c.bed || 'Bed N/A'}`,
+    `🏥 Nurse Portal Case — ${isEr ? 'ER ' : ''}${c.bed || 'Bed N/A'}`,
     `• Patient: ${c.name || c.nameEn || 'Unknown'}`,
     `• MRN: ${c.mrn || 'N/A'}`,
     ...(c.structure ? [`• Unit: ${c.structure}`] : []),
@@ -854,7 +858,8 @@ export function buildDoctorCallPatientListView(
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   patients.slice(0, 12).forEach((p, idx) => {
-    const bed = (p.bed || 'Bed').slice(0, 12);
+    const isEr = Boolean(p.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${p.structure || ''} ${p.bed || ''}`);
+    const bed = `${isEr ? 'ER ' : ''}${p.bed || 'Bed'}`.slice(0, 15);
     const nm = (p.name || p.nameEn || p.mrn || 'Patient').slice(0, 22);
     rows.push([
       {
@@ -886,8 +891,9 @@ export function buildDoctorCallGroupView(
     return buildDoctorCallPatientListView(session);
   }
   const groups = session.doctorCallGroups || [];
+  const isEr = Boolean(p.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${p.structure || ''} ${p.bed || ''}`);
   const lines = [
-    `📞 Doctor Call — ${p.bed || 'Bed N/A'}`,
+    `📞 Doctor Call — ${isEr ? 'ER ' : ''}${p.bed || 'Bed N/A'}`,
     `• Patient: ${p.name || p.nameEn || 'Unknown'}`,
     `• MRN: ${p.mrn || 'N/A'}`,
     ...(p.admittingPhysician ? [`• Admitting Phys: ${p.admittingPhysician}`] : []),
