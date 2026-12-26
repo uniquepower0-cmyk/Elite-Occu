@@ -18,6 +18,7 @@ import {
 
 export const OR_TRANSFER_MONITOR_PATH = 'state/or_transfer_monitor';
 export const ROLLING_OR_TRANSFER_DEDUP_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (dedups retries/midnight, allows next-day OR trips)
+export const OR_TRANSFER_BURST_DEDUP_TTL_MS = 10 * 60 * 1000; // 10 minutes (short cross-source wording mismatch guard)
 export const DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
@@ -132,11 +133,15 @@ export function classifyOrDestinationRoom(room?: string | null): OrTransferRoomT
   return 'Ordinary Room';
 }
 
-function normalizeRoomForKey(room?: string | null): string {
+export function normalizeRoomForKey(room?: string | null): string {
   return String(room || '')
     .trim()
     .toLowerCase()
-    .replace(/^(room|غرفة|غرفه|سرير|bed)\s*/i, '')
+    .replace(/[-/_#]+/g, ' ')
+    .replace(/([a-z\u0600-\u06FF])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z\u0600-\u06FF])/gi, '$1 $2')
+    .replace(/(^|\s)(?:room|bed|no\.?|غرفة|غرفه|سرير)(?=\s|$)/gi, '$1')
+    .replace(/\b0+(\d+)\b/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -179,13 +184,16 @@ export function buildOrTransferDedupKeys(candidate: {
   const targetLabel = isRoomToOr ? 'or' : 'room';
 
   const keys: string[] = [];
+  const dirTag: OrTransferDirection = isRoomToOr ? 'room_to_or' : 'or_to_room';
   const mrnDigits = cleanMrnDigits(candidate.mrn);
   if (mrnDigits) {
     keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
+    keys.push(`burst:mrn:${mrnDigits}->${dirTag}`);
   }
   const normName = normalizeNameForOrKey(candidate.name);
   if (normName) {
     keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
+    keys.push(`burst:name:${normName}->${dirTag}`);
   }
   if (keys.length === 0) {
     const fallback = buildVipDischargeKey({ mrn: candidate.mrn, name: candidate.name });

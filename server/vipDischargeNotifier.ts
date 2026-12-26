@@ -449,20 +449,25 @@ export function buildVipEventDedupKey(
  * Legacy keys without a timestamp receive `nowMs` so existing notified patients
  * are never re-sent during migration or across daily rollover.
  */
+const BURST_KEY_MAX_TTL_MS = 10 * 60 * 1000;
+
 export function pruneRollingDedupMap(
   rawMap: unknown,
   legacyKeys?: unknown,
   nowMs: number = Date.now(),
   ttlMs: number = ROLLING_VIP_DEDUP_TTL_MS,
 ): Record<string, number> {
-  const cutoff = nowMs - Math.max(0, ttlMs);
+  const safeTtlMs = Math.max(0, ttlMs);
+  const cutoff = nowMs - safeTtlMs;
+  const burstCutoff = nowMs - Math.min(safeTtlMs, BURST_KEY_MAX_TTL_MS);
   const result: Record<string, number> = {};
 
   if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
     for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
       const key = String(k || '').trim();
       const ts = typeof v === 'number' ? v : Number(v);
-      if (key && Number.isFinite(ts) && ts >= cutoff) {
+      const effectiveCutoff = key.startsWith('burst:') ? burstCutoff : cutoff;
+      if (key && Number.isFinite(ts) && ts >= effectiveCutoff) {
         result[key] = ts;
       }
     }

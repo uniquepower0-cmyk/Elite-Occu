@@ -254,7 +254,9 @@ describe('OR to Room Transfer Notifier', () => {
     expect(bridgeRes.sentCount).toBe(1);
     expect(buildOrTransferDedupKeys({ name: 'Ahmed Mohamed', mrn: '123456', toRoom: 'ICU 4' })).toEqual([
       'mrn:123456->room:icu 4',
+      'burst:mrn:123456->or_to_room',
       'name:ahmed mohamed->room:icu 4',
+      'burst:name:ahmed mohamed->or_to_room',
     ]);
     expect(bridgeRes.notifiedKeys).toContain(buildOrTransferDedupKey({ name: 'Ahmed Mohamed', mrn: '123456', toRoom: 'ICU 4' }));
 
@@ -548,5 +550,126 @@ describe('OR to Room Transfer Notifier', () => {
     expect(Object.keys(pruneRollingDedupMap(initialMap, undefined, twoHoursLater, ROLLING_OR_TRANSFER_DEDUP_TTL_MS))).toHaveLength(2);
     // 18 hours later (next morning): expired so tomorrow's OR trip fires cleanly!
     expect(Object.keys(pruneRollingDedupMap(initialMap, undefined, nextMorning10am, ROLLING_OR_TRANSFER_DEDUP_TTL_MS))).toHaveLength(0);
+  });
+
+  it('deduplicates ICU Bed 5 vs ICU 5 across Vercel and Bridge without false positives on distinct beds', async () => {
+    const { normalizeRoomForKey, OR_TRANSFER_BURST_DEDUP_TTL_MS } = await import('./orTransferNotifier');
+
+    // Equivalent room labels MUST normalize identically
+    expect(normalizeRoomForKey('ICU Bed 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU - 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU Bed 05')).toBe('icu 5');
+    expect(normalizeRoomForKey('ICU Room 5')).toBe('icu 5');
+    expect(normalizeRoomForKey('SICU Bed 2')).toBe('sicu 2');
+    expect(normalizeRoomForKey('SICU 2')).toBe('sicu 2');
+    expect(normalizeRoomForKey('OR - 3')).toBe('or 3');
+    expect(normalizeRoomForKey('OR3')).toBe('or 3');
+    expect(normalizeRoomForKey('Bed 307')).toBe('307');
+    expect(normalizeRoomForKey('Room 307')).toBe('307');
+    expect(normalizeRoomForKey('Room 301-A')).toBe('301 a');
+    expect(normalizeRoomForKey('301A')).toBe('301 a');
+
+    // Distinct beds/units MUST NEVER collide (zero false positives)
+    expect(normalizeRoomForKey('ICU 5')).not.toBe(normalizeRoomForKey('ICU 6'));
+    expect(normalizeRoomForKey('ICU Bed 5')).not.toBe(normalizeRoomForKey('SICU Bed 5'));
+    expect(normalizeRoomForKey('ICU VIP 1')).not.toBe(normalizeRoomForKey('ICU 1'));
+    expect(normalizeRoomForKey('Bed 305')).not.toBe(normalizeRoomForKey('ICU Bed 5'));
+    expect(normalizeRoomForKey('Room 301 A')).not.toBe(normalizeRoomForKey('Room 301 B'));
+    expect(normalizeRoomForKey('Room 402')).not.toBe(normalizeRoomForKey('Room 402 B'));
+    expect(normalizeRoomForKey('OR - 3')).not.toBe(normalizeRoomForKey('OR - 4'));
+
+    // Exact production race: Vercel sends "ICU 5", Bridge sends "ICU Bed 5" 4s later
+    const sentMessages: string[] = [];
+    const sendFn = vi.fn(async (msg: string) => { sentMessages.push(msg); });
+    const first = await notifyOrToRoomTransfers({
+      transfers: [{
+        name: 'عمر احمد موسي قاسم',
+        mrn: '276481',
+        fromRoom: 'OR - 3',
+        toRoom: 'ICU 5',
+        roomType: 'ICU',
+        direction: 'or_to_room',
+        physician: 'Hany sameer',
+        contractor: 'Agiba Petroleum Company',
+      }],
+      notifiedKeys: [],
+      enabled: true,
+      targetGroups: ['doctor-call@g.us'],
+      vipTargetGroups: ['deputy@g.us'],
+      isVipFn: () => true,
+      sendFn,
+    });
+    expect(first.sentCount).toBe(1);
+
+    const second = await notifyOrToRoomTransfers({
+      transfers: [{
+        name: 'عمر احمد موسي قاسم',
+        mrn: '276481',
+        fromRoom: 'OR - 3',
+        toRoom: 'ICU Bed 5',
+        roomType: 'ICU',
+        direction: 'or_to_room',
+        physician: 'Hany sameer',
+        contractor: 'Agiba Petroleum Company',
+      }],
+      notifiedKeys: first.notifiedKeys,
+      enabled: true,
+      targetGroups: ['doctor-call@g.us'],
+      vipTargetGroups: ['deputy@g.us'],
+      isVipFn: () => true,
+      sendFn,
+    });
+    expect(second.sentCount).toBe(0);
+
+    // Opposite direction (room_to_or) for same patient is NOT blocked by or_to_room burst key
+    const oppositeDir = await notifyOrToRoomTransfers({
+      transfers: [{
+        name: 'عمر احمد موسي قاسم',
+        mrn: '276481',
+        fromRoom: 'ICU Bed 5',
+        toRoom: 'OR - 3',
+        direction: 'room_to_or',
+        physician: 'Hany sameer',
+        contractor: 'Agiba Petroleum Company',
+      }],
+      notifiedKeys: first.notifiedKeys,
+      enabled: true,
+      targetGroups: ['doctor-call@g.us'],
+      vipTargetGroups: ['deputy@g.us'],
+      isVipFn: () => true,
+      sendFn,
+    });
+    expect(oppositeDir.sentCount).toBe(1);
+
+    // Different patient returning from OR to same ICU 5 is NOT blocked
+    const otherPatient = await notifyOrToRoomTransfers({
+      transfers: [{
+        name: 'مريض اخر مختلف تماما',
+        mrn: '999888',
+        fromRoom: 'OR - 3',
+        toRoom: 'ICU Bed 5',
+        roomType: 'ICU',
+        direction: 'or_to_room',
+        physician: 'Hany sameer',
+        contractor: 'Cash',
+      }],
+      notifiedKeys: first.notifiedKeys,
+      enabled: true,
+      targetGroups: ['doctor-call@g.us'],
+      vipTargetGroups: ['deputy@g.us'],
+      isVipFn: () => false,
+      sendFn,
+    });
+    expect(otherPatient.sentCount).toBe(1);
+
+    // Burst key expires after 10 minutes while canonical room key stays active for 6 hours
+    const t0 = Date.UTC(2026, 11, 26, 16, 38, 0);
+    const mapAtT0 = pruneRollingDedupMap({}, first.notifiedKeys, t0, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
+    const after5m = pruneRollingDedupMap(mapAtT0, undefined, t0 + 5 * 60 * 1000, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
+    expect(Object.keys(after5m).some((k) => k.startsWith('burst:'))).toBe(true);
+    const after11m = pruneRollingDedupMap(mapAtT0, undefined, t0 + OR_TRANSFER_BURST_DEDUP_TTL_MS + 60_000, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
+    expect(Object.keys(after11m).some((k) => k.startsWith('burst:'))).toBe(false);
+    expect(Object.keys(after11m)).toContain('mrn:276481->room:icu 5');
   });
 });

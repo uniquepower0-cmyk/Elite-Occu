@@ -2150,12 +2150,16 @@ def clean_room_str(room: Any) -> str:
 
 
 def normalize_room(room: Any) -> str:
-    """Canonical lowercase room identifier for transfer comparison (matches server.ts normalizeRoom)."""
+    """Canonical lowercase room identifier for transfer comparison (matches server/orTransferNotifier.ts)."""
     if not room:
         return ""
     r = clean_room_str(room).lower()
-    r = re.sub(r"^(room|غرفة|غرفه|سرير|bed)\s*", "", r, flags=re.IGNORECASE).strip()
-    r = re.sub(r"\s+", " ", r)
+    r = re.sub(r"[-/_#]+", " ", r)
+    r = re.sub(r"([a-z\u0600-\u06FF])(\d)", r"\1 \2", r, flags=re.IGNORECASE)
+    r = re.sub(r"(\d)([a-z\u0600-\u06FF])", r"\1 \2", r, flags=re.IGNORECASE)
+    r = re.sub(r"(^|\s)(?:room|bed|no\.?|غرفة|غرفه|سرير)(?=\s|$)", r"\1", r, flags=re.IGNORECASE)
+    r = re.sub(r"\b0+(\d+)\b", r"\1", r)
+    r = re.sub(r"\s+", " ", r).strip()
     return r
 
 
