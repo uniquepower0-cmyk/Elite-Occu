@@ -121,6 +121,8 @@ export interface HmisCrawlerSession {
     | 'awaiting_pp_search'
     | 'awaiting_pp_note'
     | 'awaiting_pp_consult'
+    | 'awaiting_pp_reason_search'
+    | 'awaiting_pp_spec_search'
     | 'pi_home'
     | 'pi_list'
     | 'pi_invoice'
@@ -658,6 +660,8 @@ export class HmisCrawlerStore {
             s.step === 'awaiting_pp_search' ||
             s.step === 'awaiting_pp_note' ||
             s.step === 'awaiting_pp_consult' ||
+            s.step === 'awaiting_pp_reason_search' ||
+            s.step === 'awaiting_pp_spec_search' ||
             s.step === 'awaiting_pi_search' ||
             s.step === 'awaiting_pi_note')
       )
@@ -725,8 +729,39 @@ export function formatNurseDischargeActionLabel(action: HmisNurseDischargeAction
   }
 }
 
+export function paginateList<T>(
+  items: T[],
+  requestedPage = 0,
+  pageSize = 12
+): { slice: Array<{ item: T; origIdx: number }>; page: number; totalPages: number } {
+  const safeSize = Math.max(1, pageSize);
+  const totalPages = Math.max(1, Math.ceil(items.length / safeSize));
+  const page = Math.max(0, Math.min(Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 0, totalPages - 1));
+  const start = page * safeSize;
+  const slice = items.slice(start, start + safeSize).map((item, offset) => ({ item, origIdx: start + offset }));
+  return { slice, page, totalPages };
+}
+
+export function buildPaginationRow(
+  callbackPrefix: string,
+  page: number,
+  totalPages: number
+): Array<{ text: string; callback_data: string }> | null {
+  if (totalPages <= 1) return null;
+  const row: Array<{ text: string; callback_data: string }> = [];
+  if (page > 0) {
+    row.push({ text: '⬅️ Prev', callback_data: `${callbackPrefix}:${page - 1}` });
+  }
+  row.push({ text: `📄 ${page + 1}/${totalPages}`, callback_data: `${callbackPrefix}:${page}` });
+  if (page < totalPages - 1) {
+    row.push({ text: 'Next ➡️', callback_data: `${callbackPrefix}:${page + 1}` });
+  }
+  return row;
+}
+
 export function buildNurseDischargeListView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const cases = session.nurseDischargeCases || [];
@@ -735,15 +770,17 @@ export function buildNurseDischargeListView(
   const searchNote = session.nurseDischargeSearch
     ? `\n• Filter: "${session.nurseDischargeSearch}"`
     : '';
+  const { slice, page, totalPages } = paginateList(cases, requestedPage, 12);
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   const lines = [
-    `🏥 HMIS Nurse Portal — Discharge Cases (${cases.length})${searchNote}`,
+    `🏥 HMIS Nurse Portal — Discharge Cases (${cases.length}${pageNote})${searchNote}`,
     `• 🟡 Medical Discharge: ${medCount} · 🟢 Financial Discharge: ${finCount}`,
     cases.length > 0
       ? 'Tap a patient below to see valid discharge actions:'
       : 'No active Medical/Financial Discharge cases match.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  cases.slice(0, 12).forEach((c, idx) => {
+  slice.forEach(({ item: c, origIdx }) => {
     const badge = c.admissionStatus === 'FinancialDischarge' ? '🟢 Fin' : '🟡 Med';
     const isEr = Boolean(c.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${c.structure || ''} ${c.bed || ''}`);
     const bed = `${isEr ? 'ER ' : ''}${c.bed || 'Bed'}`.slice(0, 15);
@@ -751,10 +788,12 @@ export function buildNurseDischargeListView(
     rows.push([
       {
         text: `${badge} | ${bed} — ${nm}`,
-        callback_data: `cc:nd_p:${sid}:${idx}`,
+        callback_data: `cc:nd_p:${sid}:${origIdx}`,
       },
     ]);
   });
+  const navRow = buildPaginationRow(`cc:nd_pg:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
   rows.push([
     { text: '🔎 Search Room/MRN', callback_data: `cc:nd_s:${sid}` },
     { text: '🔄 Refresh', callback_data: `cc:nd_r:${sid}` },
@@ -843,31 +882,36 @@ export function buildNurseDischargeConfirmView(
 }
 
 export function buildDoctorCallPatientListView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const patients = session.doctorCallPatients || [];
   const searchNote = session.doctorCallSearch
     ? `\n• Filter: "${session.doctorCallSearch}"`
     : '';
+  const { slice, page, totalPages } = paginateList(patients, requestedPage, 12);
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   const lines = [
-    `📞 HMIS Nurse Portal — System Doctor Call (${patients.length} active)${searchNote}`,
+    `📞 HMIS Nurse Portal — System Doctor Call (${patients.length} active${pageNote})${searchNote}`,
     patients.length > 0
       ? 'Tap a patient below to start a Doctor Call:'
       : 'No active inpatients match your search.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  patients.slice(0, 12).forEach((p, idx) => {
+  slice.forEach(({ item: p, origIdx }) => {
     const isEr = Boolean(p.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${p.structure || ''} ${p.bed || ''}`);
     const bed = `${isEr ? 'ER ' : ''}${p.bed || 'Bed'}`.slice(0, 15);
     const nm = (p.name || p.nameEn || p.mrn || 'Patient').slice(0, 22);
     rows.push([
       {
         text: `🛏 ${bed} — ${nm}`,
-        callback_data: `cc:dc_p:${sid}:${idx}`,
+        callback_data: `cc:dc_p:${sid}:${origIdx}`,
       },
     ]);
   });
+  const navRow = buildPaginationRow(`cc:dc_pg:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
   rows.push([
     { text: '🔎 Search Room/MRN', callback_data: `cc:dc_s:${sid}` },
     { text: '📋 Recent Calls', callback_data: `cc:dc_l:${sid}` },
@@ -883,7 +927,8 @@ export function buildDoctorCallPatientListView(
 }
 
 export function buildDoctorCallGroupView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const p = session.doctorCallPatients?.[session.selectedDoctorCallPatientIdx ?? -1];
@@ -891,6 +936,8 @@ export function buildDoctorCallGroupView(
     return buildDoctorCallPatientListView(session);
   }
   const groups = session.doctorCallGroups || [];
+  const { slice, page, totalPages } = paginateList(groups, requestedPage, 12);
+  const pageNote = totalPages > 1 ? ` (Page ${page + 1}/${totalPages})` : '';
   const isEr = Boolean(p.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${p.structure || ''} ${p.bed || ''}`);
   const lines = [
     `📞 Doctor Call — ${isEr ? 'ER ' : ''}${p.bed || 'Bed N/A'}`,
@@ -899,18 +946,20 @@ export function buildDoctorCallGroupView(
     ...(p.admittingPhysician ? [`• Admitting Phys: ${p.admittingPhysician}`] : []),
     ...(p.structure ? [`• Unit: ${p.structure}`] : []),
     '',
-    'Select the Specialty / Doctor Call Group:',
+    `Select the Specialty / Doctor Call Group${pageNote}:`,
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (let i = 0; i < Math.min(groups.length, 16); i += 2) {
+  for (let i = 0; i < slice.length; i += 2) {
     const pair: Array<{ text: string; callback_data: string }> = [
-      { text: groups[i].name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${i}` },
+      { text: slice[i].item.name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${slice[i].origIdx}` },
     ];
-    if (i + 1 < groups.length) {
-      pair.push({ text: groups[i + 1].name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${i + 1}` });
+    if (i + 1 < slice.length) {
+      pair.push({ text: slice[i + 1].item.name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${slice[i + 1].origIdx}` });
     }
     rows.push(pair);
   }
+  const navRow = buildPaginationRow(`cc:dc_gp:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
   rows.push([
     { text: '⬅️ Back to Patients', callback_data: `cc:dc_b:${sid}` },
     { text: '❌ Close', callback_data: `cc:dc_x:${sid}` },

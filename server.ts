@@ -48,6 +48,7 @@ import {
   buildPhysicianPatientListView,
   buildPhysicianSectionView,
   getPhysicianAllowedDischargeButton,
+  sortDischargeReasonsWithPriority,
   type PhysicianSectionKey,
 } from './server/services/hmisPhysicianPortalService.js';
 import {
@@ -21693,6 +21694,34 @@ const telegramBotHandlers: TelegramBotHandlers = {
       const view = buildPhysicianConsultConfirmView(next);
       return { replyText: view.text, replyMarkup: view.replyMarkup };
     }
+    if (active.step === 'awaiting_pp_reason_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Physician Portal.' };
+      }
+      const q = String(text || '').trim().slice(0, 80);
+      const next = await store.saveSession({
+        ...active,
+        step: 'pp_patient',
+        portalData: { ...(active.portalData || {}), reasonFilter: q === '-' ? '' : q },
+      });
+      const view = buildPhysicianDischargeReasonView(next, 0);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
+    if (active.step === 'awaiting_pp_spec_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Physician Portal.' };
+      }
+      const q = String(text || '').trim().slice(0, 80);
+      const next = await store.saveSession({
+        ...active,
+        step: 'pp_patient',
+        portalData: { ...(active.portalData || {}), specFilter: q === '-' ? '' : q },
+      });
+      const view = buildPhysicianConsultSpecialtyView(next, 0);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
     if (active.step === 'awaiting_pi_search') {
       if (!_isOwner) {
         await store.deleteSession(active.sessionId);
@@ -21920,8 +21949,13 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'nd_b') {
         const next = await store.saveSession({ ...session, step: 'nd_list', pendingDischargeAction: undefined });
-        const view = buildNurseDischargeListView(next);
+        const view = buildNurseDischargeListView(next, 0);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'List', editMessageId: msgId };
+      }
+      if (op === 'nd_pg') {
+        const pg = Number(arg) || 0;
+        const view = buildNurseDischargeListView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
       }
       if (op === 'nd_p') {
         const idx = Number(arg);
@@ -22077,8 +22111,18 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'dc_b') {
         const next = await store.saveSession({ ...session, step: 'dc_list', selectedDoctorCallGroupIdx: undefined });
-        const view = buildDoctorCallPatientListView(next);
+        const view = buildDoctorCallPatientListView(next, 0);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Patients', editMessageId: msgId };
+      }
+      if (op === 'dc_pg') {
+        const pg = Number(arg) || 0;
+        const view = buildDoctorCallPatientListView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'dc_gp') {
+        const pg = Number(arg) || 0;
+        const view = buildDoctorCallGroupView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
       }
       if (op === 'dc_p') {
         const idx = Number(arg);
@@ -22224,8 +22268,51 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'pp_b') {
         const next = await store.saveSession({ ...session, step: 'pp_list' });
-        const view = buildPhysicianPatientListView(next);
+        const view = buildPhysicianPatientListView(next, 0);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Patients', editMessageId: msgId };
+      }
+      if (op === 'pp_pg') {
+        const pg = Number(arg) || 0;
+        const view = buildPhysicianPatientListView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'pp_dop') {
+        const pg = Number(arg) || 0;
+        const view = buildPhysicianDischargeReasonView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'pp_dos') {
+        await store.saveSession({ ...session, step: 'awaiting_pp_reason_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a keyword to filter Discharge Reasons (e.g. normal, dama, transfer, death — or "-" to clear):',
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Reasons', callback_data: `cc:pp_dop:${sid}:0` }]] },
+          callbackToast: 'Filter reason',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pp_doclr') {
+        const next = await store.saveSession({ ...session, portalData: { ...pp, reasonFilter: '' } });
+        const view = buildPhysicianDischargeReasonView(next, 0);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Cleared', editMessageId: msgId };
+      }
+      if (op === 'pp_csp') {
+        const pg = Number(arg) || 0;
+        const view = buildPhysicianConsultSpecialtyView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'pp_css') {
+        await store.saveSession({ ...session, step: 'awaiting_pp_spec_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a keyword to filter Specialties (e.g. cardio, neuro, icu — or "-" to clear):',
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Specialties', callback_data: `cc:pp_csp:${sid}:0` }]] },
+          callbackToast: 'Filter specialty',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pp_csclr') {
+        const next = await store.saveSession({ ...session, portalData: { ...pp, specFilter: '' } });
+        const view = buildPhysicianConsultSpecialtyView(next, 0);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Cleared', editMessageId: msgId };
       }
       if (op === 'pp_p') {
         const idx = Number(arg);
@@ -22476,8 +22563,13 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'pi_b') {
         const next = await store.saveSession({ ...session, step: 'pi_list' });
-        const view = buildInvoiceListView(next);
+        const view = buildInvoiceListView(next, 0);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Invoices', editMessageId: msgId };
+      }
+      if (op === 'pi_pg') {
+        const pg = Number(arg) || 0;
+        const view = buildInvoiceListView(session, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
       }
       if (op === 'pi_i') {
         const idx = Number(arg);
@@ -23963,12 +24055,12 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
     }
 
     if (event === 'pp_discharge_options' && session) {
-      const reasons = Array.isArray(body.reasons) ? body.reasons : [];
+      const reasons = sortDischargeReasonsWithPriority(Array.isArray(body.reasons) ? body.reasons : []);
       const next = await store.saveSession({
         ...session,
-        portalData: { ...(session.portalData || {}), dischargeReasons: reasons },
+        portalData: { ...(session.portalData || {}), dischargeReasons: reasons, reasonFilter: '' },
       });
-      const view = buildPhysicianDischargeReasonView(next);
+      const view = buildPhysicianDischargeReasonView(next, 0);
       const targetMsgId = Number(body.statusMessageId ?? session.statusMessageId);
       if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
         try {

@@ -11294,7 +11294,7 @@ def hmis_pp_list_patients(search: str = "") -> list[dict[str, Any]]:
                 "admissionDate": str(ep0.get("date") or "").strip(),
                 "admissionStatus": ep_type,
             })
-    return out[:15]
+    return out[:100]
 
 
 def _hmis_pp_get_orders_master(pguid: str, eguid: str, cguid: str) -> dict[str, Any]:
@@ -11646,16 +11646,21 @@ def hmis_pp_execute_discharge(
             msg = "Medical Discharge Order canceled in HMIS Physician Portal."
         else:
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            now_cairo = get_cairo_now()
+            reason_id = (reason or {}).get("id") or None
             payload = {
                 "DischargeOrderGUID": str(uuid.uuid4()),
                 "PatientGUID": pguid,
                 "EpisodeGUID": eguid,
                 "AdmissionDate": patient.get("admissionDate") or now_iso,
-                "DischargeReasonGUID": (reason or {}).get("id") or None,
+                "DischargeReasonGUID": reason_id,
                 "DischargeDate": now_iso,
+                "DischargeTime": now_cairo.strftime("%I:%M %p"),
                 "CreatedBy": uid,
                 "CreatedByName": "Telegram Admin",
             }
+            if str(reason_id or "").strip().lower() == "death":
+                payload["DeathDate"] = now_iso
             _hmis_post_json("MedicalModuleFinal/api/PhysicianPortal/InsertDischargeOrder", payload, timeout=30)
             msg = f"Medical Discharge Order inserted ({(reason or {}).get('name') or 'Routine'})."
         return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": msg}
@@ -11839,7 +11844,7 @@ def hmis_pi_list_open() -> list[dict[str, Any]]:
             "from": "",
             "to": "",
             "pageIndex": 1,
-            "pageSize": 50,
+            "pageSize": 120,
         },
         timeout=45,
     )
@@ -11848,7 +11853,7 @@ def hmis_pi_list_open() -> list[dict[str, Any]]:
     out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
     out = _hmis_pi_enrich_beds(out)
     out.sort(key=_hmis_pi_sort_key)
-    return out[:24]
+    return out[:100]
 
 
 def hmis_pi_list_pending() -> list[dict[str, Any]]:
@@ -11876,7 +11881,7 @@ def hmis_pi_list_pending() -> list[dict[str, Any]]:
                     "from": "",
                     "to": "",
                     "pageIndex": 1,
-                    "pageSize": 50,
+                    "pageSize": 120,
                 },
                 timeout=45,
             )
@@ -11887,7 +11892,7 @@ def hmis_pi_list_pending() -> list[dict[str, Any]]:
             pass
     out = _hmis_pi_enrich_beds(out)
     out.sort(key=_hmis_pi_sort_key)
-    return out[:24]
+    return out[:100]
 
 
 def hmis_pi_search(query: str) -> list[dict[str, Any]]:

@@ -1,5 +1,5 @@
 import type { TelegramInlineKeyboardMarkup } from './telegramCommandCenter.js';
-import type { HmisCrawlerSession } from './hmisCrawlerService.js';
+import { buildPaginationRow, paginateList, type HmisCrawlerSession } from './hmisCrawlerService.js';
 
 export interface PatientInvoiceSummary {
   invoiceGuid: string;
@@ -92,7 +92,8 @@ function getPiData(session: HmisCrawlerSession): Record<string, any> {
 }
 
 export function buildInvoiceListView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const pi = getPiData(session);
@@ -105,16 +106,18 @@ export function buildInvoiceListView(
     : 'Pending Invoices';
   const admCount = invoices.filter((x) => isInvoiceAdmitted(x)).length;
   const outCount = invoices.length - admCount;
+  const { slice, page, totalPages } = paginateList(invoices, requestedPage, 12);
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   const countsLine = invoices.length > 0 ? `• Admitted: ${admCount} · Out: ${outCount}` : '';
   const lines = [
-    `💳 HMIS Patient Invoices — ${modeLabel} (${invoices.length})`,
+    `💳 HMIS Patient Invoices — ${modeLabel} (${invoices.length}${pageNote})`,
     ...(countsLine ? [countsLine] : []),
     invoices.length > 0
       ? 'Tap an invoice to view details or run actions:'
       : 'No invoices found. Switch between Open/Pending or tap Search.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  invoices.slice(0, 12).forEach((inv, idx) => {
+  slice.forEach(({ item: inv, origIdx }) => {
     const isEr = isInvoiceEr(inv);
     const isAdm = isInvoiceAdmitted(inv);
     let prefix: string;
@@ -128,8 +131,10 @@ export function buildInvoiceListView(
         : `Out${inv.invoiceNo ? ` #${inv.invoiceNo}` : ''}`;
     }
     const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, 22);
-    rows.push([{ text: `${prefix} — ${nm}`, callback_data: `cc:pi_i:${sid}:${idx}` }]);
+    rows.push([{ text: `${prefix} — ${nm}`, callback_data: `cc:pi_i:${sid}:${origIdx}` }]);
   });
+  const navRow = buildPaginationRow(`cc:pi_pg:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
   rows.push([
     { text: listMode === 'open' ? '📂 Open ✓' : '📂 Open Invoices', callback_data: `cc:pi_mode:${sid}:open` },
     { text: listMode === 'pending' ? '⏳ Pending ✓' : '⏳ Pending Invoices', callback_data: `cc:pi_mode:${sid}:pending` },

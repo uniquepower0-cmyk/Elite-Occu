@@ -30,10 +30,13 @@ import { TelegramBotService, type TelegramUpdate } from './services/telegramBotS
 import { buildAdminInlineKeyboard, buildPatient360InlineKeyboard } from './services/telegramCommandCenter';
 import {
   buildPhysicianConsultConfirmView,
+  buildPhysicianConsultSpecialtyView,
   buildPhysicianDischargeConfirmView,
+  buildPhysicianDischargeReasonView,
   buildPhysicianNoteConfirmView,
   buildPhysicianPatientHubView,
   buildPhysicianPatientListView,
+  sortDischargeReasonsWithPriority,
 } from './services/hmisPhysicianPortalService';
 import {
   buildInvoiceActionConfirmView,
@@ -395,6 +398,46 @@ describe('hmisCrawlerService helpers', () => {
     expect(mixedList.replyMarkup.inline_keyboard[1][0].text).toContain('🛏 401');
     expect(mixedList.replyMarkup.inline_keyboard[2][0].text).toContain('Out #103');
     expect(buildInvoiceHubView(piMixedSession).text).toContain('Out (Not Admitted)');
+
+    // Verify NormalDischarge pinned #1 + multi-page pagination & filtering across 62 reasons + specialties + invoices
+    const raw62 = Array.from({ length: 61 }, (_, i) => ({ id: `Reason_${i + 1}`, name: `Alpha Reason ${String(i + 1).padStart(2, '0')}` }));
+    raw62.push({ id: 'NormalDischarge', name: 'Normal Discharge' });
+    const sorted62 = sortDischargeReasonsWithPriority(raw62);
+    expect(sorted62[0].id).toBe('NormalDischarge');
+    const ppReasonsSession: HmisCrawlerSession = {
+      ...ppSession,
+      portalData: {
+        ...ppSession.portalData,
+        dischargeReasons: sorted62,
+        specialties: Array.from({ length: 30 }, (_, i) => ({ id: `sp_${i}`, name: i === 25 ? 'Cardiology' : `Specialty ${i}` })),
+      },
+    };
+    const rPage0 = buildPhysicianDischargeReasonView(ppReasonsSession, 0);
+    const rPage5 = buildPhysicianDischargeReasonView(ppReasonsSession, 5);
+    expect(rPage0.text).toContain('Page 1/6');
+    expect(rPage0.replyMarkup.inline_keyboard[0][0].text).toBe('Normal Discharge');
+    expect(rPage0.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data)).toContain('cc:pp_dop:pp_12345678:1');
+    expect(rPage5.text).toContain('Page 6/6');
+    expect(rPage5.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data)).toContain('cc:pp_dop:pp_12345678:4');
+
+    const rFiltered = buildPhysicianDischargeReasonView(
+      { ...ppReasonsSession, portalData: { ...ppReasonsSession.portalData, reasonFilter: 'normal' } },
+      0
+    );
+    expect(rFiltered.replyMarkup.inline_keyboard[0][0].callback_data).toBe('cc:pp_dor:pp_12345678:0');
+
+    const sFiltered = buildPhysicianConsultSpecialtyView(
+      { ...ppReasonsSession, portalData: { ...ppReasonsSession.portalData, specFilter: 'cardio' } },
+      0
+    );
+    expect(sFiltered.replyMarkup.inline_keyboard[0][0].text).toBe('Cardiology');
+    expect(sFiltered.replyMarkup.inline_keyboard[0][0].callback_data).toBe('cc:pp_cs:pp_12345678:25');
+
+    for (const v of [rPage0, rPage5, rFiltered, sFiltered]) {
+      for (const b of v.replyMarkup.inline_keyboard.flat()) {
+        expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
+    }
 
     // Verify strict conditional Physician Portal discharge button rules
     const hubActive = buildPhysicianPatientHubView({

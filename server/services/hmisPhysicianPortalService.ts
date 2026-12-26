@@ -1,5 +1,5 @@
 import type { TelegramInlineKeyboardMarkup } from './telegramCommandCenter.js';
-import type { HmisCrawlerSession } from './hmisCrawlerService.js';
+import { buildPaginationRow, paginateList, type HmisCrawlerSession } from './hmisCrawlerService.js';
 
 export interface PhysicianPortalPatient {
   patientGuid: string;
@@ -47,26 +47,63 @@ function getPpData(session: HmisCrawlerSession): Record<string, any> {
   return (session.portalData && typeof session.portalData === 'object' ? session.portalData : {}) as Record<string, any>;
 }
 
+const PRIORITY_DISCHARGE_REASON_IDS = [
+  'normaldischarge',
+  'transfertoanotherfacility',
+  'dama financial',
+  'dama personal',
+  'death',
+  'home care',
+  'refer to opd',
+  'wrongadmission',
+];
+
+export function sortDischargeReasonsWithPriority(
+  reasons: PhysicianLookupOption[]
+): PhysicianLookupOption[] {
+  const rank = (r: PhysicianLookupOption): number => {
+    const idLow = String(r.id || '').trim().toLowerCase();
+    const nmLow = String(r.name || '').trim().toLowerCase();
+    const idxId = PRIORITY_DISCHARGE_REASON_IDS.indexOf(idLow);
+    if (idxId >= 0) return idxId;
+    if (nmLow.includes('normal discharge')) return 0;
+    const idxNm = PRIORITY_DISCHARGE_REASON_IDS.indexOf(nmLow);
+    if (idxNm >= 0) return idxNm;
+    return 999;
+  };
+  return [...reasons].sort((a, b) => {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra !== rb) return ra - rb;
+    return a.name.localeCompare(b.name);
+  });
+}
+
 export function buildPhysicianPatientListView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const pp = getPpData(session);
   const patients: PhysicianPortalPatient[] = Array.isArray(pp.patients) ? pp.patients : [];
   const searchNote = pp.search ? `\n• Filter: "${pp.search}"` : '';
+  const { slice, page, totalPages } = paginateList(patients, requestedPage, 12);
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   const lines = [
-    `🩺 HMIS Physician Portal (${patients.length} patient${patients.length === 1 ? '' : 's'})${searchNote}`,
+    `🩺 HMIS Physician Portal (${patients.length} patient${patients.length === 1 ? '' : 's'}${pageNote})${searchNote}`,
     patients.length > 0
       ? 'Tap a patient to open their Physician Portal clinical hub:'
       : 'No patients matched. Tap Search to look up any patient by Name or MRN.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  patients.slice(0, 12).forEach((p, idx) => {
+  slice.forEach(({ item: p, origIdx }) => {
     const isEr = isPhysicianErPatient(p);
     const prefix = p.bed ? `${isEr ? 'ER ' : ''}🛏 ${p.bed.slice(0, 10)} — ` : (isEr ? 'ER — ' : '');
     const label = `${prefix}${(p.name || p.mrn || 'Patient').slice(0, 24)}`;
-    rows.push([{ text: label, callback_data: `cc:pp_p:${sid}:${idx}` }]);
+    rows.push([{ text: label, callback_data: `cc:pp_p:${sid}:${origIdx}` }]);
   });
+  const navRow = buildPaginationRow(`cc:pp_pg:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
   rows.push([
     { text: '🔎 Search Name/MRN', callback_data: `cc:pp_s:${sid}` },
     { text: '🔄 Active Inpatients', callback_data: `cc:pp_r:${sid}` },
@@ -167,27 +204,47 @@ export function buildPhysicianSectionView(
 }
 
 export function buildPhysicianDischargeReasonView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const pp = getPpData(session);
   const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
-  const reasons: PhysicianLookupOption[] = Array.isArray(pp.dischargeReasons) ? pp.dischargeReasons : [];
+  const rawReasons: PhysicianLookupOption[] = Array.isArray(pp.dischargeReasons) ? pp.dischargeReasons : [];
   if (!p) return buildPhysicianPatientListView(session);
+  const filterQ = String(pp.reasonFilter || '').trim().toLowerCase();
+  const indexed = rawReasons
+    .map((item, origIdx) => ({ item, origIdx }))
+    .filter(({ item }) => !filterQ || item.name.toLowerCase().includes(filterQ) || item.id.toLowerCase().includes(filterQ));
+  const { slice, page, totalPages } = paginateList(indexed, requestedPage, 12);
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (let i = 0; i < Math.min(reasons.length, 12); i += 2) {
-    const pair = [{ text: reasons[i].name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${i}` }];
-    if (i + 1 < reasons.length) {
-      pair.push({ text: reasons[i + 1].name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${i + 1}` });
+  for (let i = 0; i < slice.length; i += 2) {
+    const a = slice[i].item;
+    const pair = [{ text: a.item.name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${a.origIdx}` }];
+    if (i + 1 < slice.length) {
+      const b = slice[i + 1].item;
+      pair.push({ text: b.item.name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${b.origIdx}` });
     }
     rows.push(pair);
   }
+  const navRow = buildPaginationRow(`cc:pp_dop:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
+  rows.push(
+    filterQ
+      ? [
+          { text: '🔎 Filter Reason', callback_data: `cc:pp_dos:${sid}` },
+          { text: '🧹 Clear Filter', callback_data: `cc:pp_doclr:${sid}` },
+        ]
+      : [{ text: '🔎 Filter Reason', callback_data: `cc:pp_dos:${sid}` }]
+  );
   rows.push([
     { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sid}` },
     { text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` },
   ]);
+  const filterNote = filterQ ? `\n• Filter: "${pp.reasonFilter}" (${indexed.length}/${rawReasons.length})` : ` (${rawReasons.length} causes)`;
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   return {
-    text: `🏥 Medical Discharge Order — ${p.name} (${p.mrn})\nSelect Discharge Reason:`,
+    text: `🏥 Medical Discharge Order — ${p.name} (${p.mrn})${filterNote}${pageNote}\nSelect Discharge Reason:`,
     replyMarkup: { inline_keyboard: rows },
   };
 }
@@ -269,27 +326,47 @@ export function buildPhysicianNoteConfirmView(
 }
 
 export function buildPhysicianConsultSpecialtyView(
-  session: HmisCrawlerSession
+  session: HmisCrawlerSession,
+  requestedPage = 0
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const pp = getPpData(session);
   const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
-  const specs: PhysicianLookupOption[] = Array.isArray(pp.specialties) ? pp.specialties : [];
+  const rawSpecs: PhysicianLookupOption[] = Array.isArray(pp.specialties) ? pp.specialties : [];
   if (!p) return buildPhysicianPatientListView(session);
+  const filterQ = String(pp.specFilter || '').trim().toLowerCase();
+  const indexed = rawSpecs
+    .map((item, origIdx) => ({ item, origIdx }))
+    .filter(({ item }) => !filterQ || item.name.toLowerCase().includes(filterQ));
+  const { slice, page, totalPages } = paginateList(indexed, requestedPage, 12);
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
-  for (let i = 0; i < Math.min(specs.length, 16); i += 2) {
-    const pair = [{ text: specs[i].name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${i}` }];
-    if (i + 1 < specs.length) {
-      pair.push({ text: specs[i + 1].name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${i + 1}` });
+  for (let i = 0; i < slice.length; i += 2) {
+    const a = slice[i].item;
+    const pair = [{ text: a.item.name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${a.origIdx}` }];
+    if (i + 1 < slice.length) {
+      const b = slice[i + 1].item;
+      pair.push({ text: b.item.name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${b.origIdx}` });
     }
     rows.push(pair);
   }
+  const navRow = buildPaginationRow(`cc:pp_csp:${sid}`, page, totalPages);
+  if (navRow) rows.push(navRow);
+  rows.push(
+    filterQ
+      ? [
+          { text: '🔎 Filter Specialty', callback_data: `cc:pp_css:${sid}` },
+          { text: '🧹 Clear Filter', callback_data: `cc:pp_csclr:${sid}` },
+        ]
+      : [{ text: '🔎 Filter Specialty', callback_data: `cc:pp_css:${sid}` }]
+  );
   rows.push([
     { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sid}` },
     { text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` },
   ]);
+  const filterNote = filterQ ? `\n• Filter: "${pp.specFilter}" (${indexed.length}/${rawSpecs.length})` : ` (${rawSpecs.length})`;
+  const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   return {
-    text: `📨 Consultation Request — ${p.name} (${p.mrn})\nSelect Target Specialty:`,
+    text: `📨 Consultation Request — ${p.name} (${p.mrn})${filterNote}${pageNote}\nSelect Target Specialty:`,
     replyMarkup: { inline_keyboard: rows },
   };
 }
