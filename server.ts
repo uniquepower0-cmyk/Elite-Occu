@@ -53,6 +53,7 @@ import {
   buildInvoiceActionConfirmView,
   buildInvoiceHubView,
   buildInvoiceListView,
+  buildInvoiceModePickerView,
   buildInvoiceNoteConfirmView,
   buildInvoiceSectionView,
   INVOICE_ACTION_LABELS,
@@ -22377,7 +22378,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
         const session: HmisCrawlerSession = {
           sessionId: generateShortId('pi'),
           chatId: String(chatId),
-          step: 'pi_list',
+          step: 'pi_home',
           createdAt: nowIso,
           updatedAt: nowIso,
           selectedTypes: [],
@@ -22386,15 +22387,11 @@ const telegramBotHandlers: TelegramBotHandlers = {
           portalData: {},
         };
         await store.saveSession(session);
-        await store.enqueueJob({
-          action: 'pi_pending',
-          sessionId: session.sessionId,
-          chatId: String(chatId),
-          payload: { statusMessageId: msgId ?? null },
-        });
+        const view = buildInvoiceModePickerView(session.sessionId);
         return {
-          replyText: '⏳ Loading pending Patient Invoices from HMIS Billing...',
-          callbackToast: 'Loading...',
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: 'Patient Invoices',
           editMessageId: msgId,
         };
       }
@@ -22416,6 +22413,26 @@ const telegramBotHandlers: TelegramBotHandlers = {
       if (op === 'pi_x') {
         await store.deleteSession(sid);
         return { replyText: 'Patient Invoices menu closed.', callbackToast: 'Closed', editMessageId: msgId };
+      }
+      if (op === 'pi_mode') {
+        const mode = arg === 'open' ? 'open' : 'pending';
+        await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          statusMessageId: msgId ?? session.statusMessageId,
+          portalData: { ...pi, search: '', listMode: mode },
+        });
+        await store.enqueueJob({
+          action: mode === 'open' ? 'pi_open' : 'pi_pending',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return {
+          replyText: mode === 'open' ? '⏳ Loading Open Invoices from HMIS Billing...' : '⏳ Loading Pending Invoices from HMIS Billing...',
+          callbackToast: mode === 'open' ? 'Open Invoices...' : 'Pending Invoices...',
+          editMessageId: msgId,
+        };
       }
       if (op === 'pi_r') {
         await store.saveSession({ ...session, step: 'pi_list', statusMessageId: msgId ?? session.statusMessageId, portalData: { ...pi, search: '' } });
@@ -24008,7 +24025,12 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
           dateMode: 'all',
         }),
         step: 'pi_list',
-        portalData: { ...(session?.portalData || {}), invoices, search: body.search || '' },
+        portalData: {
+          ...(session?.portalData || {}),
+          invoices,
+          search: body.search || '',
+          listMode: body.listMode || (body.search ? 'search' : session?.portalData?.listMode || 'pending'),
+        },
       };
       await store.saveSession(next);
       const view = buildInvoiceListView(next);

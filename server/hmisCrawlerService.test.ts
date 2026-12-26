@@ -39,6 +39,7 @@ import {
   buildInvoiceActionConfirmView,
   buildInvoiceHubView,
   buildInvoiceListView,
+  buildInvoiceModePickerView,
   buildInvoiceNoteConfirmView,
 } from './services/hmisPatientInvoiceService';
 
@@ -300,8 +301,9 @@ describe('hmisCrawlerService helpers', () => {
       selectedTypes: [],
       dateMode: 'all',
       portalData: {
-        invoices: [{ invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', status: 'Open', totalAmount: 15000, remaining: 3000 }],
-        selectedInvoice: { invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', status: 'Open', totalAmount: 15000, remaining: 3000 },
+        listMode: 'open',
+        invoices: [{ invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', bed: '401', structure: 'Floor 4', status: 'Opened', totalAmount: 15000, remaining: 3000 }],
+        selectedInvoice: { invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', bed: '401', structure: 'Floor 4', status: 'Opened', totalAmount: 15000, remaining: 3000 },
         pendingAction: 'full_recalc',
         pendingNote: 'Approved by duty manager',
       },
@@ -317,11 +319,15 @@ describe('hmisCrawlerService helpers', () => {
       buildPhysicianDischargeConfirmView(ppSession),
       buildPhysicianNoteConfirmView(ppSession),
       buildPhysicianConsultConfirmView(ppSession),
+      buildInvoiceModePickerView(piSession.sessionId),
       buildInvoiceListView(piSession),
       buildInvoiceHubView(piSession),
       buildInvoiceActionConfirmView(piSession),
       buildInvoiceNoteConfirmView(piSession),
     ];
+
+    expect(buildInvoiceHubView(piSession).text).toContain('Bed: 401 (Floor 4)');
+    expect(buildInvoiceListView(piSession).text).toContain('Open Invoices');
 
     for (const view of allViews) {
       expect(view.text.length).toBeGreaterThan(10);

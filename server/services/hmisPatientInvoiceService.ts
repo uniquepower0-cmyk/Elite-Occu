@@ -8,6 +8,8 @@ export interface PatientInvoiceSummary {
   invoiceNo?: string;
   mrn: string;
   patientName: string;
+  bed?: string;
+  structure?: string;
   status?: string;
   visitTypeGuid?: string;
   medicalEntityGuid?: string;
@@ -16,6 +18,29 @@ export interface PatientInvoiceSummary {
   patientShare?: number;
   remaining?: number;
   date?: string;
+}
+
+export function buildInvoiceModePickerView(
+  sessionId: string
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  return {
+    text: [
+      '💳 HMIS Patient Invoices',
+      'Choose which invoice list to open or search directly:',
+    ].join('\n'),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '📂 Open Invoices', callback_data: `cc:pi_mode:${sessionId}:open` },
+          { text: '⏳ Pending Invoices', callback_data: `cc:pi_mode:${sessionId}:pending` },
+        ],
+        [
+          { text: '🔎 Search Name / MRN / Inv#', callback_data: `cc:pi_s:${sessionId}` },
+        ],
+        [{ text: '❌ Close', callback_data: `cc:pi_x:${sessionId}` }],
+      ],
+    },
+  };
 }
 
 export type InvoiceSectionKey =
@@ -62,25 +87,32 @@ export function buildInvoiceListView(
   const sid = session.sessionId;
   const pi = getPiData(session);
   const invoices: PatientInvoiceSummary[] = Array.isArray(pi.invoices) ? pi.invoices : [];
-  const modeLabel = pi.search ? `Search: "${pi.search}"` : 'Pending Invoices';
+  const listMode = String(pi.listMode || (pi.search ? 'search' : 'pending'));
+  const modeLabel = pi.search
+    ? `Search: "${pi.search}"`
+    : listMode === 'open'
+    ? 'Open Invoices'
+    : 'Pending Invoices';
   const lines = [
     `💳 HMIS Patient Invoices — ${modeLabel} (${invoices.length})`,
     invoices.length > 0
       ? 'Tap an invoice to view details or run actions:'
-      : 'No invoices found. Tap Search to look up by Patient Name, MRN, or Invoice #.',
+      : 'No invoices found. Switch between Open/Pending or tap Search.',
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   invoices.slice(0, 12).forEach((inv, idx) => {
-    const code = inv.invoiceNo ? `#${inv.invoiceNo}` : inv.mrn || 'Inv';
-    const st = inv.status ? `[${inv.status.slice(0, 8)}] ` : '';
-    const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, 20);
-    rows.push([{ text: `${st}${code} — ${nm}`, callback_data: `cc:pi_i:${sid}:${idx}` }]);
+    const bedPart = inv.bed ? `🛏 ${inv.bed.slice(0, 10)}` : (inv.invoiceNo ? `#${inv.invoiceNo}` : inv.mrn || 'Inv');
+    const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, 22);
+    rows.push([{ text: `${bedPart} — ${nm}`, callback_data: `cc:pi_i:${sid}:${idx}` }]);
   });
   rows.push([
-    { text: '🔎 Search Name/MRN/Inv#', callback_data: `cc:pi_s:${sid}` },
-    { text: '🔄 Pending Invoices', callback_data: `cc:pi_r:${sid}` },
+    { text: listMode === 'open' ? '📂 Open ✓' : '📂 Open Invoices', callback_data: `cc:pi_mode:${sid}:open` },
+    { text: listMode === 'pending' ? '⏳ Pending ✓' : '⏳ Pending Invoices', callback_data: `cc:pi_mode:${sid}:pending` },
   ]);
-  rows.push([{ text: '❌ Close', callback_data: `cc:pi_x:${sid}` }]);
+  rows.push([
+    { text: '🔎 Search Name/MRN/Inv#', callback_data: `cc:pi_s:${sid}` },
+    { text: '❌ Close', callback_data: `cc:pi_x:${sid}` },
+  ]);
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: rows } };
 }
 
@@ -96,10 +128,11 @@ export function buildInvoiceHubView(
   const lines = [
     `💳 Patient Invoice — ${inv.patientName || 'Patient'}`,
     `• MRN: ${inv.mrn || 'N/A'}${inv.invoiceNo ? ` | Inv#: ${inv.invoiceNo}` : ''}`,
+    ...(inv.bed ? [`• Bed: ${inv.bed}${inv.structure ? ` (${inv.structure})` : ''}`] : []),
     ...(inv.status ? [`• Status: ${inv.status}`] : []),
     ...(inv.contractor ? [`• Contractor: ${inv.contractor}`] : []),
-    ...(inv.totalAmount !== undefined ? [`• Total: ${Number(inv.totalAmount).toLocaleString()} EGP`] : []),
-    ...(inv.remaining !== undefined ? [`• Remaining: ${Number(inv.remaining).toLocaleString()} EGP`] : []),
+    ...(inv.totalAmount ? [`• Net Total: ${Number(inv.totalAmount).toLocaleString()} EGP`] : []),
+    ...(inv.remaining ? [`• Remaining: ${Number(inv.remaining).toLocaleString()} EGP`] : []),
     '',
     'Select a financial view or action:',
   ];
@@ -144,7 +177,8 @@ export function buildInvoiceSectionView(
   bodyText: string
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const title = INVOICE_SECTION_LABELS[sectionKey] || sectionKey;
-  const header = `💳 ${title}\n• ${inv.patientName || 'Patient'} | MRN: ${inv.mrn || 'N/A'}${inv.invoiceNo ? ` | #${inv.invoiceNo}` : ''}\n`;
+  const bedPart = inv.bed ? ` | 🛏 ${inv.bed}` : '';
+  const header = `💳 ${title}\n• ${inv.patientName || 'Patient'} | MRN: ${inv.mrn || 'N/A'}${bedPart}${inv.invoiceNo ? ` | #${inv.invoiceNo}` : ''}\n`;
   const trimmed = (bodyText || 'No records found.').slice(0, 3400);
   return {
     text: `${header}\n${trimmed}`,

@@ -172,6 +172,7 @@ export interface HmisCrawlerJob {
     | 'pp_note_exec'
     | 'pp_consult_options'
     | 'pp_consult_exec'
+    | 'pi_open'
     | 'pi_pending'
     | 'pi_search'
     | 'pi_detail'

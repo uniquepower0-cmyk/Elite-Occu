@@ -10369,6 +10369,7 @@ def _hmis_edit_or_send_telegram_text_direct(
     text: str,
     status_msg_id: Any = None,
     post_fn: Optional[Any] = None,
+    reply_markup: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, str]:
     tok = _hmis_get_tg_token()
     if not tok:
@@ -10376,9 +10377,12 @@ def _hmis_edit_or_send_telegram_text_direct(
     poster = post_fn or _hmis_get_callback_session().post
     try:
         if status_msg_id is not None and str(status_msg_id).isdigit() and int(status_msg_id) > 0:
+            edit_body: dict[str, Any] = {"chat_id": str(chat_id), "message_id": int(status_msg_id), "text": text[:4096]}
+            if reply_markup is not None:
+                edit_body["reply_markup"] = reply_markup
             edit_res = poster(
                 f"https://api.telegram.org/bot{tok}/editMessageText",
-                json={"chat_id": str(chat_id), "message_id": int(status_msg_id), "text": text[:4096]},
+                json=edit_body,
                 timeout=20,
             )
             if 200 <= getattr(edit_res, "status_code", 0) < 300:
@@ -10386,9 +10390,12 @@ def _hmis_edit_or_send_telegram_text_direct(
             desc = str(getattr(edit_res, "text", "") or "").lower()
             if "message is not modified" in desc:
                 return True, ""
+        send_body: dict[str, Any] = {"chat_id": str(chat_id), "text": text[:4096]}
+        if reply_markup is not None:
+            send_body["reply_markup"] = reply_markup
         send_res = poster(
             f"https://api.telegram.org/bot{tok}/sendMessage",
-            json={"chat_id": str(chat_id), "text": text[:4096]},
+            json=send_body,
             timeout=20,
         )
         if 200 <= getattr(send_res, "status_code", 0) < 300:
@@ -11622,22 +11629,85 @@ def _hmis_pi_compact_invoice(row: dict[str, Any]) -> dict[str, Any]:
         "invoiceGuid": str(row.get("PatientInvoiceGUID") or row.get("InvoiceGUID") or row.get("ID") or "").strip(),
         "episodeGuid": str(row.get("PatientAdmissionGUID") or row.get("AdmissionGUID") or row.get("EpisodeGUID") or "").strip(),
         "patientGuid": str(row.get("PatientGUID") or "").strip(),
-        "invoiceNo": str(row.get("InvoiceNumber") or row.get("Code") or row.get("SeqID") or "").strip(),
+        "invoiceNo": str(row.get("PatientInvoiceCode") or row.get("InvoiceNumber") or row.get("Code") or row.get("SeqID") or "").strip(),
         "mrn": str(row.get("PatientBarcode") or row.get("PatientID") or row.get("MRN") or "").strip(),
         "patientName": str(row.get("EnglishFullName") or row.get("ArabicFullName") or row.get("PatientName") or "").strip(),
-        "status": str(row.get("Status") or row.get("InvoiceStatus") or row.get("StatusName") or "").strip(),
+        "bed": str(row.get("BedName_EN") or row.get("BedName") or row.get("RoomName") or "").strip(),
+        "structure": str(row.get("FloorStructureName_EN") or row.get("UnitName") or "").strip(),
+        "status": str(row.get("InvoiceStatus") or row.get("Status") or row.get("StatusName") or "").strip(),
         "visitTypeGuid": str(row.get("VisitTypeGUID") or row.get("EpisodeTypeGUID") or "Inpatient").strip(),
         "medicalEntityGuid": str(row.get("MedicalEntityGUID") or HMIS_MEDICAL_ENTITY).strip(),
-        "contractor": str(row.get("ContractorName") or row.get("CompanyName") or "").strip(),
-        "totalAmount": float(row.get("TotalAmount") or row.get("NetAmount") or 0),
-        "patientShare": float(row.get("PatientShare") or row.get("TotalPatientShare") or 0),
-        "remaining": float(row.get("Remaining") or row.get("RemainingAmount") or 0),
-        "date": str(row.get("InvoiceDate") or row.get("AdmissionDate") or "").strip(),
+        "contractor": str(row.get("ContractorName") or row.get("CompanyName") or row.get("ContractorType") or "").strip(),
+        "totalAmount": float(row.get("InvoiceNetAmount") or row.get("TotalNetAmount") or row.get("TotalAmount") or row.get("NetAmount") or 0),
+        "patientShare": float(row.get("PatientShareAfterDiscount") or row.get("PatientShare") or row.get("TotalPatientShare") or 0),
+        "remaining": float(row.get("CurrentRemaining") or row.get("TotalRemainingPaid") or row.get("Remaining") or row.get("RemainingAmount") or 0),
+        "date": str(row.get("DateFrom") or row.get("InvoiceDate") or row.get("AdmissionDate") or "").strip(),
     }
 
 
+def _hmis_pi_enrich_beds(invoices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enriches invoice records with live patient Bed & Unit from Nurse Portal occupied beds."""
+    if not invoices:
+        return invoices
+    try:
+        inpatients = hmis_list_nurse_inpatients(search="")
+        by_ep: dict[str, dict[str, Any]] = {}
+        by_pat: dict[str, dict[str, Any]] = {}
+        by_mrn: dict[str, dict[str, Any]] = {}
+        for p in inpatients:
+            if p.get("episodeGuid"):
+                by_ep[p["episodeGuid"].lower()] = p
+            if p.get("patientGuid"):
+                by_pat[p["patientGuid"].lower()] = p
+            if p.get("mrn"):
+                by_mrn[hmis_normalize_mrn_core(p["mrn"])] = p
+        for inv in invoices:
+            if inv.get("bed"):
+                continue
+            m = (
+                by_ep.get(str(inv.get("episodeGuid") or "").lower())
+                or by_pat.get(str(inv.get("patientGuid") or "").lower())
+                or by_mrn.get(hmis_normalize_mrn_core(inv.get("mrn") or ""))
+            )
+            if m:
+                inv["bed"] = str(m.get("bed") or "").strip()
+                if not inv.get("structure"):
+                    inv["structure"] = str(m.get("structure") or "").strip()
+    except Exception:
+        pass
+    return invoices
+
+
+def hmis_pi_list_open() -> list[dict[str, Any]]:
+    """Lists Open Invoices from BillingModule/api/PatientInvoice/GetInvoices (status=OpenedInvoices)."""
+    now_c = get_cairo_now()
+    dt_from = (now_c - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
+    dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    rows = _hmis_get_json(
+        "BillingModule/api/PatientInvoice/GetInvoices",
+        {
+            "EpisodeTypeGUID": "",
+            "Code": "",
+            "SelectedContractorGUID": "",
+            "SelectedEmployeeGUID": "",
+            "patientGUID": "",
+            "admission": "",
+            "status": "OpenedInvoices",
+            "from": dt_from,
+            "to": dt_to,
+            "pageIndex": 1,
+            "pageSize": 25,
+        },
+        timeout=45,
+    )
+    items = rows.get("Items") if isinstance(rows, dict) else (rows if isinstance(rows, list) else [])
+    out = [_hmis_pi_compact_invoice(r) for r in (items or []) if isinstance(r, dict)]
+    out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]][:15]
+    return _hmis_pi_enrich_beds(out)
+
+
 def hmis_pi_list_pending() -> list[dict[str, Any]]:
-    """Lists pending invoices from BillingModule/api/PatientInvoice/GetPendingInvoices."""
+    """Lists Pending Invoices from GetPendingInvoices (falling back to GetInvoices status=PendingInvoice)."""
     _tok, uid = _hmis_get_token_info(force_refresh=False)
     rows = _hmis_get_json(
         "BillingModule/api/PatientInvoice/GetPendingInvoices",
@@ -11645,7 +11715,35 @@ def hmis_pi_list_pending() -> list[dict[str, Any]]:
         timeout=45,
     )
     out = [_hmis_pi_compact_invoice(r) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
-    return [x for x in out if x["invoiceGuid"] or x["episodeGuid"]][:15]
+    out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
+    if not out:
+        try:
+            now_c = get_cairo_now()
+            dt_from = (now_c - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
+            dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            rows2 = _hmis_get_json(
+                "BillingModule/api/PatientInvoice/GetInvoices",
+                {
+                    "EpisodeTypeGUID": "",
+                    "Code": "",
+                    "SelectedContractorGUID": "",
+                    "SelectedEmployeeGUID": "",
+                    "patientGUID": "",
+                    "admission": "",
+                    "status": "PendingInvoice",
+                    "from": dt_from,
+                    "to": dt_to,
+                    "pageIndex": 1,
+                    "pageSize": 25,
+                },
+                timeout=45,
+            )
+            items2 = rows2.get("Items") if isinstance(rows2, dict) else (rows2 if isinstance(rows2, list) else [])
+            out = [_hmis_pi_compact_invoice(r) for r in (items2 or []) if isinstance(r, dict)]
+            out = [x for x in out if x["invoiceGuid"] or x["episodeGuid"]]
+        except Exception:
+            pass
+    return _hmis_pi_enrich_beds(out[:15])
 
 
 def hmis_pi_search(query: str) -> list[dict[str, Any]]:
@@ -11721,44 +11819,108 @@ def hmis_pi_search(query: str) -> list[dict[str, Any]]:
                             out.append(c)
         except Exception:
             pass
-    return out[:15]
+    return _hmis_pi_enrich_beds(out[:15])
 
 
-def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optional[tuple[str, bytes]]]:
-    """Fetches a read-only section for a Patient Invoice. Returns (text, optional_html_attachment)."""
+def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optional[tuple[str, str]]]:
+    """Fetches a read-only section for a Patient Invoice. Returns (text, optional_(filename, html_str))."""
     sec = str(section or "summary").strip().lower()
     iguid = str(inv.get("invoiceGuid") or "").strip()
     eguid = str(inv.get("episodeGuid") or "").strip()
     pguid = str(inv.get("patientGuid") or "").strip()
 
     if sec == "summary":
-        hdr = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceById", {"admissionGUIDOrInvoiceGUID": iguid or eguid}, timeout=30)
+        hdr = None
+        if eguid:
+            try:
+                hdr = _hmis_get_json(
+                    "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                    {"admissionGUID": eguid},
+                    timeout=60,
+                )
+            except Exception:
+                hdr = None
         if isinstance(hdr, list) and hdr:
             hdr = hdr[0]
-        rem = None
-        if pguid and iguid:
+        if not isinstance(hdr, dict):
+            hdr = _hmis_get_json(
+                "BillingModule/api/PatientInvoice/GetInvoiceById",
+                {"admissionGUIDOrInvoiceGUID": iguid or eguid},
+                timeout=30,
+            )
+            if isinstance(hdr, list) and hdr:
+                hdr = hdr[0]
+        rem_so = None
+        if pguid and (iguid or (isinstance(hdr, dict) and hdr.get("PatientInvoiceGUID"))):
             try:
-                rem = _hmis_get_json("BillingModule/api/PatientInvoice/GetSOInvoiceRemaining", {"Patient": pguid, "PatientInvoiceGUID": iguid}, timeout=25)
+                rem_so = _hmis_get_json(
+                    "BillingModule/api/PatientInvoice/GetSOInvoiceRemaining",
+                    {"Patient": pguid, "PatientInvoiceGUID": iguid or str(hdr.get("PatientInvoiceGUID") or "")},
+                    timeout=25,
+                )
             except Exception:
-                rem = None
+                rem_so = None
         lines: list[str] = []
         if isinstance(hdr, dict):
-            gross, disc, net, comp, pat, paid = _hmis_invoice_fees(hdr)
+            # Line-level fallback aggregation when header summary fields are 0
+            details = hdr.get("PatientInvoiceDetails") or hdr.get("Details") or []
+            fb_before = 0.0
+            fb_disc = 0.0
+            fb_after = 0.0
+            fb_pat = 0.0
+            fb_comp = 0.0
+            for ln in details if isinstance(details, list) else []:
+                if not isinstance(ln, dict):
+                    continue
+                orig = float(ln.get("OriginalAmount") or (float(ln.get("LinePrice") or ln.get("Price") or 0) * float(ln.get("Quantity") or 1)))
+                net_ln = float(ln.get("NetAmount") if ln.get("NetAmount") is not None else orig)
+                disc_ln = float(ln.get("ContractDiscount") or max(0.0, orig - net_ln))
+                ps, cs = _hmis_invoice_line_shares(ln, "inpatient")
+                fb_before += orig
+                fb_disc += disc_ln
+                fb_after += net_ln
+                fb_pat += ps
+                fb_comp += cs
+
+            tot_sf, _, _, tot_ms, _, _ = _hmis_invoice_fees(hdr)
+            gross = float(hdr.get("InvoiceTotal") or hdr.get("OriginalTotal") or fb_before)
+            disc = float(hdr.get("TotalContractDiscount") or fb_disc)
+            net = float(hdr.get("InvoiceNetAmount") or hdr.get("TotalNetAmount") or (fb_after + tot_sf + tot_ms))
+            comp = float(hdr.get("CompanyShareAfterDiscount") or hdr.get("CompanyShare") or fb_comp)
+            pat = float(hdr.get("PatientShareAfterDiscount") or hdr.get("PatientShare") or fb_pat)
+            paid = float(hdr.get("TotalPayments") or hdr.get("PaidAmount") or 0)
+            rem = float(hdr.get("CurrentRemaining") if hdr.get("CurrentRemaining") is not None else (hdr.get("TotalRemainingPaid") if hdr.get("TotalRemainingPaid") is not None else max(0.0, pat - paid)))
+
+            inv_code = str(hdr.get("PatientInvoiceCode") or hdr.get("SeqID") or hdr.get("InvoiceNumber") or inv.get("invoiceNo") or "Draft / Open").strip()
+            status = str(hdr.get("InvoiceStatus") or hdr.get("Status") or inv.get("status") or "N/A").strip()
+            contractor = str(hdr.get("ContractorName") or hdr.get("ContractorType") or inv.get("contractor") or ("Cash" if str(hdr.get("FinancialStatusGUID") or "") == "Cash" else "—")).strip()
+            bed_lbl = str(inv.get("bed") or hdr.get("BedName_EN") or hdr.get("BedName") or "").strip()
+            unit_lbl = str(inv.get("structure") or hdr.get("FloorStructureName_EN") or "").strip()
+
+            lines.append(f"• Invoice #: {inv_code}")
+            if bed_lbl:
+                lines.append(f"• Bed: {bed_lbl}" + (f" ({unit_lbl})" if unit_lbl else ""))
             lines.extend([
-                f"• Invoice #: {hdr.get('InvoiceNumber') or hdr.get('Code') or inv.get('invoiceNo') or 'N/A'}",
-                f"• Status: {hdr.get('Status') or hdr.get('InvoiceStatus') or inv.get('status') or 'N/A'}",
-                f"• Contractor: {hdr.get('ContractorName') or hdr.get('CompanyName') or inv.get('contractor') or 'Cash'}",
+                f"• Status: {status}",
+                f"• Contractor: {contractor}",
                 f"• Gross Total: {hmis_format_money(gross)} EGP",
                 f"• Discount: {hmis_format_money(disc)} EGP",
+            ])
+            if tot_sf > 0:
+                lines.append(f"• Service Fees: {hmis_format_money(tot_sf)} EGP")
+            if tot_ms > 0:
+                lines.append(f"• Medical Stamp: {hmis_format_money(tot_ms)} EGP")
+            lines.extend([
                 f"• Net Total: {hmis_format_money(net)} EGP",
                 f"• Company Share: {hmis_format_money(comp)} EGP",
                 f"• Patient Share: {hmis_format_money(pat)} EGP",
                 f"• Paid: {hmis_format_money(paid)} EGP",
+                f"• Remaining Balance: {hmis_format_money(rem)} EGP",
             ])
             if hdr.get("Notes") or hdr.get("InvoiceNotes"):
                 lines.append(f"• Note: {str(hdr.get('Notes') or hdr.get('InvoiceNotes')).strip()[:200]}")
-        if rem is not None:
-            lines.append(f"• SO Remaining: {rem}")
+        if rem_so not in (None, "", 0, 0.0):
+            lines.append(f"• SO Remaining: {rem_so}")
         return ("\n".join(lines) or "No invoice header details found."), None
 
     if sec == "payments":
@@ -11853,7 +12015,7 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
             [("Invoice", sec_html)],
         )
         fname = f"Invoice_{hmis_sanitize_filename(str(inv.get('mrn') or inv.get('invoiceNo') or 'patient'))}.html"
-        return "Printable HTML invoice generated and attached.", (fname, doc_html.encode("utf-8"))
+        return "Printable HTML invoice generated and attached.", (fname, doc_html)
 
     return f"Unsupported invoice section: {sec}", None
 
@@ -12010,6 +12172,31 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
 
         if action == "nurse_doctor_call_recent":
             calls = hmis_list_recent_doctor_calls(days=int(payload.get("days") or 2))
+            if _hmis_get_tg_token():
+                lines = [f"📋 Recent HMIS Doctor Calls ({len(calls)})"]
+                if not calls:
+                    lines.append("No Doctor Calls found in the last 48 hours.")
+                else:
+                    for i, c in enumerate(calls[:10], 1):
+                        dt = str(c.get("date") or "").replace("T", " ").split(".")[0]
+                        summary_line = str(c.get("content") or "").replace("\r\n", " | ").replace("\r", " | ").replace("\n", " | ")[:95]
+                        lines.append(f"{i}. [{c.get('status') or 'Open'}] {c.get('groupName') or 'DoctorCall'} · {dt}\n   {summary_line}")
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "⬅️ Back to Patients", "callback_data": f"cc:dc_b:{session_id}"},
+                            {"text": "❌ Close", "callback_data": f"cc:dc_x:{session_id}"},
+                        ]
+                    ]
+                }
+                ok_d, _err_d = _hmis_edit_or_send_telegram_text_direct(
+                    chat_id=chat_id,
+                    text="\n".join(lines),
+                    status_msg_id=payload.get("statusMessageId"),
+                    reply_markup=markup,
+                )
+                if ok_d:
+                    return
             _hmis_post_callback({
                 "event": "nurse_doctor_call_recent",
                 "sessionId": session_id,
@@ -12058,6 +12245,35 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
             sec = str(payload.get("section") or "overview").strip()
             body_text = hmis_pp_get_section(patient, sec)
+            if _hmis_get_tg_token():
+                sec_labels = {
+                    "overview": "📋 Clinical Overview",
+                    "vitals": "💓 Vital Signs",
+                    "allergies_dx": "⚠️ Allergies & Dx",
+                    "meds": "💊 Active Meds",
+                    "notes": "📝 Progress Notes",
+                    "orders": "🧪 Orders (Lab/Rad/Surg)",
+                    "attachments": "📎 Attachments",
+                }
+                bed_s = f" | {patient.get('bed')}" if patient.get("bed") else ""
+                hdr_txt = f"🩺 {sec_labels.get(sec, sec)}\n• {patient.get('name') or 'Patient'} | MRN: {patient.get('mrn') or 'N/A'}{bed_s}\n\n{(body_text or 'No records found.')[:3400]}"
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔄 Refresh", "callback_data": f"cc:pp_sec:{session_id}:{sec}"},
+                            {"text": "⬅️ Patient Hub", "callback_data": f"cc:pp_hub:{session_id}"},
+                        ],
+                        [{"text": "❌ Close", "callback_data": f"cc:pp_x:{session_id}"}],
+                    ]
+                }
+                ok_d, _err_d = _hmis_edit_or_send_telegram_text_direct(
+                    chat_id=chat_id,
+                    text=hdr_txt,
+                    status_msg_id=payload.get("statusMessageId"),
+                    reply_markup=markup,
+                )
+                if ok_d:
+                    return
             _hmis_post_callback({
                 "event": "pp_section",
                 "sessionId": session_id,
@@ -12131,15 +12347,17 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             })
             return
 
-        if action in ("pi_pending", "pi_search"):
+        if action in ("pi_open", "pi_pending", "pi_search"):
             q = str(payload.get("search") or "").strip() if action == "pi_search" else ""
-            invoices = hmis_pi_search(q) if q else hmis_pi_list_pending()
+            list_mode = "search" if q else ("open" if action == "pi_open" else "pending")
+            invoices = hmis_pi_search(q) if q else (hmis_pi_list_open() if action == "pi_open" else hmis_pi_list_pending())
             _hmis_post_callback({
                 "event": "pi_list",
                 "sessionId": session_id,
                 "chatId": chat_id,
                 "statusMessageId": payload.get("statusMessageId"),
                 "search": q,
+                "listMode": list_mode,
                 "invoices": invoices,
             })
             return
@@ -12149,13 +12367,42 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             sec = str(payload.get("section") or "summary").strip()
             body_text, html_att = hmis_pi_get_section(inv, sec)
             if html_att and _hmis_get_tg_token():
-                fname, fbytes = html_att
+                fname, html_str = html_att
                 _hmis_send_telegram_document_direct(
                     chat_id=chat_id,
-                    filename=fname,
-                    content_bytes=fbytes,
+                    file_name=fname,
                     caption=f"🖨 Patient Invoice — {inv.get('patientName') or inv.get('mrn')}",
+                    html_content=html_str,
                 )
+            if _hmis_get_tg_token():
+                sec_labels = {
+                    "summary": "💰 Summary & Balance",
+                    "payments": "💳 Payment History",
+                    "discounts": "🏷 Discounts & Packages",
+                    "non_reviewed": "🔎 Non-Reviewed / Approvals",
+                    "log": "📜 Invoice Log",
+                    "print_html": "🖨 Print HTML Invoice",
+                }
+                bed_s = f" | 🛏 {inv.get('bed')}" if inv.get("bed") else ""
+                inv_s = f" | #{inv.get('invoiceNo')}" if inv.get("invoiceNo") else ""
+                hdr_txt = f"💳 {sec_labels.get(sec, sec)}\n• {inv.get('patientName') or 'Patient'} | MRN: {inv.get('mrn') or 'N/A'}{bed_s}{inv_s}\n\n{(body_text or 'No records found.')[:3400]}"
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔄 Refresh", "callback_data": f"cc:pi_sec:{session_id}:{sec}"},
+                            {"text": "⬅️ Invoice Hub", "callback_data": f"cc:pi_hub:{session_id}"},
+                        ],
+                        [{"text": "❌ Close", "callback_data": f"cc:pi_x:{session_id}"}],
+                    ]
+                }
+                ok_d, _err_d = _hmis_edit_or_send_telegram_text_direct(
+                    chat_id=chat_id,
+                    text=hdr_txt,
+                    status_msg_id=payload.get("statusMessageId"),
+                    reply_markup=markup,
+                )
+                if ok_d:
+                    return
             _hmis_post_callback({
                 "event": "pi_section",
                 "sessionId": session_id,
