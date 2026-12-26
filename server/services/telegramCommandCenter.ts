@@ -257,6 +257,11 @@ export function buildAdminInlineKeyboard(): TelegramInlineKeyboardMarkup {
       ],
       [
         { text: '🏥 Nurse Discharge (HMIS)', callback_data: 'cc:nd_open' },
+        { text: '📞 Doctor Call (HMIS)', callback_data: 'cc:dc_open' },
+      ],
+      [
+        { text: '🩺 Physician Portal', callback_data: 'cc:pp_open' },
+        { text: '💳 Patient Invoices', callback_data: 'cc:pi_open' },
       ],
     ],
   };

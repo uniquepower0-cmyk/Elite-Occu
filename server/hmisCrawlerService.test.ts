@@ -1,6 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   buildDatePickerView,
+  buildDoctorCallConfirmView,
+  buildDoctorCallGroupView,
+  buildDoctorCallPatientListView,
+  buildDoctorCallRecentView,
   buildEpisodePickerView,
   buildHmisPdfButtonMarkup,
   buildNurseDischargeCaseView,
@@ -24,6 +28,19 @@ import {
 } from './services/hmisCrawlerService';
 import { TelegramBotService, type TelegramUpdate } from './services/telegramBotService';
 import { buildAdminInlineKeyboard, buildPatient360InlineKeyboard } from './services/telegramCommandCenter';
+import {
+  buildPhysicianConsultConfirmView,
+  buildPhysicianDischargeConfirmView,
+  buildPhysicianNoteConfirmView,
+  buildPhysicianPatientHubView,
+  buildPhysicianPatientListView,
+} from './services/hmisPhysicianPortalService';
+import {
+  buildInvoiceActionConfirmView,
+  buildInvoiceHubView,
+  buildInvoiceListView,
+  buildInvoiceNoteConfirmView,
+} from './services/hmisPatientInvoiceService';
 
 describe('hmisCrawlerService helpers', () => {
   it('parses /hmis command queries and normalizes Arabic-Indic digits & dates', () => {
@@ -215,6 +232,99 @@ describe('hmisCrawlerService helpers', () => {
     );
     expect(confirmView.text).toContain('No patient SMS will be sent');
     for (const view of [listView, caseView, confirmView]) {
+      for (const b of view.replyMarkup.inline_keyboard.flat()) {
+        expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
+    }
+  });
+
+  it('builds Doctor Call, Physician Portal, and Patient Invoices views with valid /admin buttons & callbacks <= 64 bytes', () => {
+    const adminCallbacks = buildAdminInlineKeyboard().inline_keyboard.flat().map((b) => b.callback_data);
+    expect(adminCallbacks).toContain('cc:nd_open');
+    expect(adminCallbacks).toContain('cc:dc_open');
+    expect(adminCallbacks).toContain('cc:pp_open');
+    expect(adminCallbacks).toContain('cc:pi_open');
+
+    const now = new Date().toISOString();
+    const dcSession: HmisCrawlerSession = {
+      sessionId: 'dc_12345678',
+      chatId: '999',
+      step: 'dc_list',
+      createdAt: now,
+      updatedAt: now,
+      selectedTypes: [],
+      dateMode: 'all',
+      doctorCallPatients: [
+        {
+          episodeGuid: 'ep-1',
+          bedGuid: 'bed-1',
+          patientGuid: 'pat-1',
+          floorStructureGuid: 'fs-1',
+          mrn: '31550',
+          name: 'Ahmed Ali',
+          bed: 'Room 401',
+          admittingPhysician: 'Dr. Mounir',
+        },
+      ],
+      doctorCallGroups: [{ groupGuid: 'grp-1', name: 'الباطنه' }],
+      selectedDoctorCallPatientIdx: 0,
+      selectedDoctorCallGroupIdx: 0,
+      doctorCallNote: 'Urgent BP check',
+    };
+
+    const ppSession: HmisCrawlerSession = {
+      sessionId: 'pp_12345678',
+      chatId: '999',
+      step: 'pp_patient',
+      createdAt: now,
+      updatedAt: now,
+      selectedTypes: [],
+      dateMode: 'all',
+      portalData: {
+        patients: [{ patientGuid: 'pat-1', episodeGuid: 'ep-1', mrn: '31550', name: 'Ahmed Ali', bed: '401' }],
+        selectedPatient: { patientGuid: 'pat-1', episodeGuid: 'ep-1', mrn: '31550', name: 'Ahmed Ali', bed: '401' },
+        dischargeMode: 'insert',
+        selectedDischargeReason: { id: 'r1', name: 'Improved' },
+        pendingNote: 'Patient stable',
+        selectedSpecialty: { id: 's1', name: 'Cardiology' },
+        pendingConsultText: 'ECG review',
+      },
+    };
+
+    const piSession: HmisCrawlerSession = {
+      sessionId: 'pi_12345678',
+      chatId: '999',
+      step: 'pi_invoice',
+      createdAt: now,
+      updatedAt: now,
+      selectedTypes: [],
+      dateMode: 'all',
+      portalData: {
+        invoices: [{ invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', status: 'Open', totalAmount: 15000, remaining: 3000 }],
+        selectedInvoice: { invoiceGuid: 'inv-1', episodeGuid: 'ep-1', patientGuid: 'pat-1', invoiceNo: 'INV-100', mrn: '31550', patientName: 'Ahmed Ali', status: 'Open', totalAmount: 15000, remaining: 3000 },
+        pendingAction: 'full_recalc',
+        pendingNote: 'Approved by duty manager',
+      },
+    };
+
+    const allViews = [
+      buildDoctorCallPatientListView(dcSession),
+      buildDoctorCallGroupView(dcSession),
+      buildDoctorCallConfirmView(dcSession),
+      buildDoctorCallRecentView(dcSession.sessionId, []),
+      buildPhysicianPatientListView(ppSession),
+      buildPhysicianPatientHubView(ppSession),
+      buildPhysicianDischargeConfirmView(ppSession),
+      buildPhysicianNoteConfirmView(ppSession),
+      buildPhysicianConsultConfirmView(ppSession),
+      buildInvoiceListView(piSession),
+      buildInvoiceHubView(piSession),
+      buildInvoiceActionConfirmView(piSession),
+      buildInvoiceNoteConfirmView(piSession),
+    ];
+
+    for (const view of allViews) {
+      expect(view.text.length).toBeGreaterThan(10);
       for (const b of view.replyMarkup.inline_keyboard.flat()) {
         expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
       }

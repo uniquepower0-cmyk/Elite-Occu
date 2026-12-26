@@ -1,0 +1,288 @@
+import type { TelegramInlineKeyboardMarkup } from './telegramCommandCenter.js';
+import type { HmisCrawlerSession } from './hmisCrawlerService.js';
+
+export interface PhysicianPortalPatient {
+  patientGuid: string;
+  episodeGuid: string;
+  conditionGuid?: string;
+  mrn: string;
+  name: string;
+  bed?: string;
+  structure?: string;
+  admissionDate?: string;
+  admissionStatus?: string;
+  roomCategoryGuid?: string;
+}
+
+export interface PhysicianLookupOption {
+  id: string;
+  name: string;
+}
+
+export type PhysicianSectionKey =
+  | 'overview'
+  | 'vitals'
+  | 'allergies_dx'
+  | 'meds'
+  | 'notes'
+  | 'orders'
+  | 'attachments';
+
+export const PHYSICIAN_SECTION_LABELS: Record<PhysicianSectionKey, string> = {
+  overview: '📋 Clinical Overview',
+  vitals: '💓 Vital Signs',
+  allergies_dx: '⚠️ Allergies & Dx',
+  meds: '💊 Active Meds',
+  notes: '📝 Progress Notes',
+  orders: '🧪 Orders (Lab/Rad/Surg)',
+  attachments: '📎 Attachments',
+};
+
+function getPpData(session: HmisCrawlerSession): Record<string, any> {
+  return (session.portalData && typeof session.portalData === 'object' ? session.portalData : {}) as Record<string, any>;
+}
+
+export function buildPhysicianPatientListView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const patients: PhysicianPortalPatient[] = Array.isArray(pp.patients) ? pp.patients : [];
+  const searchNote = pp.search ? `\n• Filter: "${pp.search}"` : '';
+  const lines = [
+    `🩺 HMIS Physician Portal (${patients.length} patient${patients.length === 1 ? '' : 's'})${searchNote}`,
+    patients.length > 0
+      ? 'Tap a patient to open their Physician Portal clinical hub:'
+      : 'No patients matched. Tap Search to look up any patient by Name or MRN.',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  patients.slice(0, 12).forEach((p, idx) => {
+    const prefix = p.bed ? `🛏 ${p.bed.slice(0, 10)} — ` : '';
+    const label = `${prefix}${(p.name || p.mrn || 'Patient').slice(0, 24)}`;
+    rows.push([{ text: label, callback_data: `cc:pp_p:${sid}:${idx}` }]);
+  });
+  rows.push([
+    { text: '🔎 Search Name/MRN', callback_data: `cc:pp_s:${sid}` },
+    { text: '🔄 Active Inpatients', callback_data: `cc:pp_r:${sid}` },
+  ]);
+  rows.push([{ text: '❌ Close', callback_data: `cc:pp_x:${sid}` }]);
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: rows } };
+}
+
+export function buildPhysicianPatientHubView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  if (!p) {
+    return buildPhysicianPatientListView(session);
+  }
+  const lines = [
+    `🩺 Physician Portal — ${p.name || 'Patient'}`,
+    `• MRN: ${p.mrn || 'N/A'}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+    ...(p.structure ? [`• Unit: ${p.structure}`] : []),
+    ...(p.admissionStatus ? [`• Status: ${p.admissionStatus}`] : []),
+    ...(p.admissionDate ? [`• Admitted: ${p.admissionDate.replace('T', ' ').split('.')[0]}`] : []),
+    '',
+    'Select a clinical view or action:',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [
+    [
+      { text: '📋 Overview', callback_data: `cc:pp_sec:${sid}:overview` },
+      { text: '💓 Vitals', callback_data: `cc:pp_sec:${sid}:vitals` },
+    ],
+    [
+      { text: '⚠️ Allergies & Dx', callback_data: `cc:pp_sec:${sid}:allergies_dx` },
+      { text: '💊 Active Meds', callback_data: `cc:pp_sec:${sid}:meds` },
+    ],
+    [
+      { text: '📝 Progress Notes', callback_data: `cc:pp_sec:${sid}:notes` },
+      { text: '🧪 Orders', callback_data: `cc:pp_sec:${sid}:orders` },
+    ],
+    [
+      { text: '📎 Attachments', callback_data: `cc:pp_sec:${sid}:attachments` },
+    ],
+    [
+      { text: '✍️ Add Progress Note', callback_data: `cc:pp_note:${sid}` },
+      { text: '📨 Consultation', callback_data: `cc:pp_cons:${sid}` },
+    ],
+    [
+      { text: '🏥 Medical Discharge', callback_data: `cc:pp_do:${sid}` },
+      { text: '↩️ Cancel Discharge', callback_data: `cc:pp_dc:${sid}` },
+    ],
+    [
+      { text: '⬅️ Patients', callback_data: `cc:pp_b:${sid}` },
+      { text: '❌ Close', callback_data: `cc:pp_x:${sid}` },
+    ],
+  ];
+  return { text: lines.join('\n'), replyMarkup: { inline_keyboard: rows } };
+}
+
+export function buildPhysicianSectionView(
+  sessionId: string,
+  patient: PhysicianPortalPatient,
+  sectionKey: PhysicianSectionKey,
+  bodyText: string
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const title = PHYSICIAN_SECTION_LABELS[sectionKey] || sectionKey;
+  const header = `🩺 ${title}\n• ${patient.name || 'Patient'} | MRN: ${patient.mrn || 'N/A'}${patient.bed ? ` | ${patient.bed}` : ''}\n`;
+  const trimmedBody = (bodyText || 'No records found.').slice(0, 3400);
+  return {
+    text: `${header}\n${trimmedBody}`,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '🔄 Refresh', callback_data: `cc:pp_sec:${sessionId}:${sectionKey}` },
+          { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sessionId}` },
+        ],
+        [{ text: '❌ Close', callback_data: `cc:pp_x:${sessionId}` }],
+      ],
+    },
+  };
+}
+
+export function buildPhysicianDischargeReasonView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  const reasons: PhysicianLookupOption[] = Array.isArray(pp.dischargeReasons) ? pp.dischargeReasons : [];
+  if (!p) return buildPhysicianPatientListView(session);
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < Math.min(reasons.length, 12); i += 2) {
+    const pair = [{ text: reasons[i].name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${i}` }];
+    if (i + 1 < reasons.length) {
+      pair.push({ text: reasons[i + 1].name.slice(0, 24), callback_data: `cc:pp_dor:${sid}:${i + 1}` });
+    }
+    rows.push(pair);
+  }
+  rows.push([
+    { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sid}` },
+    { text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` },
+  ]);
+  return {
+    text: `🏥 Medical Discharge Order — ${p.name} (${p.mrn})\nSelect Discharge Reason:`,
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildPhysicianDischargeConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  if (!p) return buildPhysicianPatientListView(session);
+  const mode = pp.dischargeMode === 'cancel' ? 'cancel' : 'insert';
+  const reasonName = pp.selectedDischargeReason?.name || 'Routine';
+  const text =
+    mode === 'cancel'
+      ? [
+          `⚠️ Confirm Cancel Medical Discharge Order`,
+          `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+          '',
+          'This cancels the pending Physician Medical Discharge order in HMIS.',
+        ].join('\n')
+      : [
+          `⚠️ Confirm Insert Medical Discharge Order`,
+          `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+          `• Discharge Reason: ${reasonName}`,
+          '',
+          'This submits a live Medical Discharge Order in HMIS Physician Portal.',
+        ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Confirm', callback_data: `cc:pp_doc:${sid}:${mode}` },
+          { text: '⬅️ Back', callback_data: `cc:pp_hub:${sid}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` }],
+      ],
+    },
+  };
+}
+
+export function buildPhysicianNoteConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  if (!p) return buildPhysicianPatientListView(session);
+  const text = [
+    `⚠️ Confirm Save Progress Note`,
+    `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+    `• Note:\n${String(pp.pendingNote || '').slice(0, 800)}`,
+  ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Save Note to HMIS', callback_data: `cc:pp_nc:${sid}` },
+          { text: '✏️ Edit Note', callback_data: `cc:pp_note:${sid}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:pp_hub:${sid}` }],
+      ],
+    },
+  };
+}
+
+export function buildPhysicianConsultSpecialtyView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  const specs: PhysicianLookupOption[] = Array.isArray(pp.specialties) ? pp.specialties : [];
+  if (!p) return buildPhysicianPatientListView(session);
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < Math.min(specs.length, 16); i += 2) {
+    const pair = [{ text: specs[i].name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${i}` }];
+    if (i + 1 < specs.length) {
+      pair.push({ text: specs[i + 1].name.slice(0, 24), callback_data: `cc:pp_cs:${sid}:${i + 1}` });
+    }
+    rows.push(pair);
+  }
+  rows.push([
+    { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sid}` },
+    { text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` },
+  ]);
+  return {
+    text: `📨 Consultation Request — ${p.name} (${p.mrn})\nSelect Target Specialty:`,
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildPhysicianConsultConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pp = getPpData(session);
+  const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
+  if (!p) return buildPhysicianPatientListView(session);
+  const specName = pp.selectedSpecialty?.name || 'Specialty';
+  const reason = String(pp.pendingConsultText || '').slice(0, 600);
+  const text = [
+    `⚠️ Confirm Consultation Request`,
+    `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+    `• Target Specialty: ${specName}`,
+    `• Consultation For:\n${reason}`,
+  ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Send Consultation', callback_data: `cc:pp_cc:${sid}` },
+          { text: '⬅️ Back', callback_data: `cc:pp_hub:${sid}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:pp_x:${sid}` }],
+      ],
+    },
+  };
+}

@@ -12,6 +12,10 @@ import {
   ALL_HMIS_CATEGORIES,
   buildDatePickerView,
   buildEpisodePickerView,
+  buildDoctorCallConfirmView,
+  buildDoctorCallGroupView,
+  buildDoctorCallPatientListView,
+  buildDoctorCallRecentView,
   buildHmisPdfButtonMarkup,
   buildNurseDischargeCaseView,
   buildNurseDischargeConfirmView,
@@ -34,6 +38,27 @@ import {
   type HmisInvoiceMode,
   type HmisNurseDischargeAction,
 } from './server/services/hmisCrawlerService.js';
+import {
+  buildPhysicianConsultConfirmView,
+  buildPhysicianConsultSpecialtyView,
+  buildPhysicianDischargeConfirmView,
+  buildPhysicianDischargeReasonView,
+  buildPhysicianNoteConfirmView,
+  buildPhysicianPatientHubView,
+  buildPhysicianPatientListView,
+  buildPhysicianSectionView,
+  type PhysicianSectionKey,
+} from './server/services/hmisPhysicianPortalService.js';
+import {
+  buildInvoiceActionConfirmView,
+  buildInvoiceHubView,
+  buildInvoiceListView,
+  buildInvoiceNoteConfirmView,
+  buildInvoiceSectionView,
+  INVOICE_ACTION_LABELS,
+  type InvoiceSectionKey,
+  type InvoiceWriteAction,
+} from './server/services/hmisPatientInvoiceService.js';
 import {
   greenApiService,
   greenApiSenderService,
@@ -21590,6 +21615,113 @@ const telegramBotHandlers: TelegramBotHandlers = {
       });
       return { replyText: `🔎 Searching Nurse Portal discharge cases for "${q}"...` };
     }
+    if (active.step === 'awaiting_dc_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Doctor Call.' };
+      }
+      const q = String(text || '').trim();
+      if (!q) return null;
+      await store.saveSession({ ...active, step: 'dc_list', doctorCallSearch: q });
+      await store.enqueueJob({
+        action: 'nurse_doctor_call_patients',
+        sessionId: active.sessionId,
+        chatId: String(chatId),
+        payload: { search: q, statusMessageId: active.statusMessageId ?? null },
+      });
+      return { replyText: `🔎 Searching Nurse Portal inpatients for "${q}"...` };
+    }
+    if (active.step === 'awaiting_dc_note') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Doctor Call.' };
+      }
+      const note = String(text || '').trim();
+      const next = await store.saveSession({
+        ...active,
+        step: 'dc_confirm',
+        doctorCallNote: note === '-' ? '' : note.slice(0, 400),
+      });
+      const view = buildDoctorCallConfirmView(next);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
+    if (active.step === 'awaiting_pp_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Physician Portal.' };
+      }
+      const q = String(text || '').trim();
+      if (!q) return null;
+      await store.saveSession({ ...active, step: 'pp_list', portalData: { ...(active.portalData || {}), search: q } });
+      await store.enqueueJob({
+        action: 'pp_patients',
+        sessionId: active.sessionId,
+        chatId: String(chatId),
+        payload: { search: q, statusMessageId: active.statusMessageId ?? null },
+      });
+      return { replyText: `🔎 Searching Physician Portal for "${q}"...` };
+    }
+    if (active.step === 'awaiting_pp_note') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Physician Portal.' };
+      }
+      const noteText = String(text || '').trim().slice(0, 1500);
+      if (!noteText) return null;
+      const next = await store.saveSession({
+        ...active,
+        step: 'pp_confirm',
+        portalData: { ...(active.portalData || {}), pendingNote: noteText },
+      });
+      const view = buildPhysicianNoteConfirmView(next);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
+    if (active.step === 'awaiting_pp_consult') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Physician Portal.' };
+      }
+      const consultText = String(text || '').trim().slice(0, 1000);
+      if (!consultText) return null;
+      const next = await store.saveSession({
+        ...active,
+        step: 'pp_confirm',
+        portalData: { ...(active.portalData || {}), pendingConsultText: consultText },
+      });
+      const view = buildPhysicianConsultConfirmView(next);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
+    if (active.step === 'awaiting_pi_search') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Patient Invoices.' };
+      }
+      const q = String(text || '').trim();
+      if (!q) return null;
+      await store.saveSession({ ...active, step: 'pi_list', portalData: { ...(active.portalData || {}), search: q } });
+      await store.enqueueJob({
+        action: 'pi_search',
+        sessionId: active.sessionId,
+        chatId: String(chatId),
+        payload: { search: q, statusMessageId: active.statusMessageId ?? null },
+      });
+      return { replyText: `🔎 Searching HMIS Patient Invoices for "${q}"...` };
+    }
+    if (active.step === 'awaiting_pi_note') {
+      if (!_isOwner) {
+        await store.deleteSession(active.sessionId);
+        return { replyText: 'Owner access required for HMIS Patient Invoices.' };
+      }
+      const noteText = String(text || '').trim().slice(0, 1000);
+      if (!noteText) return null;
+      const next = await store.saveSession({
+        ...active,
+        step: 'pi_confirm',
+        portalData: { ...(active.portalData || {}), pendingNote: noteText },
+      });
+      const view = buildInvoiceNoteConfirmView(next);
+      return { replyText: view.text, replyMarkup: view.replyMarkup };
+    }
     if (active.step === 'awaiting_query') {
       const q = String(text || '').trim();
       if (!q) return null;
@@ -21847,6 +21979,546 @@ const telegramBotHandlers: TelegramBotHandlers = {
           callbackToast: 'Executing...',
           editMessageId: msgId,
         };
+      }
+    }
+    if (data === 'cc:dc_open' || data.startsWith('cc:dc_')) {
+      if (!isOwner) {
+        return {
+          replyText: 'Owner access required for HMIS System Doctor Call.',
+          callbackToast: 'Owner only',
+        };
+      }
+      if (!supabaseAdmin) {
+        return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
+      }
+      const store = new HmisCrawlerStore(supabaseAdmin);
+      const msgId = context?.messageId;
+
+      if (data === 'cc:dc_open') {
+        const nowIso = new Date().toISOString();
+        const session: HmisCrawlerSession = {
+          sessionId: generateShortId('dc'),
+          chatId: String(chatId),
+          step: 'dc_list',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          selectedTypes: [],
+          dateMode: 'all',
+          statusMessageId: msgId,
+        };
+        await store.saveSession(session);
+        await store.enqueueJob({
+          action: 'nurse_doctor_call_patients',
+          sessionId: session.sessionId,
+          chatId: String(chatId),
+          payload: { search: '', statusMessageId: msgId ?? null },
+        });
+        return {
+          replyText: '⏳ Loading active Nurse Portal inpatients & Doctor Call specialties from HMIS...',
+          callbackToast: 'Loading...',
+          editMessageId: msgId,
+        };
+      }
+
+      const parts = data.split(':'); // ['cc', 'dc_<op>', sid, arg?]
+      const op = parts[1];
+      const sid = parts[2] || '';
+      const arg = parts.slice(3).join(':');
+      const session = sid ? await store.getSession(sid) : null;
+      if (!session) {
+        return {
+          replyText: 'This Doctor Call session expired. Tap /admin → Doctor Call (HMIS) to reload.',
+          callbackToast: 'Session expired',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'dc_x') {
+        await store.deleteSession(sid);
+        return { replyText: 'HMIS Doctor Call menu closed.', callbackToast: 'Closed', editMessageId: msgId };
+      }
+      if (op === 'dc_r') {
+        await store.saveSession({ ...session, step: 'dc_list', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_doctor_call_patients',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { search: session.doctorCallSearch || '', statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return {
+          replyText: '⏳ Refreshing active Nurse Portal inpatients from HMIS...',
+          callbackToast: 'Refreshing...',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'dc_l') {
+        await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_doctor_call_recent',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { days: 2, statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return {
+          replyText: '⏳ Loading recent HMIS Doctor Calls (last 48h)...',
+          callbackToast: 'Loading calls...',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'dc_s') {
+        await store.saveSession({ ...session, step: 'awaiting_dc_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a Room/Bed number, Patient Name, or MRN to filter active inpatients:',
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Patients', callback_data: `cc:dc_b:${sid}` }]] },
+          callbackToast: 'Enter Room/MRN',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'dc_b') {
+        const next = await store.saveSession({ ...session, step: 'dc_list', selectedDoctorCallGroupIdx: undefined });
+        const view = buildDoctorCallPatientListView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Patients', editMessageId: msgId };
+      }
+      if (op === 'dc_p') {
+        const idx = Number(arg);
+        const item = session.doctorCallPatients?.[idx];
+        if (!item) {
+          return { replyText: 'Patient not found. Please refresh.', callbackToast: 'Invalid' };
+        }
+        const next = await store.saveSession({
+          ...session,
+          step: 'dc_group',
+          selectedDoctorCallPatientIdx: idx,
+          selectedDoctorCallGroupIdx: undefined,
+          doctorCallNote: undefined,
+        });
+        const view = buildDoctorCallGroupView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: item.bed || 'Patient', editMessageId: msgId };
+      }
+      if (op === 'dc_g') {
+        const gIdx = Number(arg);
+        const grp = session.doctorCallGroups?.[gIdx];
+        if (!grp) {
+          return { replyText: 'Specialty group not found. Please refresh.', callbackToast: 'Invalid' };
+        }
+        const next = await store.saveSession({
+          ...session,
+          step: 'dc_confirm',
+          selectedDoctorCallGroupIdx: gIdx,
+        });
+        const view = buildDoctorCallConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: grp.name.slice(0, 20), editMessageId: msgId };
+      }
+      if (op === 'dc_n') {
+        await store.saveSession({ ...session, step: 'awaiting_dc_note', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '📝 Reply with a clinical note/reason for the Doctor Call (or send "-" to clear):',
+          replyMarkup: {
+            inline_keyboard: [[{ text: '⬅️ Back to Confirm', callback_data: `cc:dc_g:${sid}:${session.selectedDoctorCallGroupIdx ?? 0}` }]],
+          },
+          callbackToast: 'Enter note',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'dc_c') {
+        const p = session.doctorCallPatients?.[session.selectedDoctorCallPatientIdx ?? -1];
+        const g = session.doctorCallGroups?.[session.selectedDoctorCallGroupIdx ?? -1];
+        if (!p || !g) {
+          return { replyText: 'Doctor Call selection expired. Please refresh.', callbackToast: 'Invalid' };
+        }
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_doctor_call_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            case: p,
+            group: g,
+            note: session.doctorCallNote || '',
+            feedbackType: 'Request',
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return {
+          replyText: `⏳ Submitting System Doctor Call (${g.name}) for ${p.name || p.mrn} (${p.bed})...`,
+          callbackToast: 'Submitting...',
+          editMessageId: msgId,
+        };
+      }
+    }
+    if (data === 'cc:pp_open' || data.startsWith('cc:pp_')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required for HMIS Physician Portal.', callbackToast: 'Owner only' };
+      }
+      if (!supabaseAdmin) {
+        return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
+      }
+      const store = new HmisCrawlerStore(supabaseAdmin);
+      const msgId = context?.messageId;
+
+      if (data === 'cc:pp_open') {
+        const nowIso = new Date().toISOString();
+        const session: HmisCrawlerSession = {
+          sessionId: generateShortId('pp'),
+          chatId: String(chatId),
+          step: 'pp_list',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          selectedTypes: [],
+          dateMode: 'all',
+          statusMessageId: msgId,
+          portalData: {},
+        };
+        await store.saveSession(session);
+        await store.enqueueJob({
+          action: 'pp_patients',
+          sessionId: session.sessionId,
+          chatId: String(chatId),
+          payload: { search: '', statusMessageId: msgId ?? null },
+        });
+        return {
+          replyText: '⏳ Loading active patients from HMIS Physician Portal...',
+          callbackToast: 'Loading...',
+          editMessageId: msgId,
+        };
+      }
+
+      const parts = data.split(':');
+      const op = parts[1];
+      const sid = parts[2] || '';
+      const arg = parts.slice(3).join(':');
+      const session = sid ? await store.getSession(sid) : null;
+      if (!session) {
+        return {
+          replyText: 'This Physician Portal session expired. Tap /admin → Physician Portal to reload.',
+          callbackToast: 'Session expired',
+          editMessageId: msgId,
+        };
+      }
+      const pp = { ...(session.portalData || {}) };
+
+      if (op === 'pp_x') {
+        await store.deleteSession(sid);
+        return { replyText: 'Physician Portal closed.', callbackToast: 'Closed', editMessageId: msgId };
+      }
+      if (op === 'pp_r') {
+        await store.saveSession({ ...session, step: 'pp_list', statusMessageId: msgId ?? session.statusMessageId, portalData: { ...pp, search: '' } });
+        await store.enqueueJob({
+          action: 'pp_patients',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { search: '', statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: '⏳ Loading active inpatients...', callbackToast: 'Refreshing...', editMessageId: msgId };
+      }
+      if (op === 'pp_s') {
+        await store.saveSession({ ...session, step: 'awaiting_pp_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a Patient Name, MRN, or Bed number to search Physician Portal:',
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: `cc:pp_b:${sid}` }]] },
+          callbackToast: 'Enter search',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pp_b') {
+        const next = await store.saveSession({ ...session, step: 'pp_list' });
+        const view = buildPhysicianPatientListView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Patients', editMessageId: msgId };
+      }
+      if (op === 'pp_p') {
+        const idx = Number(arg);
+        const pat = Array.isArray(pp.patients) ? pp.patients[idx] : undefined;
+        if (!pat) return { replyText: 'Patient not found. Please refresh.', callbackToast: 'Invalid' };
+        const next = await store.saveSession({ ...session, step: 'pp_patient', portalData: { ...pp, selectedPatient: pat } });
+        const view = buildPhysicianPatientHubView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: pat.bed || 'Patient', editMessageId: msgId };
+      }
+      if (op === 'pp_hub') {
+        const next = await store.saveSession({ ...session, step: 'pp_patient' });
+        const view = buildPhysicianPatientHubView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Hub', editMessageId: msgId };
+      }
+      if (op === 'pp_sec') {
+        const pat = pp.selectedPatient;
+        if (!pat) return { replyText: 'Select a patient first.', callbackToast: 'No patient' };
+        await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_section',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { patient: pat, section: arg || 'overview', statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: `⏳ Loading ${arg} from HMIS Physician Portal for ${pat.name || pat.mrn}...`, callbackToast: 'Loading...', editMessageId: msgId };
+      }
+      if (op === 'pp_note') {
+        const pat = pp.selectedPatient;
+        if (!pat) return { replyText: 'Select a patient first.', callbackToast: 'No patient' };
+        await store.saveSession({ ...session, step: 'awaiting_pp_note', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: `✍️ Reply with the Progress Note text to save for ${pat.name} (${pat.mrn}):`,
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Hub', callback_data: `cc:pp_hub:${sid}` }]] },
+          callbackToast: 'Type note',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pp_nc') {
+        const pat = pp.selectedPatient;
+        const noteText = String(pp.pendingNote || '').trim();
+        if (!pat || !noteText) return { replyText: 'Missing patient or note text.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_note_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { patient: pat, note: noteText, requestedByChatId: String(chatId), statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: `⏳ Saving Progress Note for ${pat.name}...`, callbackToast: 'Saving...', editMessageId: msgId };
+      }
+      if (op === 'pp_do') {
+        await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_discharge_options',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: '⏳ Loading Medical Discharge reasons from HMIS...', callbackToast: 'Loading...', editMessageId: msgId };
+      }
+      if (op === 'pp_dor') {
+        const rIdx = Number(arg);
+        const reason = Array.isArray(pp.dischargeReasons) ? pp.dischargeReasons[rIdx] : undefined;
+        const next = await store.saveSession({
+          ...session,
+          step: 'pp_confirm',
+          portalData: { ...pp, dischargeMode: 'insert', selectedDischargeReason: reason || { id: '', name: 'Routine' } },
+        });
+        const view = buildPhysicianDischargeConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm', editMessageId: msgId };
+      }
+      if (op === 'pp_dc') {
+        const next = await store.saveSession({ ...session, step: 'pp_confirm', portalData: { ...pp, dischargeMode: 'cancel' } });
+        const view = buildPhysicianDischargeConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm cancel', editMessageId: msgId };
+      }
+      if (op === 'pp_doc') {
+        const pat = pp.selectedPatient;
+        if (!pat) return { replyText: 'Select a patient first.', callbackToast: 'No patient' };
+        const mode = arg === 'cancel' ? 'cancel' : 'insert';
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_discharge_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            patient: pat,
+            mode,
+            reason: pp.selectedDischargeReason || null,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return { replyText: `⏳ Submitting Medical Discharge (${mode}) for ${pat.name}...`, callbackToast: 'Executing...', editMessageId: msgId };
+      }
+      if (op === 'pp_cons') {
+        await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_consult_options',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: '⏳ Loading specialties for Consultation Request...', callbackToast: 'Loading...', editMessageId: msgId };
+      }
+      if (op === 'pp_cs') {
+        const sIdx = Number(arg);
+        const spec = Array.isArray(pp.specialties) ? pp.specialties[sIdx] : undefined;
+        if (!spec) return { replyText: 'Specialty not found.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, step: 'awaiting_pp_consult', portalData: { ...pp, selectedSpecialty: spec }, statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: `📨 Reply with the Consultation reason for ${spec.name}:`,
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Hub', callback_data: `cc:pp_hub:${sid}` }]] },
+          callbackToast: 'Type reason',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pp_cc') {
+        const pat = pp.selectedPatient;
+        const spec = pp.selectedSpecialty;
+        const consultText = String(pp.pendingConsultText || '').trim();
+        if (!pat || !spec || !consultText) return { replyText: 'Missing consultation details.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pp_consult_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            patient: pat,
+            specialty: spec,
+            consultText,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return { replyText: `⏳ Sending Consultation Request to ${spec.name} for ${pat.name}...`, callbackToast: 'Sending...', editMessageId: msgId };
+      }
+    }
+    if (data === 'cc:pi_open' || data.startsWith('cc:pi_')) {
+      if (!isOwner) {
+        return { replyText: 'Owner access required for HMIS Patient Invoices.', callbackToast: 'Owner only' };
+      }
+      if (!supabaseAdmin) {
+        return { replyText: 'Supabase is not configured.', callbackToast: 'Unavailable' };
+      }
+      const store = new HmisCrawlerStore(supabaseAdmin);
+      const msgId = context?.messageId;
+
+      if (data === 'cc:pi_open') {
+        const nowIso = new Date().toISOString();
+        const session: HmisCrawlerSession = {
+          sessionId: generateShortId('pi'),
+          chatId: String(chatId),
+          step: 'pi_list',
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          selectedTypes: [],
+          dateMode: 'all',
+          statusMessageId: msgId,
+          portalData: {},
+        };
+        await store.saveSession(session);
+        await store.enqueueJob({
+          action: 'pi_pending',
+          sessionId: session.sessionId,
+          chatId: String(chatId),
+          payload: { statusMessageId: msgId ?? null },
+        });
+        return {
+          replyText: '⏳ Loading pending Patient Invoices from HMIS Billing...',
+          callbackToast: 'Loading...',
+          editMessageId: msgId,
+        };
+      }
+
+      const parts = data.split(':');
+      const op = parts[1];
+      const sid = parts[2] || '';
+      const arg = parts.slice(3).join(':');
+      const session = sid ? await store.getSession(sid) : null;
+      if (!session) {
+        return {
+          replyText: 'This Patient Invoices session expired. Tap /admin → Patient Invoices to reload.',
+          callbackToast: 'Session expired',
+          editMessageId: msgId,
+        };
+      }
+      const pi = { ...(session.portalData || {}) };
+
+      if (op === 'pi_x') {
+        await store.deleteSession(sid);
+        return { replyText: 'Patient Invoices menu closed.', callbackToast: 'Closed', editMessageId: msgId };
+      }
+      if (op === 'pi_r') {
+        await store.saveSession({ ...session, step: 'pi_list', statusMessageId: msgId ?? session.statusMessageId, portalData: { ...pi, search: '' } });
+        await store.enqueueJob({
+          action: 'pi_pending',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: '⏳ Refreshing pending invoices from HMIS...', callbackToast: 'Refreshing...', editMessageId: msgId };
+      }
+      if (op === 'pi_s') {
+        await store.saveSession({ ...session, step: 'awaiting_pi_search', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: '🔎 Reply with a Patient Name, MRN, or Invoice Number to search:',
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back', callback_data: `cc:pi_b:${sid}` }]] },
+          callbackToast: 'Enter search',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_b') {
+        const next = await store.saveSession({ ...session, step: 'pi_list' });
+        const view = buildInvoiceListView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Invoices', editMessageId: msgId };
+      }
+      if (op === 'pi_i') {
+        const idx = Number(arg);
+        const inv = Array.isArray(pi.invoices) ? pi.invoices[idx] : undefined;
+        if (!inv) return { replyText: 'Invoice not found. Please refresh.', callbackToast: 'Invalid' };
+        const next = await store.saveSession({ ...session, step: 'pi_invoice', portalData: { ...pi, selectedInvoice: inv } });
+        const view = buildInvoiceHubView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: inv.invoiceNo || 'Invoice', editMessageId: msgId };
+      }
+      if (op === 'pi_hub') {
+        const next = await store.saveSession({ ...session, step: 'pi_invoice' });
+        const view = buildInvoiceHubView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Hub', editMessageId: msgId };
+      }
+      if (op === 'pi_sec') {
+        const inv = pi.selectedInvoice;
+        if (!inv) return { replyText: 'Select an invoice first.', callbackToast: 'No invoice' };
+        await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pi_section',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { invoice: inv, section: arg || 'summary', statusMessageId: msgId ?? session.statusMessageId ?? null },
+        });
+        return { replyText: `⏳ Loading ${arg} for ${inv.patientName || inv.mrn}...`, callbackToast: 'Loading...', editMessageId: msgId };
+      }
+      if (op === 'pi_act') {
+        const act = arg as InvoiceWriteAction;
+        if (!(act in INVOICE_ACTION_LABELS)) return { replyText: 'Unsupported invoice action.', callbackToast: 'Invalid' };
+        const next = await store.saveSession({ ...session, step: 'pi_confirm', portalData: { ...pi, pendingAction: act } });
+        const view = buildInvoiceActionConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm', editMessageId: msgId };
+      }
+      if (op === 'pi_go') {
+        const inv = pi.selectedInvoice;
+        const act = arg as InvoiceWriteAction;
+        if (!inv || !(act in INVOICE_ACTION_LABELS)) return { replyText: 'Invalid invoice action.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pi_action_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            invoice: inv,
+            action: act,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return { replyText: `⏳ Executing ${INVOICE_ACTION_LABELS[act]} for ${inv.patientName || inv.mrn}...`, callbackToast: 'Executing...', editMessageId: msgId };
+      }
+      if (op === 'pi_note') {
+        const inv = pi.selectedInvoice;
+        if (!inv) return { replyText: 'Select an invoice first.', callbackToast: 'No invoice' };
+        await store.saveSession({ ...session, step: 'awaiting_pi_note', statusMessageId: msgId ?? session.statusMessageId });
+        return {
+          replyText: `📝 Reply with the Invoice Note to save for ${inv.patientName || inv.mrn}:`,
+          replyMarkup: { inline_keyboard: [[{ text: '⬅️ Back to Hub', callback_data: `cc:pi_hub:${sid}` }]] },
+          callbackToast: 'Type note',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_nc') {
+        const inv = pi.selectedInvoice;
+        const noteText = String(pi.pendingNote || '').trim();
+        if (!inv || !noteText) return { replyText: 'Missing invoice or note.', callbackToast: 'Invalid' };
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'pi_note_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            invoice: inv,
+            note: noteText,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return { replyText: `⏳ Saving Invoice Note for ${inv.patientName || inv.mrn}...`, callbackToast: 'Saving...', editMessageId: msgId };
       }
     }
     if (data.startsWith('cc:hmis_q:')) {
@@ -23102,6 +23774,299 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
           return res.json({ success: true, event, ok });
         } catch {
           // Fall through to sendMessage
+        }
+      }
+      await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);
+      return res.json({ success: true, event, ok });
+    }
+
+    if (event === 'nurse_doctor_call_patients') {
+      const patients = Array.isArray(body.patients) ? body.patients : [];
+      const groups = Array.isArray(body.groups) ? body.groups : [];
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const next: HmisCrawlerSession = {
+        ...(session || {
+          sessionId,
+          chatId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          selectedTypes: [],
+          dateMode: 'all',
+        }),
+        step: 'dc_list',
+        doctorCallPatients: patients,
+        doctorCallGroups: groups.length > 0 ? groups : session?.doctorCallGroups || [],
+        doctorCallSearch: body.search || undefined,
+      };
+      await store.saveSession(next);
+      const view = buildDoctorCallPatientListView(next);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event, count: patients.length });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event, count: patients.length });
+    }
+
+    if (event === 'nurse_doctor_call_recent') {
+      const calls = Array.isArray(body.calls) ? body.calls : [];
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const view = buildDoctorCallRecentView(sessionId, calls);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event, count: calls.length });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event, count: calls.length });
+    }
+
+    if (event === 'nurse_doctor_call_result') {
+      const ok = Boolean(body.ok);
+      const dryRun = Boolean(body.dryRun);
+      const patientName = String(body.patientName || 'Patient');
+      const mrn = String(body.mrn || 'N/A');
+      const bed = String(body.bed || 'N/A');
+      const groupName = String(body.groupName || 'DoctorCall');
+      const msg = String(body.message || (ok ? 'Submitted successfully.' : 'Failed.'));
+      console.log(
+        JSON.stringify({
+          event: 'telegram_hmis_doctor_call',
+          chatId,
+          mrn,
+          bed,
+          groupName,
+          ok,
+          dryRun,
+          message: msg.slice(0, 200),
+          at: new Date().toISOString(),
+        })
+      );
+      const icon = ok ? (dryRun ? '🧪' : '✅') : '❌';
+      const finalText = [
+        `${icon} System Doctor Call (${groupName})`,
+        `• Patient: ${patientName}`,
+        `• Bed: ${bed} | MRN: ${mrn}`,
+        `• Result: ${msg}`,
+      ].join('\n');
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '📋 Recent Calls', callback_data: `cc:dc_l:${sessionId}` },
+            { text: '🔄 Patients', callback_data: `cc:dc_r:${sessionId}` },
+          ],
+          [{ text: '❌ Close', callback_data: `cc:dc_x:${sessionId}` }],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, finalText, replyMarkup);
+          return res.json({ success: true, event, ok });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);
+      return res.json({ success: true, event, ok });
+    }
+
+    if (event === 'pp_patients') {
+      const patients = Array.isArray(body.patients) ? body.patients : [];
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const next: HmisCrawlerSession = {
+        ...(session || {
+          sessionId,
+          chatId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          selectedTypes: [],
+          dateMode: 'all',
+        }),
+        step: 'pp_list',
+        portalData: { ...(session?.portalData || {}), patients, search: body.search || '' },
+      };
+      await store.saveSession(next);
+      const view = buildPhysicianPatientListView(next);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event, count: patients.length });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event, count: patients.length });
+    }
+
+    if (event === 'pp_section') {
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const pat = session?.portalData?.selectedPatient || { patientGuid: '', episodeGuid: '', mrn: 'N/A', name: 'Patient' };
+      const sec = (String(body.section || 'overview') as PhysicianSectionKey);
+      const view = buildPhysicianSectionView(sessionId, pat, sec, String(body.bodyText || ''));
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'pp_discharge_options' && session) {
+      const reasons = Array.isArray(body.reasons) ? body.reasons : [];
+      const next = await store.saveSession({
+        ...session,
+        portalData: { ...(session.portalData || {}), dischargeReasons: reasons },
+      });
+      const view = buildPhysicianDischargeReasonView(next);
+      const targetMsgId = Number(body.statusMessageId ?? session.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'pp_consult_options' && session) {
+      const specialties = Array.isArray(body.specialties) ? body.specialties : [];
+      const next = await store.saveSession({
+        ...session,
+        portalData: { ...(session.portalData || {}), specialties },
+      });
+      const view = buildPhysicianConsultSpecialtyView(next);
+      const targetMsgId = Number(body.statusMessageId ?? session.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'pp_action_result') {
+      const ok = Boolean(body.ok);
+      const dryRun = Boolean(body.dryRun);
+      const actLabel = String(body.actionLabel || 'Physician Portal Action');
+      const pname = String(body.patientName || 'Patient');
+      const mrn = String(body.mrn || 'N/A');
+      const msg = String(body.message || (ok ? 'Completed.' : 'Failed.'));
+      console.log(JSON.stringify({ event: 'telegram_hmis_physician_action', chatId, actLabel, mrn, ok, dryRun, at: new Date().toISOString() }));
+      const icon = ok ? (dryRun ? '🧪' : '✅') : '❌';
+      const finalText = `${icon} ${actLabel}\n• Patient: ${pname} | MRN: ${mrn}\n• Result: ${msg}`;
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sessionId}` },
+            { text: '❌ Close', callback_data: `cc:pp_x:${sessionId}` },
+          ],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, finalText, replyMarkup);
+          return res.json({ success: true, event, ok });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);
+      return res.json({ success: true, event, ok });
+    }
+
+    if (event === 'pi_list') {
+      const invoices = Array.isArray(body.invoices) ? body.invoices : [];
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const next: HmisCrawlerSession = {
+        ...(session || {
+          sessionId,
+          chatId,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          selectedTypes: [],
+          dateMode: 'all',
+        }),
+        step: 'pi_list',
+        portalData: { ...(session?.portalData || {}), invoices, search: body.search || '' },
+      };
+      await store.saveSession(next);
+      const view = buildInvoiceListView(next);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event, count: invoices.length });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event, count: invoices.length });
+    }
+
+    if (event === 'pi_section') {
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      const inv = session?.portalData?.selectedInvoice || { invoiceGuid: '', episodeGuid: '', patientGuid: '', mrn: 'N/A', patientName: 'Patient' };
+      const sec = (String(body.section || 'summary') as InvoiceSectionKey);
+      const view = buildInvoiceSectionView(sessionId, inv, sec, String(body.bodyText || ''));
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);
+          return res.json({ success: true, event });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
+      return res.json({ success: true, event });
+    }
+
+    if (event === 'pi_action_result') {
+      const ok = Boolean(body.ok);
+      const dryRun = Boolean(body.dryRun);
+      const actLabel = String(body.actionLabel || 'Invoice Action');
+      const pname = String(body.patientName || 'Patient');
+      const mrn = String(body.mrn || 'N/A');
+      const invNo = String(body.invoiceNo || '');
+      const msg = String(body.message || (ok ? 'Completed.' : 'Failed.'));
+      console.log(JSON.stringify({ event: 'telegram_hmis_invoice_action', chatId, actLabel, mrn, invNo, ok, dryRun, at: new Date().toISOString() }));
+      const icon = ok ? (dryRun ? '🧪' : '✅') : '❌';
+      const finalText = `${icon} ${actLabel}\n• Patient: ${pname} | MRN: ${mrn}${invNo ? ` | #${invNo}` : ''}\n• Result: ${msg}`;
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '⬅️ Invoice Hub', callback_data: `cc:pi_hub:${sessionId}` },
+            { text: '❌ Close', callback_data: `cc:pi_x:${sessionId}` },
+          ],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, finalText, replyMarkup);
+          return res.json({ success: true, event, ok });
+        } catch {
+          // Fall through
         }
       }
       await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);

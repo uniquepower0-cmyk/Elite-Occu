@@ -8541,6 +8541,11 @@ HMIS_CRAWLER_MAX_WORKERS: Final[int] = max(2, int(os.getenv("HMIS_CRAWLER_MAX_WO
 HMIS_EPISODE_CACHE_TTL_SEC: Final[float] = float(os.getenv("HMIS_EPISODE_CACHE_TTL_SEC", "600.0"))
 HMIS_EPISODE_CACHE_MAX_ENTRIES: Final[int] = 120
 HMIS_DISCHARGE_ACTIONS_DRY_RUN: Final[bool] = os.getenv("HMIS_DISCHARGE_ACTIONS_DRY_RUN", "0").lower() in ("1", "true", "yes")
+HMIS_DOCTOR_CALL_DRY_RUN: Final[bool] = os.getenv("HMIS_DOCTOR_CALL_DRY_RUN", "0").lower() in ("1", "true", "yes")
+HMIS_DOCTOR_CALL_SEND_WHATSAPP: Final[bool] = os.getenv("HMIS_DOCTOR_CALL_SEND_WHATSAPP", "1").lower() not in ("0", "false", "no")
+HMIS_DOCTOR_CALL_WHATSAPP_URL: Final[str] = os.getenv("HMIS_DOCTOR_CALL_WHATSAPP_URL", "http://10.12.0.50:5008/SendWhatsapp").strip()
+HMIS_PHYSICIAN_ACTIONS_DRY_RUN: Final[bool] = os.getenv("HMIS_PHYSICIAN_ACTIONS_DRY_RUN", "0").lower() in ("1", "true", "yes")
+HMIS_INVOICE_ACTIONS_DRY_RUN: Final[bool] = os.getenv("HMIS_INVOICE_ACTIONS_DRY_RUN", "0").lower() in ("1", "true", "yes")
 HMIS_DEFAULT_PHYS_ID: Final[str] = "5cf2c183-c610-4f46-ad75-6416522b5bb4"
 HMIS_MEDICAL_REPORT_TITLES: Final[set[str]] = {
     "medicalreport",
@@ -10955,6 +10960,1003 @@ def hmis_execute_nurse_discharge_action(
         return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": err_msg}
 
 
+def hmis_list_nurse_inpatients(search: str = "") -> list[dict[str, Any]]:
+    """Lists active occupied inpatient beds from Nurse Portal (excluding companion beds) for Doctor Call."""
+    _tok, uid = _hmis_get_token_info(force_refresh=False)
+    beds = _hmis_get_json(
+        "NursingModule/api/Inpatient/GetHospitalStructure_Nurse_Modified",
+        params={
+            "patientSearch": "",
+            "roomSearch": "",
+            "empGUID": uid,
+            "MedicalEntity": HMIS_MEDICAL_ENTITY,
+        },
+        timeout=45,
+    )
+    phys_map: dict[str, str] = {}
+    try:
+        phys_list = _hmis_get_json_cached("NursingModule/api/Inpatient/GetPhysicians", timeout=25)
+        for p in phys_list if isinstance(phys_list, list) else []:
+            if isinstance(p, dict):
+                pid = str(p.get("ID") or p.get("PhysicianGUID") or "").strip().lower()
+                pname = str(p.get("Name") or p.get("EnglishFullName") or "").strip()
+                if pid and pname:
+                    phys_map[pid] = pname
+    except Exception:
+        pass
+
+    q = hmis_normalize_digits(search).lower()
+    out: list[dict[str, Any]] = []
+    for b in beds if isinstance(beds, list) else []:
+        if not isinstance(b, dict):
+            continue
+        ep_guid = str(b.get("PatientAdmissionGUID") or b.get("EpisodeGUID") or "").strip()
+        pat_guid = str(b.get("PatientGUID") or "").strip()
+        if not ep_guid or not pat_guid:
+            continue
+        bed_name = str(b.get("BedName_EN") or "").strip()
+        if b.get("IsForCompanion") is True or b.get("CompanionGUID") or is_companion_bed(bed_name):
+            continue
+        name_ar = str(b.get("EnglishFullName") or b.get("ArabicFullName") or "").strip()
+        name_en = str(b.get("ArabicFullName") or "").strip()
+        mrn = str(b.get("PatientBarcode") or b.get("PatientID") or "").strip()
+        structure = str(b.get("FloorStructureName_EN") or "").strip()
+        floor_guid = str(b.get("FloorGUID") or "").strip()
+        floor_name = str(b.get("FloorName_EN") or b.get("FloorName") or "").strip()
+        fs_guid = str(b.get("FloorStructureGUID") or "").strip()
+        adm_phys_id = str(b.get("AdmittingPhysicianGUID") or "").strip().lower()
+        adm_phys = phys_map.get(adm_phys_id) or str(b.get("AdmittingPhysicianName") or b.get("PhysicianName") or "").strip()
+        if q:
+            haystack = " ".join([bed_name, structure, mrn, hmis_normalize_mrn_core(mrn), name_ar, name_en, adm_phys]).lower()
+            if q not in haystack and hmis_normalize_mrn_core(q) not in hmis_normalize_mrn_core(mrn):
+                continue
+        out.append({
+            "episodeGuid": ep_guid,
+            "bedGuid": str(b.get("BedGUID") or "").strip(),
+            "patientGuid": pat_guid,
+            "floorGuid": floor_guid,
+            "floorName": floor_name,
+            "floorStructureGuid": fs_guid,
+            "mrn": mrn,
+            "name": name_ar,
+            "nameEn": name_en,
+            "bed": bed_name,
+            "structure": structure,
+            "admittingPhysician": adm_phys,
+            "admissionStatus": str(b.get("AdmissionStatus") or "").strip(),
+            "admissionDate": str(b.get("AdmissionDate") or "").strip(),
+        })
+    out.sort(key=lambda x: x["bed"].lower())
+    return out
+
+
+def hmis_list_doctor_call_groups() -> list[dict[str, Any]]:
+    """Fetches active DoctorCall specialty groups from TicketingModule/api/Feedback/GetItemgroups."""
+    groups = _hmis_get_json_cached("TicketingModule/api/Feedback/GetItemgroups", timeout=30)
+    out: list[dict[str, Any]] = []
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict):
+            continue
+        if str(g.get("ParentGroupGUID") or "").strip().lower() != "doctorcall":
+            continue
+        status = str(g.get("StatusGUID") or "Active").strip().lower()
+        if status and status != "active":
+            continue
+        gid = str(g.get("GroupGUID") or "").strip()
+        name = str(g.get("FLGroupName") or g.get("SLGroupName") or g.get("GroupCode") or "").strip()
+        if gid and name:
+            out.append({
+                "groupGuid": gid,
+                "name": name,
+                "code": str(g.get("GroupCode") or "").strip(),
+            })
+    out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
+def hmis_list_recent_doctor_calls(days: int = 2) -> list[dict[str, Any]]:
+    """Lists recent DoctorCall tickets from TicketingModule/api/Feedback/GetCasesBy."""
+    now_c = get_cairo_now()
+    dt_from = (now_c - datetime.timedelta(days=max(1, days))).strftime("%Y-%m-%d")
+    dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    rows = _hmis_get_json(
+        "TicketingModule/api/Feedback/GetCasesBy",
+        params={"id": 0, "from": dt_from, "to": dt_to, "status": "", "sourceType": "IT"},
+        timeout=30,
+    )
+    out: list[dict[str, Any]] = []
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        cat = str(r.get("FeedbackCategory") or r.get("FeedbackCategoryGUID") or "").strip()
+        if cat.lower() != "doctorcall":
+            continue
+        out.append({
+            "feedbackGuid": str(r.get("FeedbackGUID") or "").strip(),
+            "ticketNo": str(r.get("SeqID") or r.get("TicketNumber") or r.get("Code") or "").strip(),
+            "status": str(r.get("Status") or r.get("FeedbackStatus") or "Open").strip(),
+            "groupName": str(r.get("ItemGroupName") or r.get("FLGroupName") or "").strip(),
+            "location": str(r.get("LocationName") or r.get("FloorStructureName_EN") or "").strip(),
+            "createdBy": str(r.get("CreatedByName") or r.get("CreatedBy") or "").strip(),
+            "date": str(r.get("FeedbackDate") or r.get("CreationDate") or "").strip(),
+            "content": str(r.get("FeedbackContent") or "").strip()[:240],
+        })
+    out.sort(key=lambda x: x.get("date") or "", reverse=True)
+    return out[:15]
+
+
+def hmis_execute_doctor_call(
+    case: dict[str, Any],
+    group: Optional[dict[str, Any]] = None,
+    note: str = "",
+    feedback_type: str = "Request",
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Creates a Nursing Portal System Doctor Call via TicketingModule/api/Feedback/SaveTicket (+ Dr.Call.His WhatsApp)."""
+    import uuid
+
+    ep_guid = str(case.get("episodeGuid") or "").strip()
+    bed_guid = str(case.get("bedGuid") or "").strip()
+    fs_guid = str(case.get("floorStructureGuid") or "").strip()
+    mrn = str(case.get("mrn") or "N/A").strip()
+    bed = str(case.get("bed") or "N/A").strip()
+    pname = str(case.get("name") or case.get("nameEn") or mrn).strip()
+    adm_phys = str(case.get("admittingPhysician") or "").strip()
+    structure = str(case.get("structure") or "").strip()
+    floor_name = str(case.get("floorName") or "").strip()
+    grp_guid = str((group or {}).get("groupGuid") or "").strip() or None
+    grp_name = str((group or {}).get("name") or "General").strip()
+    clean_note = str(note or "").strip()
+    fb_type = "Problem" if str(feedback_type or "").strip().lower() == "problem" else "Request"
+
+    if not ep_guid or not fs_guid:
+        return {
+            "ok": False,
+            "dryRun": False,
+            "patientName": pname,
+            "mrn": mrn,
+            "bed": bed,
+            "groupName": grp_name,
+            "message": "Missing episodeGUID or floorStructureGUID for selected patient.",
+        }
+
+    hidden_summary = (
+        f"Patient Barcode: {mrn}\r"
+        f"Patient Name: {pname}\r"
+        f"Admitting Phys: {adm_phys}\r"
+        f"Bed: {bed}\r"
+    )
+    final_content = hidden_summary.rstrip() + (f"\r\n{clean_note}" if clean_note else "")
+
+    log(
+        f"[HMIS DoctorCall] Requested by chat={requested_by} | mrn={mrn} | bed={bed} | "
+        f"group={grp_name} | ep={ep_guid} | dry_run={HMIS_DOCTOR_CALL_DRY_RUN}"
+    )
+    if HMIS_DOCTOR_CALL_DRY_RUN:
+        msg = f"[DRY-RUN] Would submit Doctor Call ({grp_name}) for {pname} (Bed {bed}, MRN {mrn}). No HMIS write or WhatsApp sent."
+        return {
+            "ok": True,
+            "dryRun": True,
+            "patientName": pname,
+            "mrn": mrn,
+            "bed": bed,
+            "groupName": grp_name,
+            "message": msg,
+        }
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ticket_info = {
+            "CreatedByGUID": uid,
+            "FeedbackCategoryGUID": "DoctorCall",
+            "FeedbackContent": final_content,
+            "FeedbackDate": now_iso,
+            "FeedbackGUID": str(uuid.uuid4()),
+            "FeedbackTypeGUID": fb_type,
+            "FeedbackSource": "IT",
+            "ItemGUID": None,
+            "ItemGroupGUID": grp_guid,
+            "LocationGUID": fs_guid,
+            "ModuleID": ep_guid,
+            "ScreenID": bed_guid or None,
+        }
+        _hmis_post_json("TicketingModule/api/Feedback/SaveTicket", ticket_info, timeout=30)
+
+        wa_note = ""
+        if HMIS_DOCTOR_CALL_SEND_WHATSAPP and HMIS_DOCTOR_CALL_WHATSAPP_URL:
+            try:
+                now_local = get_cairo_now().strftime("%m/%d/%Y, %I:%M:%S %p")
+                wa_msg = (
+                    f"Type: {fb_type}\r\n\r\n"
+                    f"Category: DoctorCall\r\n\r\n"
+                    f"Group: {grp_name}\r\n\r\n"
+                    f"By: Telegram Admin\r\n\r\n"
+                    f"Date: {now_local}\r\n\r\n"
+                    f"Location: {floor_name}\r\n\r\n"
+                    f"Sub.Location: {structure}\r\n\r\n"
+                    f"\r\n{final_content.replace(chr(10), chr(13)).replace(chr(13), chr(13) + chr(10))}"
+                )
+                sess = _hmis_get_http_session()
+                wa_res = sess.post(
+                    HMIS_DOCTOR_CALL_WHATSAPP_URL,
+                    json={"ToPhone": "Dr.Call.His", "Message": wa_msg},
+                    timeout=10,
+                )
+                wa_note = " + Dr.Call.His WhatsApp sent." if 200 <= wa_res.status_code < 300 else f" (WhatsApp HTTP {wa_res.status_code})"
+            except Exception as wa_exc:
+                wa_note = f" (WhatsApp warn: {type(wa_exc).__name__})"
+
+        msg = f"Doctor Call ({grp_name}) submitted to HMIS successfully.{wa_note}"
+        log(f"[HMIS DoctorCall] SUCCESS | mrn={mrn} | bed={bed} | group={grp_name} | {msg}")
+        return {
+            "ok": True,
+            "dryRun": False,
+            "patientName": pname,
+            "mrn": mrn,
+            "bed": bed,
+            "groupName": grp_name,
+            "message": msg,
+        }
+    except Exception as exc:
+        err_msg = str(exc)[:220]
+        log(f"[HMIS DoctorCall] FAILED | mrn={mrn} | bed={bed} | group={grp_name} | {err_msg}", level="warning")
+        return {
+            "ok": False,
+            "dryRun": False,
+            "patientName": pname,
+            "mrn": mrn,
+            "bed": bed,
+            "groupName": grp_name,
+            "message": err_msg,
+        }
+
+
+def hmis_pp_list_patients(search: str = "") -> list[dict[str, Any]]:
+    """Lists active inpatients (default) or searches all HMIS patients for Physician Portal."""
+    q = str(search or "").strip()
+    inpatients = hmis_list_nurse_inpatients(search=q)
+    out: list[dict[str, Any]] = []
+    seen_pguids: set[str] = set()
+    for p in inpatients:
+        pg = str(p.get("patientGuid") or "").strip()
+        if not pg:
+            continue
+        seen_pguids.add(pg)
+        out.append({
+            "patientGuid": pg,
+            "episodeGuid": str(p.get("episodeGuid") or "").strip(),
+            "conditionGuid": "",
+            "mrn": str(p.get("mrn") or "").strip(),
+            "name": str(p.get("name") or p.get("nameEn") or "").strip(),
+            "bed": str(p.get("bed") or "").strip(),
+            "structure": str(p.get("structure") or "").strip(),
+            "admissionDate": str(p.get("admissionDate") or "").strip(),
+            "admissionStatus": str(p.get("admissionStatus") or "").strip(),
+        })
+    if q and len(out) < 5:
+        matches = hmis_search_patients(q)
+        for m in matches[:10]:
+            cp = _hmis_compact_patient(m)
+            pg = cp.get("patientGuid") or ""
+            if not pg or pg in seen_pguids:
+                continue
+            seen_pguids.add(pg)
+            eps = hmis_get_patient_episodes(pg)
+            ep0 = _hmis_compact_episode(eps[0]) if eps else {}
+            out.append({
+                "patientGuid": pg,
+                "episodeGuid": str(ep0.get("visitGuid") or "").strip(),
+                "conditionGuid": str(ep0.get("conditionGuid") or "").strip(),
+                "mrn": str(cp.get("mrn") or "").strip(),
+                "name": str(cp.get("name") or "").strip(),
+                "bed": "",
+                "structure": str(ep0.get("clinic") or ep0.get("type") or "").strip(),
+                "admissionDate": str(ep0.get("date") or "").strip(),
+                "admissionStatus": str(ep0.get("type") or "").strip(),
+            })
+    return out[:15]
+
+
+def _hmis_pp_resolve_condition(patient: dict[str, Any]) -> tuple[str, str, str]:
+    pguid = str(patient.get("patientGuid") or "").strip()
+    eguid = str(patient.get("episodeGuid") or "").strip()
+    cguid = str(patient.get("conditionGuid") or "").strip()
+    if pguid and (not eguid or not cguid):
+        try:
+            eps = hmis_get_patient_episodes(pguid)
+            for e in eps:
+                ce = _hmis_compact_episode(e)
+                if eguid and ce.get("visitGuid") == eguid:
+                    cguid = ce.get("conditionGuid") or cguid
+                    break
+            if not eguid and eps:
+                ce0 = _hmis_compact_episode(eps[0])
+                eguid = ce0.get("visitGuid") or eguid
+                cguid = ce0.get("conditionGuid") or cguid
+            elif not cguid and eps:
+                cguid = _hmis_compact_episode(eps[0]).get("conditionGuid") or ""
+        except Exception:
+            pass
+    return pguid, eguid, cguid
+
+
+def hmis_pp_get_section(patient: dict[str, Any], section: str) -> str:
+    """Fetches a read-only clinical section from MedicalModuleFinal/api/PhysicianPortal/*."""
+    sec = str(section or "overview").strip().lower()
+    pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
+    if not pguid or not eguid:
+        return "Missing patientGuid or episodeGuid for this patient."
+
+    now_c = get_cairo_now()
+    q_from = (now_c - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    q_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    if sec == "overview":
+        lines: list[str] = []
+        pinfo = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy", {"pid": pguid, "episodeGUID": eguid}, timeout=30)
+        if isinstance(pinfo, list) and pinfo:
+            pinfo = pinfo[0]
+        if isinstance(pinfo, dict):
+            dx = str(pinfo.get("DiagnosisName") or pinfo.get("ProvisionalDiagnosis") or "").strip()
+            phys = str(pinfo.get("PhysicianName") or pinfo.get("AdmittingPhysicianName") or "").strip()
+            age = str(pinfo.get("Age") or "").strip()
+            gender = str(pinfo.get("Gender") or "").strip()
+            if age or gender:
+                lines.append(f"• Demographics: {age} {gender}".strip())
+            if phys:
+                lines.append(f"• Physician: {phys}")
+            if dx:
+                lines.append(f"• Diagnosis: {dx}")
+        lv = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetLatestVitalSign", {"admId": eguid}, timeout=25)
+        if isinstance(lv, list) and lv:
+            lv = lv[0]
+        if isinstance(lv, dict) and lv:
+            vparts = [
+                f"{lbl}={lv.get(k)}"
+                for lbl, k in [("BP", "BP"), ("HR", "Pulse"), ("Temp", "Temp"), ("SpO2", "SPO2"), ("RR", "RR")]
+                if lv.get(k) not in (None, "")
+            ]
+            if vparts:
+                lines.append(f"• Latest Vitals: {' | '.join(vparts)}")
+        allergies = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetPatientAllergyBy", {"patientId": pguid}, timeout=25)
+        if isinstance(allergies, list) and allergies:
+            anames = [str(a.get("AllergyName") or a.get("SubstanceName") or a.get("Name") or "").strip() for a in allergies if isinstance(a, dict)]
+            anames = [a for a in anames if a]
+            lines.append(f"• Allergies ({len(anames)}): {', '.join(anames[:6]) or 'Recorded'}")
+        else:
+            lines.append("• Allergies: None recorded")
+        return "\n".join(lines) or "No overview details returned."
+
+    if sec == "vitals":
+        rows = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetPatientVitalSigns", {"admId": eguid}, timeout=30)
+        if not isinstance(rows, list) or not rows:
+            return "No vital signs recorded for this episode."
+        lines = []
+        for r in rows[:10]:
+            if not isinstance(r, dict):
+                continue
+            dt = hmis_format_dt(r.get("VitalSignDate") or r.get("CreationDate") or r.get("Date"))
+            parts = []
+            for lbl, keys in [
+                ("BP", ["BP", "BloodPressure", "Systolic"]),
+                ("HR", ["Pulse", "HeartRate", "HR"]),
+                ("T", ["Temp", "Temperature"]),
+                ("SpO2", ["SPO2", "SpO2", "OxygenSaturation"]),
+                ("RR", ["RR", "RespiratoryRate"]),
+            ]:
+                for k in keys:
+                    if r.get(k) not in (None, ""):
+                        parts.append(f"{lbl}:{r.get(k)}")
+                        break
+            if parts:
+                lines.append(f"• {dt} — {' | '.join(parts)}")
+        return "\n".join(lines) or "No vital sign readings found."
+
+    if sec == "allergies_dx":
+        lines = ["⚠️ Allergies:"]
+        allergies = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetPatientAllergyBy", {"patientId": pguid}, timeout=25)
+        if isinstance(allergies, list) and allergies:
+            for a in allergies[:10]:
+                if isinstance(a, dict):
+                    nm = str(a.get("AllergyName") or a.get("SubstanceName") or a.get("Name") or a.get("Description") or "Allergy").strip()
+                    sev = str(a.get("Severity") or a.get("Reaction") or "").strip()
+                    lines.append(f"  - {nm}" + (f" ({sev})" if sev else ""))
+        else:
+            lines.append("  - None recorded")
+        lines.append("\n🩺 Diagnoses:")
+        dxs = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetDiagnosisByAdmission", {"admission": eguid}, timeout=25)
+        if isinstance(dxs, list) and dxs:
+            for d in dxs[:12]:
+                if isinstance(d, dict):
+                    code = str(d.get("ICDCode") or d.get("Code") or "").strip()
+                    nm = str(d.get("DiagnosisName") or d.get("Description") or d.get("Name") or "").strip()
+                    if nm or code:
+                        lines.append(f"  - {f'[{code}] ' if code else ''}{nm}")
+        else:
+            lines.append("  - None recorded")
+        return "\n".join(lines)
+
+    if sec in ("meds", "orders"):
+        orders = _hmis_get_json(
+            "MedicalModuleFinal/api/PhysicianPortal/GetMedicalOrdersMaster",
+            {"patienId": pguid, "condition": cguid, "episodeGUID": eguid, "datefrom": q_from, "dateTo": q_to},
+            timeout=45,
+        )
+        if not isinstance(orders, list) or not orders:
+            return "No orders found in the last 30 days."
+        lines = []
+        for o in orders:
+            if not isinstance(o, dict):
+                continue
+            otype = str(o.get("OrderType") or o.get("Type") or o.get("Category") or "").strip()
+            is_med = any(k in otype.lower() for k in ("drug", "med", "pharm", "rx"))
+            if sec == "meds" and not is_med:
+                continue
+            if sec == "orders" and is_med:
+                continue
+            nm = str(o.get("OrderName") or o.get("ItemName") or o.get("ServiceName") or o.get("InvestigationName") or "").strip()
+            nm = re.sub(r"<[^>]+>", " ", nm).strip()
+            st = str(o.get("Status") or o.get("OrderStatus") or "").strip()
+            dt = hmis_format_dt(o.get("OrderDate") or o.get("CreationDate"))
+            if nm:
+                lines.append(f"• [{otype or 'Order'}] {nm}" + (f" ({st})" if st else "") + (f" · {dt}" if dt else ""))
+            if len(lines) >= 20:
+                break
+        return "\n".join(lines) or ("No active medications found." if sec == "meds" else "No non-medication orders found.")
+
+    if sec == "notes":
+        lines = []
+        pnotes = _hmis_get_json(
+            "MedicalModuleFinal/api/PhysicianPortal/GetProgressNotesForOtherSheetsView",
+            {"to": q_to, "episode": eguid, "conditionGUID": cguid},
+            timeout=30,
+        )
+        if isinstance(pnotes, list) and pnotes:
+            lines.append("🩺 Physician Progress Notes:")
+            for n in pnotes[:8]:
+                if isinstance(n, dict):
+                    dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate"))
+                    txt = str(n.get("Notes") or n.get("Assesment") or n.get("Subjective") or n.get("Progress_Plan") or "").strip()
+                    txt = re.sub(r"<[^>]+>", " ", txt).strip()[:200]
+                    if txt:
+                        lines.append(f"  • {dt}: {txt}")
+        nnotes = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetNursingProgressNotes", {"admId": eguid}, timeout=30)
+        if isinstance(nnotes, list) and nnotes:
+            lines.append("\n🏥 Nursing Progress Notes:")
+            for n in nnotes[:8]:
+                if isinstance(n, dict):
+                    dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate"))
+                    txt = str(n.get("Notes") or n.get("Subjective") or n.get("Objective") or "").strip()
+                    txt = re.sub(r"<[^>]+>", " ", txt).strip()[:200]
+                    if txt:
+                        lines.append(f"  • {dt}: {txt}")
+        return "\n".join(lines) or "No progress notes found."
+
+    if sec == "attachments":
+        atts = _hmis_get_json(
+            "MedicalModuleFinal/api/PhysicianPortal/GetPatientAttacments",
+            {"episode": eguid, "condition": cguid},
+            timeout=30,
+        )
+        if not isinstance(atts, list) or not atts:
+            return "No attachments found for this episode."
+        lines = []
+        for a in atts[:15]:
+            if isinstance(a, dict):
+                nm = str(a.get("AttachmentName") or a.get("FileName") or a.get("Description") or "Attachment").strip()
+                tp = str(a.get("AttachmentTypeName") or a.get("Type") or "").strip()
+                dt = hmis_format_dt(a.get("CreationDate") or a.get("Date"))
+                lines.append(f"• {nm}" + (f" [{tp}]" if tp else "") + (f" · {dt}" if dt else ""))
+        return "\n".join(lines) or "No attachments found."
+
+    return f"Unsupported section: {sec}"
+
+
+def hmis_pp_get_discharge_options() -> list[dict[str, str]]:
+    rows = _hmis_get_json_cached("MedicalModuleFinal/api/PhysicianPortal/GetDischargeReasons", timeout=25)
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict):
+            rid = str(r.get("DischargeReasonGUID") or r.get("ID") or "").strip()
+            nm = str(r.get("FLDischargeReasonName") or r.get("SLDischargeReasonName") or r.get("Name") or "").strip()
+            if rid and nm:
+                out.append({"id": rid, "name": nm})
+    out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
+def hmis_pp_get_consult_options() -> list[dict[str, str]]:
+    rows = _hmis_get_json_cached("MedicalModuleFinal/api/PhysicianPortal/GetSpecialties", timeout=25)
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict):
+            sid = str(r.get("SpecialtyGUID") or r.get("ID") or "").strip()
+            nm = str(r.get("FLSpecialtyName") or r.get("SLSpecialtyName") or r.get("Name") or "").strip()
+            if sid and nm:
+                out.append({"id": sid, "name": nm})
+    out.sort(key=lambda x: x["name"].lower())
+    return out
+
+
+def hmis_pp_execute_discharge(
+    patient: dict[str, Any],
+    mode: str,
+    reason: Optional[dict[str, Any]] = None,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Executes InsertDischargeOrder or CancelDischargeOrder via MedicalModuleFinal/api/PhysicianPortal/*."""
+    import uuid
+
+    pguid, eguid, _cguid = _hmis_pp_resolve_condition(patient)
+    mrn = str(patient.get("mrn") or "N/A").strip()
+    pname = str(patient.get("name") or mrn).strip()
+    m = "cancel" if str(mode or "").strip().lower() == "cancel" else "insert"
+    label = "Cancel Medical Discharge Order" if m == "cancel" else "Insert Medical Discharge Order"
+    if not eguid:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": "Missing episodeGUID."}
+
+    log(f"[HMIS Physician] {label} by chat={requested_by} | mrn={mrn} | ep={eguid} | dry_run={HMIS_PHYSICIAN_ACTIONS_DRY_RUN}")
+    if HMIS_PHYSICIAN_ACTIONS_DRY_RUN:
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": f"[DRY-RUN] Would execute {label} for {pname} ({mrn})."}
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        if m == "cancel":
+            _hmis_post_json(
+                "MedicalModuleFinal/api/PhysicianPortal/CancelDischargeOrder",
+                {"EpisodeGUID": eguid, "DischargeOrderGUID": str(uuid.uuid4())},
+                timeout=30,
+            )
+            msg = "Medical Discharge Order canceled in HMIS Physician Portal."
+        else:
+            now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            payload = {
+                "DischargeOrderGUID": str(uuid.uuid4()),
+                "PatientGUID": pguid,
+                "EpisodeGUID": eguid,
+                "AdmissionDate": patient.get("admissionDate") or now_iso,
+                "DischargeReasonGUID": (reason or {}).get("id") or None,
+                "DischargeDate": now_iso,
+                "CreatedBy": uid,
+                "CreatedByName": "Telegram Admin",
+            }
+            _hmis_post_json("MedicalModuleFinal/api/PhysicianPortal/InsertDischargeOrder", payload, timeout=30)
+            msg = f"Medical Discharge Order inserted ({(reason or {}).get('name') or 'Routine'})."
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": msg}
+    except Exception as exc:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": str(exc)[:220]}
+
+
+def hmis_pp_execute_progress_note(patient: dict[str, Any], note_text: str, requested_by: str = "") -> dict[str, Any]:
+    """Saves a Physician Progress Note via MedicalModuleFinal/api/PhysicianPortal/SaveProgressNotes."""
+    import uuid
+
+    pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
+    mrn = str(patient.get("mrn") or "N/A").strip()
+    pname = str(patient.get("name") or mrn).strip()
+    clean_note = str(note_text or "").strip()
+    label = "Save Progress Note"
+    if not eguid or not clean_note:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": "Missing episodeGUID or note text."}
+
+    log(f"[HMIS Physician] SaveProgressNotes by chat={requested_by} | mrn={mrn} | ep={eguid} | dry_run={HMIS_PHYSICIAN_ACTIONS_DRY_RUN}")
+    if HMIS_PHYSICIAN_ACTIONS_DRY_RUN:
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": f"[DRY-RUN] Would save progress note for {pname} ({mrn})."}
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        payload = {
+            "PatientProgressNotesGUID": str(uuid.uuid4()),
+            "CreatedByGUID": uid,
+            "AdmissionGUID": eguid,
+            "ConditionGUID": cguid or None,
+            "CreationDate": now_iso,
+            "PatientGUID": pguid,
+            "RoomCategoryGUID": patient.get("roomCategoryGuid") or None,
+            "ProgressNotesDate": now_iso,
+            "Notes": clean_note,
+            "Subjective": None,
+            "Objective": None,
+            "Assesment": None,
+            "Progress_Plan": None,
+            "Goal": None,
+            "IsByNurse": False,
+        }
+        _hmis_post_json("MedicalModuleFinal/api/PhysicianPortal/SaveProgressNotes", payload, timeout=30)
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": "Progress note saved to HMIS Physician Portal."}
+    except Exception as exc:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": str(exc)[:220]}
+
+
+def hmis_pp_execute_consult(
+    patient: dict[str, Any],
+    specialty: dict[str, Any],
+    consult_text: str,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Saves a Consultation Request via MedicalModuleFinal/api/PhysicianPortal/SaveConsultation."""
+    import uuid
+
+    pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
+    mrn = str(patient.get("mrn") or "N/A").strip()
+    pname = str(patient.get("name") or mrn).strip()
+    spec_id = str((specialty or {}).get("id") or "").strip()
+    spec_name = str((specialty or {}).get("name") or "Specialty").strip()
+    reason = str(consult_text or "").strip()
+    label = f"Consultation Request ({spec_name})"
+    if not eguid or not spec_id or not reason:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": "Missing episode, specialty, or consultation reason."}
+
+    log(f"[HMIS Physician] SaveConsultation by chat={requested_by} | mrn={mrn} | spec={spec_name} | dry_run={HMIS_PHYSICIAN_ACTIONS_DRY_RUN}")
+    if HMIS_PHYSICIAN_ACTIONS_DRY_RUN:
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": f"[DRY-RUN] Would send consultation to {spec_name} for {pname} ({mrn})."}
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        payload = {
+            "AdmissionGUID": eguid,
+            "ConditionGUID": cguid or None,
+            "ConsultationFor": reason,
+            "ConsultationReport": None,
+            "ConsultationType": "Routine",
+            "CreatedByGUID": uid,
+            "CreationDate": now_iso,
+            "HasEdit": False,
+            "PatientConsultationRequestGUID": str(uuid.uuid4()),
+            "PatientGUID": pguid,
+            "PhysicianGUID": None,
+            "RequestType": "Consultation",
+            "SpecialtyGUID": spec_id,
+        }
+        _hmis_post_json("MedicalModuleFinal/api/PhysicianPortal/SaveConsultation", payload, timeout=30)
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": f"Consultation request sent to {spec_name}."}
+    except Exception as exc:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "message": str(exc)[:220]}
+
+
+def _hmis_pi_compact_invoice(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "invoiceGuid": str(row.get("PatientInvoiceGUID") or row.get("InvoiceGUID") or row.get("ID") or "").strip(),
+        "episodeGuid": str(row.get("PatientAdmissionGUID") or row.get("AdmissionGUID") or row.get("EpisodeGUID") or "").strip(),
+        "patientGuid": str(row.get("PatientGUID") or "").strip(),
+        "invoiceNo": str(row.get("InvoiceNumber") or row.get("Code") or row.get("SeqID") or "").strip(),
+        "mrn": str(row.get("PatientBarcode") or row.get("PatientID") or row.get("MRN") or "").strip(),
+        "patientName": str(row.get("EnglishFullName") or row.get("ArabicFullName") or row.get("PatientName") or "").strip(),
+        "status": str(row.get("Status") or row.get("InvoiceStatus") or row.get("StatusName") or "").strip(),
+        "visitTypeGuid": str(row.get("VisitTypeGUID") or row.get("EpisodeTypeGUID") or "Inpatient").strip(),
+        "medicalEntityGuid": str(row.get("MedicalEntityGUID") or HMIS_MEDICAL_ENTITY).strip(),
+        "contractor": str(row.get("ContractorName") or row.get("CompanyName") or "").strip(),
+        "totalAmount": float(row.get("TotalAmount") or row.get("NetAmount") or 0),
+        "patientShare": float(row.get("PatientShare") or row.get("TotalPatientShare") or 0),
+        "remaining": float(row.get("Remaining") or row.get("RemainingAmount") or 0),
+        "date": str(row.get("InvoiceDate") or row.get("AdmissionDate") or "").strip(),
+    }
+
+
+def hmis_pi_list_pending() -> list[dict[str, Any]]:
+    """Lists pending invoices from BillingModule/api/PatientInvoice/GetPendingInvoices."""
+    _tok, uid = _hmis_get_token_info(force_refresh=False)
+    rows = _hmis_get_json(
+        "BillingModule/api/PatientInvoice/GetPendingInvoices",
+        {"employeeGUID": uid, "medicalentity": HMIS_MEDICAL_ENTITY},
+        timeout=45,
+    )
+    out = [_hmis_pi_compact_invoice(r) for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+    return [x for x in out if x["invoiceGuid"] or x["episodeGuid"]][:15]
+
+
+def hmis_pi_search(query: str) -> list[dict[str, Any]]:
+    """Searches patient invoices by Patient Name, MRN, or Invoice Code."""
+    q = str(query or "").strip()
+    if not q:
+        return hmis_pi_list_pending()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    # 1. Try direct invoice search by code/admission
+    try:
+        now_c = get_cairo_now()
+        dt_from = (now_c - datetime.timedelta(days=60)).strftime("%Y-%m-%d")
+        dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        rows = _hmis_get_json(
+            "BillingModule/api/PatientInvoice/GetInvoices",
+            {
+                "EpisodeTypeGUID": "",
+                "Code": q,
+                "SelectedContractorGUID": "",
+                "SelectedEmployeeGUID": "",
+                "patientGUID": "",
+                "admission": "",
+                "status": "",
+                "from": dt_from,
+                "to": dt_to,
+                "pageIndex": 1,
+                "pageSize": 15,
+            },
+            timeout=45,
+        )
+        items = rows.get("Items") if isinstance(rows, dict) else (rows if isinstance(rows, list) else [])
+        for r in items or []:
+            if isinstance(r, dict):
+                c = _hmis_pi_compact_invoice(r)
+                key = c["invoiceGuid"] or c["episodeGuid"]
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append(c)
+    except Exception:
+        pass
+    # 2. Also resolve via patient search -> episodes -> invoice header
+    if len(out) < 5:
+        try:
+            matches = hmis_search_patients(q)
+            for m in matches[:6]:
+                cp = _hmis_compact_patient(m)
+                pg = cp.get("patientGuid") or ""
+                if not pg:
+                    continue
+                eps = hmis_get_patient_episodes(pg)
+                for e in eps[:2]:
+                    ce = _hmis_compact_episode(e)
+                    eg = ce.get("visitGuid") or ""
+                    if not eg:
+                        continue
+                    hdr = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceById", {"admissionGUIDOrInvoiceGUID": eg}, timeout=30)
+                    if isinstance(hdr, list) and hdr:
+                        hdr = hdr[0]
+                    if isinstance(hdr, dict) and (hdr.get("PatientInvoiceGUID") or hdr.get("InvoiceGUID")):
+                        c = _hmis_pi_compact_invoice(hdr)
+                        if not c["patientName"]:
+                            c["patientName"] = cp.get("name") or ""
+                        if not c["mrn"]:
+                            c["mrn"] = cp.get("mrn") or ""
+                        if not c["episodeGuid"]:
+                            c["episodeGuid"] = eg
+                        if not c["patientGuid"]:
+                            c["patientGuid"] = pg
+                        key = c["invoiceGuid"] or c["episodeGuid"]
+                        if key and key not in seen:
+                            seen.add(key)
+                            out.append(c)
+        except Exception:
+            pass
+    return out[:15]
+
+
+def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optional[tuple[str, bytes]]]:
+    """Fetches a read-only section for a Patient Invoice. Returns (text, optional_html_attachment)."""
+    sec = str(section or "summary").strip().lower()
+    iguid = str(inv.get("invoiceGuid") or "").strip()
+    eguid = str(inv.get("episodeGuid") or "").strip()
+    pguid = str(inv.get("patientGuid") or "").strip()
+
+    if sec == "summary":
+        hdr = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceById", {"admissionGUIDOrInvoiceGUID": iguid or eguid}, timeout=30)
+        if isinstance(hdr, list) and hdr:
+            hdr = hdr[0]
+        rem = None
+        if pguid and iguid:
+            try:
+                rem = _hmis_get_json("BillingModule/api/PatientInvoice/GetSOInvoiceRemaining", {"Patient": pguid, "PatientInvoiceGUID": iguid}, timeout=25)
+            except Exception:
+                rem = None
+        lines: list[str] = []
+        if isinstance(hdr, dict):
+            gross, disc, net, comp, pat, paid = _hmis_invoice_fees(hdr)
+            lines.extend([
+                f"• Invoice #: {hdr.get('InvoiceNumber') or hdr.get('Code') or inv.get('invoiceNo') or 'N/A'}",
+                f"• Status: {hdr.get('Status') or hdr.get('InvoiceStatus') or inv.get('status') or 'N/A'}",
+                f"• Contractor: {hdr.get('ContractorName') or hdr.get('CompanyName') or inv.get('contractor') or 'Cash'}",
+                f"• Gross Total: {hmis_format_money(gross)} EGP",
+                f"• Discount: {hmis_format_money(disc)} EGP",
+                f"• Net Total: {hmis_format_money(net)} EGP",
+                f"• Company Share: {hmis_format_money(comp)} EGP",
+                f"• Patient Share: {hmis_format_money(pat)} EGP",
+                f"• Paid: {hmis_format_money(paid)} EGP",
+            ])
+            if hdr.get("Notes") or hdr.get("InvoiceNotes"):
+                lines.append(f"• Note: {str(hdr.get('Notes') or hdr.get('InvoiceNotes')).strip()[:200]}")
+        if rem is not None:
+            lines.append(f"• SO Remaining: {rem}")
+        return ("\n".join(lines) or "No invoice header details found."), None
+
+    if sec == "payments":
+        rows = _hmis_get_json("BillingModule/api/PatientInvoice/GetPaymentHistory", {"episodeGUID": eguid}, timeout=30)
+        if not isinstance(rows, list) or not rows:
+            return "No payment history found for this episode.", None
+        lines = []
+        for r in rows[:15]:
+            if isinstance(r, dict):
+                dt = hmis_format_dt(r.get("PaymentDate") or r.get("CreationDate") or r.get("Date"))
+                amt = hmis_format_money(r.get("Amount") or r.get("PaidAmount") or 0)
+                pm = str(r.get("PaymentMethod") or r.get("Type") or r.get("ReceiptNo") or "").strip()
+                lines.append(f"• {dt} — {amt} EGP" + (f" ({pm})" if pm else ""))
+        return ("\n".join(lines) or "No payments recorded."), None
+
+    if sec == "discounts":
+        lines = ["🏷 Invoice Discounts:"]
+        discs = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceDiscountList", {"PatientInvoiceGUID": iguid}, timeout=30) if iguid else []
+        if isinstance(discs, list) and discs:
+            for d in discs[:12]:
+                if isinstance(d, dict):
+                    nm = str(d.get("DiscountName") or d.get("Reason") or d.get("GroupName") or "Discount").strip()
+                    amt = hmis_format_money(d.get("Amount") or d.get("DiscountAmount") or d.get("Value") or 0)
+                    lines.append(f"  - {nm}: {amt}")
+        else:
+            lines.append("  - None recorded")
+        return "\n".join(lines), None
+
+    if sec == "non_reviewed":
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        now_c = get_cairo_now()
+        dt_from = (now_c - datetime.timedelta(days=14)).strftime("%Y-%m-%d")
+        dt_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        lines = ["🔎 Non-Reviewed Transactions (14d):"]
+        try:
+            nr = _hmis_get_json(
+                "Billing_For2026_NoRecalc/api/PatientInvoice/GetNonReviewedTransactions",
+                {"userId": uid, "fromDate": dt_from, "toDate": dt_to, "isSeen": False},
+                timeout=30,
+            )
+            if isinstance(nr, list) and nr:
+                for x in nr[:10]:
+                    if isinstance(x, dict):
+                        nm = str(x.get("ServiceName") or x.get("ItemName") or x.get("PatientName") or "Item").strip()
+                        amt = hmis_format_money(x.get("Total") or x.get("Price") or 0)
+                        lines.append(f"  - {nm}: {amt} EGP")
+            else:
+                lines.append("  - None")
+        except Exception as e:
+            lines.append(f"  - Unavailable ({type(e).__name__})")
+        lines.append("\n⏳ Needs Approval:")
+        try:
+            na = _hmis_get_json("BillingModule/api/PatientInvoice/GetTransactionsNeedApproval", {"employeeGUID": uid}, timeout=30)
+            if isinstance(na, list) and na:
+                for x in na[:10]:
+                    if isinstance(x, dict):
+                        nm = str(x.get("ServiceName") or x.get("PatientName") or "Transaction").strip()
+                        lines.append(f"  - {nm}")
+            else:
+                lines.append("  - None")
+        except Exception as e:
+            lines.append(f"  - Unavailable ({type(e).__name__})")
+        return "\n".join(lines), None
+
+    if sec == "log":
+        rows = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceLog", {"PatientInvoiceGUID": iguid}, timeout=30) if iguid else []
+        if not isinstance(rows, list) or not rows:
+            return "No audit log entries found for this invoice.", None
+        lines = []
+        for r in rows[:15]:
+            if isinstance(r, dict):
+                dt = hmis_format_dt(r.get("LogDate") or r.get("CreationDate") or r.get("Date"))
+                act = str(r.get("Action") or r.get("Description") or r.get("LogType") or "").strip()
+                usr = str(r.get("UserName") or r.get("EmployeeName") or "").strip()
+                lines.append(f"• {dt} — {act}" + (f" ({usr})" if usr else ""))
+        return ("\n".join(lines) or "No log entries found."), None
+
+    if sec == "print_html":
+        hdr = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=60)
+        if isinstance(hdr, list) and hdr:
+            hdr = hdr[0]
+        if not isinstance(hdr, dict):
+            return "Unable to load printable invoice header.", None
+        logo_uri = _hmis_fetch_logo_data_uri()
+        pinfo = {"EnglishFullName": inv.get("patientName") or "", "PatientBarcode": inv.get("mrn") or ""}
+        sec_html = _hmis_build_invoice_section(logo_uri, pinfo, hdr, "inpatient")
+        doc_html = hmis_combine_category_html(
+            f"Invoice — {inv.get('patientName') or inv.get('mrn')}",
+            "Patient Invoice",
+            str(inv.get("patientName") or ""),
+            str(inv.get("mrn") or ""),
+            [("Invoice", sec_html)],
+        )
+        fname = f"Invoice_{hmis_sanitize_filename(str(inv.get('mrn') or inv.get('invoiceNo') or 'patient'))}.html"
+        return "Printable HTML invoice generated and attached.", (fname, doc_html.encode("utf-8"))
+
+    return f"Unsupported invoice section: {sec}", None
+
+
+_HMIS_INVOICE_ACTION_LABELS: Final[dict[str, str]] = {
+    "approve": "Approve Invoice",
+    "close": "Close Invoice",
+    "reopen": "Reopen Invoice",
+    "accountant": "Accountant Apply Action",
+    "full_recalc": "Full Recalculate Invoice",
+    "partial_recalc": "Partial Recalculate Invoice",
+}
+
+
+def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str = "") -> dict[str, Any]:
+    """Executes Approve / Close / Reopen / Accountant / FullRecalc / PartialRecalc on live HMIS Billing."""
+    act = str(action or "").strip().lower()
+    label = _HMIS_INVOICE_ACTION_LABELS.get(act, act)
+    iguid = str(inv.get("invoiceGuid") or "").strip()
+    eguid = str(inv.get("episodeGuid") or "").strip()
+    mrn = str(inv.get("mrn") or "N/A").strip()
+    pname = str(inv.get("patientName") or mrn).strip()
+    inv_no = str(inv.get("invoiceNo") or "").strip()
+
+    if act not in _HMIS_INVOICE_ACTION_LABELS:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"Unsupported action: {act}"}
+    if not iguid and act in ("approve", "full_recalc", "partial_recalc", "accountant"):
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": "Missing PatientInvoiceGUID."}
+    if not eguid and act in ("close", "reopen"):
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": "Missing Episode/Admission GUID."}
+
+    log(f"[HMIS Invoice] {label} by chat={requested_by} | mrn={mrn} | inv={iguid} | dry_run={HMIS_INVOICE_ACTIONS_DRY_RUN}")
+    if HMIS_INVOICE_ACTIONS_DRY_RUN:
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"[DRY-RUN] Would execute {label} for {pname} ({mrn})."}
+
+    try:
+        _tok, uid = _hmis_get_token_info(force_refresh=False)
+        if act == "approve":
+            _hmis_get_json("BillingModule/api/PatientInvoice/ApproveInvoice", {"invoiceGUID": iguid, "userId": uid, "action": "Approve"}, timeout=30)
+            msg = "Invoice approved successfully."
+        elif act == "close":
+            _hmis_post_json(
+                "BillingModuleRecalcNew2/api/PatientInvoice/CloseInvoice",
+                {"ID": eguid, "Code": uid, "Name": None, "ValueList": [], "ValueObject": {"PatientInvoiceGUID": iguid}},
+                timeout=45,
+            )
+            msg = "Invoice closed successfully."
+        elif act == "reopen":
+            _hmis_get_json(
+                "BillingModule/api/PatientInvoice/ReopenInvoice",
+                {
+                    "admissionGUID": eguid,
+                    "empGUID": uid,
+                    "EpisodeTypeGUID": inv.get("visitTypeGuid") or "Inpatient",
+                    "clinic": inv.get("medicalEntityGuid") or HMIS_MEDICAL_ENTITY,
+                },
+                timeout=30,
+            )
+            msg = "Invoice reopened successfully."
+        elif act == "accountant":
+            _hmis_post_json(
+                "BillingModule/api/PatientInvoice/AccountantApplyAction",
+                {"PatientInvoiceGUID": iguid, "EmployeeGUID": uid, "Action": "Approve"},
+                timeout=30,
+            )
+            msg = "Accountant action applied successfully."
+        elif act == "full_recalc":
+            _hmis_post_json(
+                "Billing2026/api/PatientInvoice/FullRecalculate",
+                {"ID": iguid, "Code": uid, "ValueList": []},
+                timeout=90,
+            )
+            msg = "Full invoice recalculation completed."
+        else:
+            _hmis_get_json("BillingModule/api/PatientInvoice/PartialReCalculate", {"invoiceGUID": iguid}, timeout=60)
+            msg = "Partial invoice recalculation completed."
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": msg}
+    except Exception as exc:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": str(exc)[:220]}
+
+
+def hmis_pi_execute_note(inv: dict[str, Any], note_text: str, requested_by: str = "") -> dict[str, Any]:
+    """Saves an Invoice Note via BillingModule/api/PatientInvoice/SaveNote."""
+    iguid = str(inv.get("invoiceGuid") or "").strip()
+    mrn = str(inv.get("mrn") or "N/A").strip()
+    pname = str(inv.get("patientName") or mrn).strip()
+    inv_no = str(inv.get("invoiceNo") or "").strip()
+    clean_note = str(note_text or "").strip()
+    label = "Save Invoice Note"
+    if not iguid or not clean_note:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": "Missing PatientInvoiceGUID or note text."}
+
+    log(f"[HMIS Invoice] SaveNote by chat={requested_by} | mrn={mrn} | inv={iguid} | dry_run={HMIS_INVOICE_ACTIONS_DRY_RUN}")
+    if HMIS_INVOICE_ACTIONS_DRY_RUN:
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"[DRY-RUN] Would save note on invoice {inv_no or iguid}."}
+
+    try:
+        _hmis_post_json("BillingModule/api/PatientInvoice/SaveNote", {"ID": iguid, "ValueString": clean_note}, timeout=30)
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": "Invoice note saved successfully."}
+    except Exception as exc:
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": str(exc)[:220]}
+
+
 def _hmis_process_job(job: dict[str, Any]) -> None:
     action = str(job.get("action") or "").strip().lower()
     session_id = str(job.get("sessionId") or "").strip()
@@ -10984,6 +11986,205 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
             result = hmis_execute_nurse_discharge_action(case, act, requested_by=requested_by)
             _hmis_post_callback({
                 "event": "nurse_discharge_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action == "nurse_doctor_call_patients":
+            search = str(payload.get("search") or "").strip()
+            patients = hmis_list_nurse_inpatients(search=search)
+            groups = hmis_list_doctor_call_groups()
+            _hmis_post_callback({
+                "event": "nurse_doctor_call_patients",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "search": search,
+                "patients": patients,
+                "groups": groups,
+            })
+            return
+
+        if action == "nurse_doctor_call_recent":
+            calls = hmis_list_recent_doctor_calls(days=int(payload.get("days") or 2))
+            _hmis_post_callback({
+                "event": "nurse_doctor_call_recent",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "calls": calls,
+            })
+            return
+
+        if action == "nurse_doctor_call_exec":
+            case = payload.get("case") if isinstance(payload.get("case"), dict) else {}
+            group = payload.get("group") if isinstance(payload.get("group"), dict) else None
+            note = str(payload.get("note") or "").strip()
+            fb_type = str(payload.get("feedbackType") or "Request").strip()
+            requested_by = str(payload.get("requestedByChatId") or chat_id)
+            result = hmis_execute_doctor_call(
+                case,
+                group=group,
+                note=note,
+                feedback_type=fb_type,
+                requested_by=requested_by,
+            )
+            _hmis_post_callback({
+                "event": "nurse_doctor_call_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action == "pp_patients":
+            search = str(payload.get("search") or "").strip()
+            patients = hmis_pp_list_patients(search=search)
+            _hmis_post_callback({
+                "event": "pp_patients",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "search": search,
+                "patients": patients,
+            })
+            return
+
+        if action == "pp_section":
+            patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
+            sec = str(payload.get("section") or "overview").strip()
+            body_text = hmis_pp_get_section(patient, sec)
+            _hmis_post_callback({
+                "event": "pp_section",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "section": sec,
+                "bodyText": body_text,
+            })
+            return
+
+        if action == "pp_discharge_options":
+            reasons = hmis_pp_get_discharge_options()
+            _hmis_post_callback({
+                "event": "pp_discharge_options",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "reasons": reasons,
+            })
+            return
+
+        if action == "pp_discharge_exec":
+            patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
+            mode = str(payload.get("mode") or "insert").strip()
+            reason = payload.get("reason") if isinstance(payload.get("reason"), dict) else None
+            result = hmis_pp_execute_discharge(patient, mode, reason=reason, requested_by=str(payload.get("requestedByChatId") or chat_id))
+            _hmis_post_callback({
+                "event": "pp_action_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action == "pp_note_exec":
+            patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
+            note_text = str(payload.get("note") or "").strip()
+            result = hmis_pp_execute_progress_note(patient, note_text, requested_by=str(payload.get("requestedByChatId") or chat_id))
+            _hmis_post_callback({
+                "event": "pp_action_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action == "pp_consult_options":
+            specs = hmis_pp_get_consult_options()
+            _hmis_post_callback({
+                "event": "pp_consult_options",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "specialties": specs,
+            })
+            return
+
+        if action == "pp_consult_exec":
+            patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
+            specialty = payload.get("specialty") if isinstance(payload.get("specialty"), dict) else {}
+            consult_text = str(payload.get("consultText") or "").strip()
+            result = hmis_pp_execute_consult(patient, specialty, consult_text, requested_by=str(payload.get("requestedByChatId") or chat_id))
+            _hmis_post_callback({
+                "event": "pp_action_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action in ("pi_pending", "pi_search"):
+            q = str(payload.get("search") or "").strip() if action == "pi_search" else ""
+            invoices = hmis_pi_search(q) if q else hmis_pi_list_pending()
+            _hmis_post_callback({
+                "event": "pi_list",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "search": q,
+                "invoices": invoices,
+            })
+            return
+
+        if action == "pi_section":
+            inv = payload.get("invoice") if isinstance(payload.get("invoice"), dict) else {}
+            sec = str(payload.get("section") or "summary").strip()
+            body_text, html_att = hmis_pi_get_section(inv, sec)
+            if html_att and _hmis_get_tg_token():
+                fname, fbytes = html_att
+                _hmis_send_telegram_document_direct(
+                    chat_id=chat_id,
+                    filename=fname,
+                    content_bytes=fbytes,
+                    caption=f"🖨 Patient Invoice — {inv.get('patientName') or inv.get('mrn')}",
+                )
+            _hmis_post_callback({
+                "event": "pi_section",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                "section": sec,
+                "bodyText": body_text,
+            })
+            return
+
+        if action == "pi_action_exec":
+            inv = payload.get("invoice") if isinstance(payload.get("invoice"), dict) else {}
+            act = str(payload.get("action") or "").strip()
+            result = hmis_pi_execute_action(inv, act, requested_by=str(payload.get("requestedByChatId") or chat_id))
+            _hmis_post_callback({
+                "event": "pi_action_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **result,
+            })
+            return
+
+        if action == "pi_note_exec":
+            inv = payload.get("invoice") if isinstance(payload.get("invoice"), dict) else {}
+            note_text = str(payload.get("note") or "").strip()
+            result = hmis_pi_execute_note(inv, note_text, requested_by=str(payload.get("requestedByChatId") or chat_id))
+            _hmis_post_callback({
+                "event": "pi_action_result",
                 "sessionId": session_id,
                 "chatId": chat_id,
                 "statusMessageId": payload.get("statusMessageId"),

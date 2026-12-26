@@ -33,6 +33,40 @@ export interface HmisNurseDischargeCase {
   admissionDate?: string;
 }
 
+export interface HmisDoctorCallPatient {
+  episodeGuid: string;
+  bedGuid: string;
+  patientGuid: string;
+  floorGuid?: string;
+  floorName?: string;
+  floorStructureGuid: string;
+  mrn: string;
+  name: string;
+  nameEn?: string;
+  bed: string;
+  structure?: string;
+  admittingPhysician?: string;
+  admissionStatus?: string;
+  admissionDate?: string;
+}
+
+export interface HmisDoctorCallGroup {
+  groupGuid: string;
+  name: string;
+  code?: string;
+}
+
+export interface HmisDoctorCallRecentItem {
+  feedbackGuid: string;
+  ticketNo?: string;
+  status: string;
+  groupName?: string;
+  location?: string;
+  createdBy?: string;
+  date?: string;
+  content?: string;
+}
+
 export interface HmisPatientSummary {
   patientGuid: string;
   name: string;
@@ -72,7 +106,25 @@ export interface HmisCrawlerSession {
     | 'nd_list'
     | 'nd_case'
     | 'nd_confirm'
-    | 'awaiting_nd_search';
+    | 'awaiting_nd_search'
+    | 'dc_list'
+    | 'dc_group'
+    | 'dc_confirm'
+    | 'awaiting_dc_search'
+    | 'awaiting_dc_note'
+    | 'pp_home'
+    | 'pp_list'
+    | 'pp_patient'
+    | 'pp_confirm'
+    | 'awaiting_pp_search'
+    | 'awaiting_pp_note'
+    | 'awaiting_pp_consult'
+    | 'pi_home'
+    | 'pi_list'
+    | 'pi_invoice'
+    | 'pi_confirm'
+    | 'awaiting_pi_search'
+    | 'awaiting_pi_note';
   createdAt: string;
   updatedAt: string;
   query?: string;
@@ -91,6 +143,13 @@ export interface HmisCrawlerSession {
   nurseDischargeSearch?: string;
   selectedDischargeIdx?: number;
   pendingDischargeAction?: HmisNurseDischargeAction;
+  doctorCallPatients?: HmisDoctorCallPatient[];
+  doctorCallGroups?: HmisDoctorCallGroup[];
+  doctorCallSearch?: string;
+  selectedDoctorCallPatientIdx?: number;
+  selectedDoctorCallGroupIdx?: number;
+  doctorCallNote?: string;
+  portalData?: Record<string, any>;
 }
 
 export interface HmisCrawlerJob {
@@ -102,7 +161,23 @@ export interface HmisCrawlerJob {
     | 'fetch'
     | 'quick_fetch'
     | 'nurse_discharge_list'
-    | 'nurse_discharge_exec';
+    | 'nurse_discharge_exec'
+    | 'nurse_doctor_call_patients'
+    | 'nurse_doctor_call_exec'
+    | 'nurse_doctor_call_recent'
+    | 'pp_patients'
+    | 'pp_section'
+    | 'pp_discharge_options'
+    | 'pp_discharge_exec'
+    | 'pp_note_exec'
+    | 'pp_consult_options'
+    | 'pp_consult_exec'
+    | 'pi_pending'
+    | 'pi_search'
+    | 'pi_detail'
+    | 'pi_section'
+    | 'pi_action_exec'
+    | 'pi_note_exec';
   sessionId: string;
   chatId: string;
   createdAt: string;
@@ -574,7 +649,14 @@ export class HmisCrawlerStore {
           String(s.chatId) === target &&
           (s.step === 'awaiting_query' ||
             s.step === 'awaiting_date' ||
-            s.step === 'awaiting_nd_search')
+            s.step === 'awaiting_nd_search' ||
+            s.step === 'awaiting_dc_search' ||
+            s.step === 'awaiting_dc_note' ||
+            s.step === 'awaiting_pp_search' ||
+            s.step === 'awaiting_pp_note' ||
+            s.step === 'awaiting_pp_consult' ||
+            s.step === 'awaiting_pi_search' ||
+            s.step === 'awaiting_pi_note')
       )
       .sort((a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''));
     return matching[0] || null;
@@ -750,6 +832,149 @@ export function buildNurseDischargeConfirmView(
           { text: '⬅️ Back', callback_data: `cc:nd_p:${sid}:${idx}` },
         ],
         [{ text: '❌ Cancel', callback_data: `cc:nd_x:${sid}` }],
+      ],
+    },
+  };
+}
+
+export function buildDoctorCallPatientListView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const patients = session.doctorCallPatients || [];
+  const searchNote = session.doctorCallSearch
+    ? `\n• Filter: "${session.doctorCallSearch}"`
+    : '';
+  const lines = [
+    `📞 HMIS Nurse Portal — System Doctor Call (${patients.length} active)${searchNote}`,
+    patients.length > 0
+      ? 'Tap a patient below to start a Doctor Call:'
+      : 'No active inpatients match your search.',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  patients.slice(0, 12).forEach((p, idx) => {
+    const bed = (p.bed || 'Bed').slice(0, 12);
+    const nm = (p.name || p.nameEn || p.mrn || 'Patient').slice(0, 22);
+    rows.push([
+      {
+        text: `🛏 ${bed} — ${nm}`,
+        callback_data: `cc:dc_p:${sid}:${idx}`,
+      },
+    ]);
+  });
+  rows.push([
+    { text: '🔎 Search Room/MRN', callback_data: `cc:dc_s:${sid}` },
+    { text: '📋 Recent Calls', callback_data: `cc:dc_l:${sid}` },
+  ]);
+  rows.push([
+    { text: '🔄 Refresh', callback_data: `cc:dc_r:${sid}` },
+    { text: '❌ Close', callback_data: `cc:dc_x:${sid}` },
+  ]);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildDoctorCallGroupView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const p = session.doctorCallPatients?.[session.selectedDoctorCallPatientIdx ?? -1];
+  if (!p) {
+    return buildDoctorCallPatientListView(session);
+  }
+  const groups = session.doctorCallGroups || [];
+  const lines = [
+    `📞 Doctor Call — ${p.bed || 'Bed N/A'}`,
+    `• Patient: ${p.name || p.nameEn || 'Unknown'}`,
+    `• MRN: ${p.mrn || 'N/A'}`,
+    ...(p.admittingPhysician ? [`• Admitting Phys: ${p.admittingPhysician}`] : []),
+    ...(p.structure ? [`• Unit: ${p.structure}`] : []),
+    '',
+    'Select the Specialty / Doctor Call Group:',
+  ];
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  for (let i = 0; i < Math.min(groups.length, 16); i += 2) {
+    const pair: Array<{ text: string; callback_data: string }> = [
+      { text: groups[i].name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${i}` },
+    ];
+    if (i + 1 < groups.length) {
+      pair.push({ text: groups[i + 1].name.slice(0, 22), callback_data: `cc:dc_g:${sid}:${i + 1}` });
+    }
+    rows.push(pair);
+  }
+  rows.push([
+    { text: '⬅️ Back to Patients', callback_data: `cc:dc_b:${sid}` },
+    { text: '❌ Close', callback_data: `cc:dc_x:${sid}` },
+  ]);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildDoctorCallConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pIdx = session.selectedDoctorCallPatientIdx ?? -1;
+  const gIdx = session.selectedDoctorCallGroupIdx ?? -1;
+  const p = session.doctorCallPatients?.[pIdx];
+  const g = session.doctorCallGroups?.[gIdx];
+  if (!p || !g) {
+    return buildDoctorCallPatientListView(session);
+  }
+  const noteText = session.doctorCallNote ? session.doctorCallNote : '(None)';
+  const text = [
+    `⚠️ Confirm System Doctor Call`,
+    `• Patient: ${p.name || p.nameEn || 'Unknown'}`,
+    `• Bed: ${p.bed || 'N/A'} | MRN: ${p.mrn || 'N/A'}`,
+    ...(p.admittingPhysician ? [`• Admitting Phys: ${p.admittingPhysician}`] : []),
+    `• Specialty Group: ${g.name}`,
+    `• Note: ${noteText}`,
+    '',
+    'This creates a live HMIS Doctor Call ticket & notifies Dr.Call.His.',
+  ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '✅ Send Doctor Call', callback_data: `cc:dc_c:${sid}` },
+          { text: '📝 Add/Edit Note', callback_data: `cc:dc_n:${sid}` },
+        ],
+        [
+          { text: '⬅️ Change Specialty', callback_data: `cc:dc_p:${sid}:${pIdx}` },
+          { text: '❌ Cancel', callback_data: `cc:dc_x:${sid}` },
+        ],
+      ],
+    },
+  };
+}
+
+export function buildDoctorCallRecentView(
+  sessionId: string,
+  calls: HmisDoctorCallRecentItem[]
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const lines = [`📋 Recent HMIS Doctor Calls (${calls.length})`];
+  if (calls.length === 0) {
+    lines.push('No Doctor Calls found in the last 48 hours.');
+  } else {
+    calls.slice(0, 10).forEach((c, i) => {
+      const dt = (c.date || '').replace('T', ' ').split('.')[0];
+      const summaryLine = (c.content || '').replace(/\r\n|\r|\n/g, ' | ').slice(0, 95);
+      lines.push(`${i + 1}. [${c.status}] ${c.groupName || 'DoctorCall'} · ${dt}\n   ${summaryLine}`);
+    });
+  }
+  return {
+    text: lines.join('\n'),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: '⬅️ Back to Patients', callback_data: `cc:dc_b:${sessionId}` },
+          { text: '❌ Close', callback_data: `cc:dc_x:${sessionId}` },
+        ],
       ],
     },
   };
