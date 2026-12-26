@@ -561,6 +561,101 @@ class TestOrTransferAndRolloverDedup(unittest.TestCase):
         self.assertIn("mrn:275802->room:310", pruned)
         self.assertNotIn("to_or:mrn:275802->or:or - 5", pruned)
 
+    def test_fast_watcher_evicts_discharged_vip_and_blocks_midnight_replay(self):
+        import datetime
+        import tempfile
+        import pandas as pd
+
+        # 2026-12-25 11:40 Cairo (09:40 UTC), 11:44 Cairo (09:44 UTC), 2026-12-26 00:01 Cairo (22:01 UTC)
+        t_present = int(datetime.datetime(2026, 12, 25, 9, 40, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        t_discharged = int(datetime.datetime(2026, 12, 25, 9, 44, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        t_midnight = int(datetime.datetime(2026, 12, 25, 22, 1, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+
+        def make_df(rows):
+            return pd.DataFrame(
+                [["Bed#", "MRN", "Patient Name", "Treating Physician", "Contractor", "Admission Date"]] + rows,
+                columns=["Unnamed: 1", "Unnamed: 2", "Unnamed: 3", "Unnamed: 22", "Unnamed: 12", "Unnamed: 0"],
+            )
+
+        baseline_rows = [
+            ["Bed 324", "280520", "محمد عبدالوهاب محمد احمد", "Dr. A", "Cash", "24-12-2026 10:00"],
+            ["Bed 330", "280527", "سما احمد سمير السيد", "Dr. B", "Cash", "24-12-2026 12:00"],
+            ["Bed 301", "10001", "Patient One", "Dr. C", "Cash", "24-12-2026 08:00"],
+            ["Bed 302", "10002", "Patient Two", "Dr. C", "Cash", "24-12-2026 08:00"],
+            ["Bed 303", "10003", "Patient Three", "Dr. C", "Cash", "24-12-2026 08:00"],
+            ["Bed 304", "10004", "Patient Four", "Dr. C", "Cash", "24-12-2026 08:00"],
+            ["Bed 305", "10005", "Patient Five", "Dr. C", "Cash", "24-12-2026 08:00"],
+        ]
+        after_discharge_rows = baseline_rows[2:]  # Both VIPs discharged; 5/7 >= 60% healthy snapshot
+
+        vip_dispatches = []
+
+        def fake_vip_dispatch(discharges=None, admissions=None):
+            vip_dispatches.append({"discharges": list(discharges or []), "admissions": list(admissions or [])})
+            return True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_path = os.path.join(tmpdir, "watcher_midnight_state.json")
+            old_or = dict(bridge._in_memory_or_sightings)
+            old_inp = dict(bridge._in_memory_inpatient_rooms)
+            old_sent = dict(bridge._in_memory_or_watcher_sent_at)
+            old_vip = bridge._in_memory_vip_cases_text
+            old_loaded = bridge._or_watcher_state_loaded
+            try:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._in_memory_vip_cases_text = "محمد عبدالوهاب محمد احمد\nسما احمد سمير السيد\n"
+                bridge._or_watcher_state_loaded = False
+
+                # Tick 1 (11:40): Both VIPs present -> baseline seeded, 0 dispatches
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(baseline_rows),
+                    dispatch_fn=lambda transfers: True,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t_present,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatches), 0)
+
+                # Tick 2 (11:44): Both VIPs disappear -> 1 dispatch with dischargeDate='2026-12-25', evicted from baseline
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(after_discharge_rows),
+                    dispatch_fn=lambda transfers: True,
+                    fetch_hmis_pending_fn=lambda: [],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t_discharged,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatches), 1)
+                self.assertEqual({d["mrn"] for d in vip_dispatches[0]["discharges"]}, {"280520", "280527"})
+                self.assertTrue(all(d.get("dischargeDate") == "2026-12-25" for d in vip_dispatches[0]["discharges"]))
+                self.assertNotIn("mrn:280520", bridge._in_memory_inpatient_rooms)
+                self.assertNotIn("mrn:280527", bridge._in_memory_inpatient_rooms)
+
+                # Tick 3 (00:01 AM next day): Even if HMIS still lists one as FinancialDischarge across midnight -> 0 duplicates!
+                bridge.run_fast_or_transfer_watcher(
+                    fetch_df_fn=lambda: make_df(after_discharge_rows),
+                    dispatch_fn=lambda transfers: True,
+                    fetch_hmis_pending_fn=lambda: [
+                        {"mrn": "280520", "name": "محمد عبدالوهاب محمد احمد", "room": "Bed 324", "admission_date": "24-12-2026"},
+                    ],
+                    dispatch_vip_fn=fake_vip_dispatch,
+                    now_ms=t_midnight,
+                    state_file=state_path,
+                )
+                self.assertEqual(len(vip_dispatches), 1)
+            finally:
+                bridge._in_memory_or_sightings.clear()
+                bridge._in_memory_or_sightings.update(old_or)
+                bridge._in_memory_inpatient_rooms.clear()
+                bridge._in_memory_inpatient_rooms.update(old_inp)
+                bridge._in_memory_or_watcher_sent_at.clear()
+                bridge._in_memory_or_watcher_sent_at.update(old_sent)
+                bridge._in_memory_vip_cases_text = old_vip
+                bridge._or_watcher_state_loaded = old_loaded
+
     def test_all_three_bridge_copies_are_in_sync(self):
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         main_script = os.path.join(root, "sync_powerbi_relational.py")

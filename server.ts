@@ -152,6 +152,7 @@ import {
   buildVipDischargeKey,
   buildVipEventDedupKey,
   extractIsoDatePart,
+  hasRecentUninterruptedDischarge,
   verifyVipSyncEventRequest,
   getVipDischargeTargetGroups,
   shouldNodeRunBackgroundVipAutomation,
@@ -11263,8 +11264,24 @@ async function reconcileAndNotifyVipEvents(params: {
     if (!p || !p.name) return false;
     if (!includeManual && p.dischargeType === 'manual' && p.source !== 'hmis_pending_discharge') return false;
     if (!isPatientVip(p.name)) return false;
-    const k = buildVipEventDedupKey(p, extractIsoDatePart(p.dischargeDate) || cairoToday);
-    return Boolean(k && !discNotifiedSet.has(k));
+    const discDate = extractIsoDatePart(p.dischargeDate) || cairoToday;
+    const k = buildVipEventDedupKey(p, discDate);
+    if (!k || discNotifiedSet.has(k)) return false;
+    const baseKey = buildVipDischargeKey(p);
+    if (
+      baseKey &&
+      hasRecentUninterruptedDischarge({
+        baseKey,
+        discDate,
+        admissionDate: p.admissionDate,
+        notifiedKeys: vipDischargeNotified,
+        notifiedAtMap: vipDischargeNotifiedAt,
+        admissionNotifiedAtMap: vipAdmissionNotifiedAt,
+      })
+    ) {
+      return false;
+    }
+    return true;
   });
 
   const candidateAdmissions = admissions.filter((p) => {
@@ -11289,6 +11306,8 @@ async function reconcileAndNotifyVipEvents(params: {
       discharges: candidateDischarges,
       isVipFn: isPatientVip,
       notifiedKeys: vipDischargeNotified,
+      notifiedAtMap: vipDischargeNotifiedAt,
+      admissionNotifiedAtMap: vipAdmissionNotifiedAt,
       paused: vipDischargeAutomationPaused,
       includeManualDischarges: includeManual,
       cairoToday,
@@ -20292,9 +20311,12 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           discharges,
           isVipFn: isPatientVip,
           notifiedKeys: prevDiscNotified,
+          notifiedAtMap: prevDiscMap,
+          admissionNotifiedAtMap: prevAdmMap,
           paused,
           includeManualDischarges: true,
           cairoToday,
+          nowMs,
           claimKeyFn: discHooks.claimKeyFn,
           releaseKeyFn: discHooks.releaseKeyFn,
         })

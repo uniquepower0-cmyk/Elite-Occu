@@ -484,4 +484,79 @@ describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient 
     expect(discDay4.sentCount).toBe(1);
     expect(discDay4.notifiedKeys).toEqual(['mrn:280547@2026-12-25', 'mrn:280547@2026-12-28']);
   });
+
+  it('blocks cross-midnight replay at 00:01 AM and legacy bare-key migration duplicates while still allowing genuine readmissions within 24h', async () => {
+    const sendFn = vi.fn().mockResolvedValue(undefined);
+    const isVipFn = () => true;
+
+    const dec25At1144 = Date.UTC(2026, 11, 25, 9, 44, 0); // 2026-12-25 11:44 Cairo
+    const dec25At1526 = Date.UTC(2026, 11, 25, 13, 26, 0); // 2026-12-25 15:26 Cairo
+    const dec26At0001 = Date.UTC(2026, 11, 25, 22, 1, 0); // 2026-12-26 00:01 Cairo
+    const dec26At0200 = Date.UTC(2026, 11, 26, 0, 0, 0); // 2026-12-26 02:00 Cairo
+    const dec26At0600 = Date.UTC(2026, 11, 26, 4, 0, 0); // 2026-12-26 06:00 Cairo
+
+    // 1. Legacy bare key `mrn:280520` notified at 11:44 must suppress `mrn:280520@2026-12-25` at 15:26
+    const sameDayMigration = await notifyPowerBiVipDischarges({
+      discharges: [
+        { name: 'محمد عبدالوهاب محمد احمد', room: 'Bed 324', mrn: '280520', contractor: 'Cash', dischargeType: 'auto' },
+      ],
+      isVipFn,
+      notifiedKeys: ['mrn:280520'],
+      notifiedAtMap: { 'mrn:280520': dec25At1144 },
+      paused: false,
+      cairoToday: '2026-12-25',
+      nowMs: dec25At1526,
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(sameDayMigration.sentCount).toBe(0);
+    expect(sendFn).not.toHaveBeenCalled();
+
+    // 2. Cross-midnight replay at 2026-12-26 00:01 without dischargeDate must be suppressed
+    const midnightReplay = await notifyPowerBiVipDischarges({
+      discharges: [
+        { name: 'محمد عبدالوهاب محمد احمد', room: 'Bed 324', mrn: '280520', contractor: 'Cash', dischargeType: 'auto' },
+        { name: 'سما احمد سمير السيد', room: 'Bed 330', mrn: '280527', contractor: 'Cash', dischargeType: 'auto' },
+      ],
+      isVipFn,
+      notifiedKeys: ['mrn:280520@2026-12-25', 'mrn:280527@2026-12-25'],
+      notifiedAtMap: {
+        'mrn:280520@2026-12-25': dec25At1144,
+        'mrn:280527@2026-12-25': dec25At1144 + 87 * 60_000,
+      },
+      paused: false,
+      cairoToday: '2026-12-26',
+      nowMs: dec26At0001,
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(midnightReplay.sentCount).toBe(0);
+    expect(sendFn).not.toHaveBeenCalled();
+
+    // 3. Genuine readmission on 2026-12-26 (within 24h) followed by discharge MUST still alert
+    const genuineReadmissionDischarge = await notifyPowerBiVipDischarges({
+      discharges: [
+        {
+          name: 'محمد عبدالوهاب محمد احمد',
+          room: 'Bed 324',
+          mrn: '280520',
+          contractor: 'Cash',
+          dischargeType: 'auto',
+          dischargeDate: '2026-12-26',
+          admissionDate: '2026-12-26',
+        },
+      ],
+      isVipFn,
+      notifiedKeys: ['mrn:280520@2026-12-25'],
+      notifiedAtMap: { 'mrn:280520@2026-12-25': dec25At1144 },
+      admissionNotifiedAtMap: { 'mrn:280520@2026-12-26': dec26At0200 },
+      paused: false,
+      cairoToday: '2026-12-26',
+      nowMs: dec26At0600,
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(genuineReadmissionDischarge.sentCount).toBe(1);
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
 });

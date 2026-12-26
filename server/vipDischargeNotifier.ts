@@ -12,6 +12,7 @@ export interface VipDischargeCandidate {
   dischargeType?: string | null;
   source?: string | null;
   dischargeDate?: string | null;
+  admissionDate?: string | null;
   date?: string | null;
 }
 
@@ -30,12 +31,16 @@ export interface NotifyVipDischargesParams {
   discharges: VipDischargeCandidate[];
   isVipFn: (name: string) => boolean;
   notifiedKeys: string[];
+  notifiedAtMap?: Record<string, number>;
+  admissionNotifiedAtMap?: Record<string, number>;
   paused: boolean;
   includeManualDischarges?: boolean;
   dryRun?: boolean;
   targetGroups?: string[];
   cairoTime?: string;
   cairoToday?: string;
+  nowMs?: number;
+  recentDischargeCooldownMs?: number;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
   claimKeyFn?: (key: string) => Promise<boolean>;
   releaseKeyFn?: (key: string) => Promise<void>;
@@ -261,6 +266,101 @@ export function formatVipAdmissionMessage(params: {
 }
 
 export const ROLLING_VIP_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (prevents 24h re-alerts for multi-day VIP stays)
+export const RECENT_VIP_DISCHARGE_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours (blocks cross-midnight replays unless a newer admission occurred)
+
+function formatCairoIsoDateFromMs(tsMs: number): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Cairo' }).format(new Date(tsMs));
+}
+
+/**
+ * Returns true if the patient (`baseKey`) already has a recent discharge notification
+ * (either on the same Cairo date — including legacy bare keys — or within `cooldownMs`,
+ * default 24h) with NO newer admission in between.
+ *
+ * Prevents cross-midnight duplicate discharge alerts when a discharge item lacks
+ * `dischargeDate` (or stays in HMIS Pending Financial Discharge across 00:00 Cairo),
+ * while still allowing genuine readmissions on later dates or after a newer admission.
+ */
+export function hasRecentUninterruptedDischarge(params: {
+  baseKey: string;
+  discDate?: string;
+  admissionDate?: string | null;
+  notifiedKeys?: string[];
+  notifiedAtMap?: Record<string, number>;
+  admissionNotifiedAtMap?: Record<string, number>;
+  nowMs?: number;
+  cooldownMs?: number;
+}): boolean {
+  const baseKey = String(params.baseKey || '').trim();
+  if (!baseKey) return false;
+
+  const nowMs = params.nowMs ?? Date.now();
+  const cooldownMs = params.cooldownMs ?? RECENT_VIP_DISCHARGE_COOLDOWN_MS;
+  const discDate = extractIsoDatePart(params.discDate);
+  const admIsoDate = extractIsoDatePart(params.admissionDate);
+
+  let latestDiscTs = -Infinity;
+  let latestDiscDate = '';
+
+  const considerEntry = (k: string, ts?: number) => {
+    if (k !== baseKey && !k.startsWith(`${baseKey}@`)) return;
+    const keyDate = k.includes('@') ? extractIsoDatePart(k.slice(k.indexOf('@') + 1)) : '';
+    const tsNum = typeof ts === 'number' && Number.isFinite(ts) ? ts : NaN;
+    const effectiveDate = keyDate || (Number.isFinite(tsNum) ? formatCairoIsoDateFromMs(tsNum) : '');
+    if (Number.isFinite(tsNum) && tsNum > latestDiscTs) {
+      latestDiscTs = tsNum;
+      if (effectiveDate) latestDiscDate = effectiveDate;
+    } else if (!Number.isFinite(tsNum) && effectiveDate && (!latestDiscDate || effectiveDate > latestDiscDate)) {
+      latestDiscDate = effectiveDate;
+    }
+  };
+
+  if (params.notifiedAtMap && typeof params.notifiedAtMap === 'object') {
+    for (const [k, v] of Object.entries(params.notifiedAtMap)) {
+      considerEntry(k, Number(v));
+    }
+  }
+  for (const k of params.notifiedKeys || []) {
+    if (!params.notifiedAtMap || !(k in params.notifiedAtMap)) {
+      considerEntry(k, undefined);
+    }
+  }
+
+  if (!Number.isFinite(latestDiscTs) && !latestDiscDate) return false;
+
+  let hasNewerAdmission = false;
+  if (admIsoDate && latestDiscDate && admIsoDate > latestDiscDate) {
+    hasNewerAdmission = true;
+  }
+  if (
+    !hasNewerAdmission &&
+    params.admissionNotifiedAtMap &&
+    typeof params.admissionNotifiedAtMap === 'object' &&
+    Number.isFinite(latestDiscTs)
+  ) {
+    for (const [k, v] of Object.entries(params.admissionNotifiedAtMap)) {
+      if (k !== baseKey && !k.startsWith(`${baseKey}@`)) continue;
+      const admTs = Number(v);
+      if (Number.isFinite(admTs) && admTs > latestDiscTs) {
+        hasNewerAdmission = true;
+        break;
+      }
+    }
+  }
+  if (hasNewerAdmission) return false;
+
+  // 1. Same-day guard (also covers legacy bare keys migrated to `@YYYY-MM-DD`)
+  if (discDate && latestDiscDate && latestDiscDate === discDate) {
+    return true;
+  }
+
+  // 2. Cross-midnight 24h cooldown guard
+  if (Number.isFinite(latestDiscTs) && cooldownMs > 0 && nowMs - latestDiscTs < cooldownMs) {
+    return true;
+  }
+
+  return false;
+}
 
 /**
  * Returns true for non-inpatient / excluded beds that must never trigger VIP Admission or Discharge alerts
@@ -602,10 +702,33 @@ export async function notifyPowerBiVipDischarges(
       const discDate = extractIsoDatePart(p.dischargeDate) || extractIsoDatePart(params.cairoToday);
       return buildVipEventDedupKey(p, discDate);
     },
-    shouldSkipItem: (p) =>
-      !params.includeManualDischarges &&
-      p.dischargeType === 'manual' &&
-      p.source !== 'hmis_pending_discharge',
+    shouldSkipItem: (p) => {
+      if (
+        !params.includeManualDischarges &&
+        p.dischargeType === 'manual' &&
+        p.source !== 'hmis_pending_discharge'
+      ) {
+        return true;
+      }
+      const baseKey = buildVipDischargeKey(p);
+      const discDate = extractIsoDatePart(p.dischargeDate) || extractIsoDatePart(params.cairoToday);
+      if (
+        baseKey &&
+        hasRecentUninterruptedDischarge({
+          baseKey,
+          discDate,
+          admissionDate: p.admissionDate,
+          notifiedKeys: params.notifiedKeys,
+          notifiedAtMap: params.notifiedAtMap,
+          admissionNotifiedAtMap: params.admissionNotifiedAtMap,
+          nowMs: params.nowMs,
+          cooldownMs: params.recentDischargeCooldownMs,
+        })
+      ) {
+        return true;
+      }
+      return false;
+    },
     formatMessage: (p) =>
       formatVipDischargeMessage({
         patientName: String(p.name || '').trim(),

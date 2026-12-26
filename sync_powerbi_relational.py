@@ -677,6 +677,61 @@ def _build_local_vip_dedup_key(kind: str, mrn: str, name: str, date_str: str = "
     return f"vip_{kind}:{ident}{suffix}"
 
 
+def _has_recent_local_vip_discharge(
+    sent_map: dict[str, int],
+    mrn: str,
+    name: str,
+    now_ms: int,
+    admission_date: str = "",
+    cooldown_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> bool:
+    """Returns True if this VIP patient already has a discharge recorded within `cooldown_ms`
+    (default 24h) with no newer admission since that discharge — blocking cross-midnight replays."""
+    base_disc = _build_local_vip_dedup_key("disc", mrn, name)
+    if not base_disc:
+        return False
+    ident = base_disc[len("vip_disc:"):]
+    recent_key = f"vip_disc_recent:{ident}"
+    base_adm = f"vip_adm:{ident}"
+
+    latest_disc_ts: Optional[int] = None
+    latest_disc_date = ""
+    for k, v in (sent_map or {}).items():
+        if k == base_disc or k.startswith(f"{base_disc}@") or k == recent_key:
+            try:
+                ts = int(float(v))
+            except (TypeError, ValueError):
+                continue
+            if latest_disc_ts is None or ts > latest_disc_ts:
+                latest_disc_ts = ts
+                if "@" in k:
+                    latest_disc_date = _extract_iso_date_part(k.split("@", 1)[1])
+                else:
+                    latest_disc_date = datetime.datetime.fromtimestamp(
+                        ts / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+                    ).strftime("%Y-%m-%d")
+
+    if latest_disc_ts is None:
+        return False
+    if now_ms - latest_disc_ts >= cooldown_ms:
+        return False
+
+    adm_iso = _extract_iso_date_part(admission_date)
+    if adm_iso and latest_disc_date and adm_iso > latest_disc_date:
+        return False
+
+    for k, v in (sent_map or {}).items():
+        if k == base_adm or k.startswith(f"{base_adm}@"):
+            try:
+                adm_ts = int(float(v))
+            except (TypeError, ValueError):
+                continue
+            if adm_ts > latest_disc_ts:
+                return False
+
+    return True
+
+
 def detect_fast_vip_admissions_and_discharges(
     records: list[Any],
     prev_inpatient_rooms: Any,
@@ -817,6 +872,8 @@ def detect_fast_vip_admissions_and_discharges(
                             "mrn": str(pv.get("mrn") or "").strip(),
                             "contractor": str(pv.get("contractor") or "").strip(),
                             "dischargeType": "auto",
+                            "dischargeDate": today_cairo,
+                            "admissionDate": str(pv.get("admissionDate") or "").strip(),
                             "source": "powerbi_fast_watcher",
                         })
 
@@ -832,8 +889,9 @@ def detect_fast_vip_admissions_and_discharges(
             continue
         h_room = clean_room_str(str(hc.get("room") or ""))
         h_contractor = str(hc.get("contractor") or "").strip()
+        h_adm_date = str(hc.get("admission_date") or "").strip()
 
-        # Enrich room / contractor from current records or prev_map when available
+        # Enrich room / contractor / admissionDate from current records or prev_map when available
         h_key = f"mrn:{h_mrn}" if h_mrn else f"name:{normalize_arabic_name(h_name)}"
         matched_rec = curr_inpatients.get(h_key)
         if matched_rec is not None:
@@ -841,12 +899,16 @@ def detect_fast_vip_admissions_and_discharges(
                 h_room = clean_room_str(getattr(matched_rec, "bed", "") or "")
             if not h_contractor:
                 h_contractor = str(getattr(matched_rec, "contractor", "") or "").strip()
+            if not h_adm_date:
+                h_adm_date = str(getattr(matched_rec, "admission_date", "") or "").strip()
         elif h_key in prev_map:
             pv = prev_map[h_key]
             if not h_room:
                 h_room = clean_room_str(str(pv.get("room") or ""))
             if not h_contractor:
                 h_contractor = str(pv.get("contractor") or "").strip()
+            if not h_adm_date:
+                h_adm_date = str(pv.get("admissionDate") or "").strip()
 
         if h_room and (
             is_companion_bed(h_room)
@@ -864,6 +926,8 @@ def detect_fast_vip_admissions_and_discharges(
                 "mrn": h_mrn,
                 "contractor": h_contractor,
                 "dischargeType": "auto",
+                "dischargeDate": today_cairo,
+                "admissionDate": h_adm_date,
                 "source": "hmis_pending_discharge",
             })
 
@@ -1242,17 +1306,20 @@ def detect_room_to_or_transfers(
             "seenAt": cur_ms,
             "physician": str(getattr(rec, "physician", "") or "").strip(),
             "contractor": str(getattr(rec, "contractor", "") or "").strip(),
+            "admissionDate": str(getattr(rec, "admission_date", "") or "").strip(),
         }
 
     return transfers, inpatient_map
 
 
 def _prune_watcher_sent_map(raw_map: Any, now_ms: int) -> dict[str, int]:
-    """Prunes local watcher dedup map using 7-day TTL for VIP stay alerts and 6-hour TTL for OR transfers."""
+    """Prunes local watcher dedup map using 7-day TTL for VIP stay alerts, 24-hour TTL for
+    cross-midnight discharge cooldowns, and 6-hour TTL for OR transfers."""
     result: dict[str, int] = {}
     if not isinstance(raw_map, dict):
         return result
     vip_cutoff = now_ms - ROLLING_VIP_DEDUP_TTL_MS
+    recent_disc_cutoff = now_ms - ROLLING_DEDUP_TTL_MS
     or_cutoff = now_ms - OR_TRANSFER_DEDUP_TTL_MS
     for k, v in raw_map.items():
         key = str(k or "").strip()
@@ -1262,7 +1329,12 @@ def _prune_watcher_sent_map(raw_map: Any, now_ms: int) -> dict[str, int]:
             ts = int(float(v))
         except (TypeError, ValueError):
             continue
-        cutoff = vip_cutoff if key.startswith(("vip_adm:", "vip_disc:")) else or_cutoff
+        if key.startswith("vip_disc_recent:"):
+            cutoff = recent_disc_cutoff
+        elif key.startswith(("vip_adm:", "vip_disc:")):
+            cutoff = vip_cutoff
+        else:
+            cutoff = or_cutoff
         if ts >= cutoff:
             result[key] = ts
     return result
@@ -1497,6 +1569,17 @@ def run_fast_or_transfer_watcher(
                 now_ms=cur_ms,
             )
 
+        # Evict confirmed Power BI drop discharges from updated_inpatient so discharged VIPs
+        # do not remain in _in_memory_inpatient_rooms for 24h and re-trigger across midnight.
+        for d in vip_discharges:
+            if d.get("source") == "powerbi_fast_watcher":
+                dm = clean_mrn_str(str(d.get("mrn") or ""))
+                if dm.startswith("UNKNOWN-"):
+                    dm = ""
+                evict_key = f"mrn:{dm}" if dm else f"name:{normalize_arabic_name(str(d.get('name') or ''))}"
+                if evict_key and evict_key != "name:":
+                    updated_inpatient.pop(evict_key, None)
+
         _in_memory_or_sightings.clear()
         _in_memory_or_sightings.update(updated_sightings)
         _in_memory_inpatient_rooms.clear()
@@ -1536,6 +1619,13 @@ def run_fast_or_transfer_watcher(
             d for d in vip_discharges
             if _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
             and _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher)) not in _in_memory_or_watcher_sent_at
+            and not _has_recent_local_vip_discharge(
+                _in_memory_or_watcher_sent_at,
+                str(d.get("mrn") or ""),
+                str(d.get("name") or ""),
+                cur_ms,
+                str(d.get("admissionDate") or ""),
+            )
         ]
 
         if fresh_vip_adm or fresh_vip_disc:
@@ -1554,6 +1644,9 @@ def run_fast_or_transfer_watcher(
                     dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
                     if dk:
                         _in_memory_or_watcher_sent_at[dk] = cur_ms
+                    base_d = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+                    if base_d:
+                        _in_memory_or_watcher_sent_at[f"vip_disc_recent:{base_d[len('vip_disc:'):]}"] = cur_ms
 
         save_local_or_watcher_state(state_file=state_file)
         return fresh
@@ -4754,6 +4847,9 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                             dk = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or cairo_date_str))
                             if dk:
                                 _in_memory_or_watcher_sent_at[dk] = now_ms_vip
+                            base_d = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
+                            if base_d:
+                                _in_memory_or_watcher_sent_at[f"vip_disc_recent:{base_d[len('vip_disc:'):]}"] = now_ms_vip
                         save_local_or_watcher_state()
                 if (
                     OR_TRANSFER_WHATSAPP_ENABLED
