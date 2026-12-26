@@ -69,6 +69,15 @@ export function buildPhysicianPatientListView(
   return { text: lines.join('\n'), replyMarkup: { inline_keyboard: rows } };
 }
 
+export function getPhysicianAllowedDischargeButton(
+  admissionStatus?: string
+): 'insert' | 'cancel' | 'cancel_financial' {
+  const st = String(admissionStatus || '').trim().toLowerCase();
+  if (st === 'financialdischarge') return 'cancel_financial';
+  if (st === 'medicaldischarge') return 'cancel';
+  return 'insert';
+}
+
 export function buildPhysicianPatientHubView(
   session: HmisCrawlerSession
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
@@ -78,6 +87,14 @@ export function buildPhysicianPatientHubView(
   if (!p) {
     return buildPhysicianPatientListView(session);
   }
+  const dischargeBtnKind = getPhysicianAllowedDischargeButton(p.admissionStatus);
+  const dischargeRow: Array<{ text: string; callback_data: string }> =
+    dischargeBtnKind === 'cancel_financial'
+      ? [{ text: '↩️ Cancel Financial Discharge', callback_data: `cc:pp_df:${sid}` }]
+      : dischargeBtnKind === 'cancel'
+      ? [{ text: '↩️ Cancel Medical Discharge', callback_data: `cc:pp_dc:${sid}` }]
+      : [{ text: '🏥 Medical Discharge', callback_data: `cc:pp_do:${sid}` }];
+
   const lines = [
     `🩺 Physician Portal — ${p.name || 'Patient'}`,
     `• MRN: ${p.mrn || 'N/A'}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
@@ -107,10 +124,7 @@ export function buildPhysicianPatientHubView(
       { text: '✍️ Add Progress Note', callback_data: `cc:pp_note:${sid}` },
       { text: '📨 Consultation', callback_data: `cc:pp_cons:${sid}` },
     ],
-    [
-      { text: '🏥 Medical Discharge', callback_data: `cc:pp_do:${sid}` },
-      { text: '↩️ Cancel Discharge', callback_data: `cc:pp_dc:${sid}` },
-    ],
+    dischargeRow,
     [
       { text: '⬅️ Patients', callback_data: `cc:pp_b:${sid}` },
       { text: '❌ Close', callback_data: `cc:pp_x:${sid}` },
@@ -175,10 +189,22 @@ export function buildPhysicianDischargeConfirmView(
   const pp = getPpData(session);
   const p: PhysicianPortalPatient | undefined = pp.selectedPatient;
   if (!p) return buildPhysicianPatientListView(session);
-  const mode = pp.dischargeMode === 'cancel' ? 'cancel' : 'insert';
+  const mode =
+    pp.dischargeMode === 'cancel_financial'
+      ? 'cancel_financial'
+      : pp.dischargeMode === 'cancel'
+      ? 'cancel'
+      : 'insert';
   const reasonName = pp.selectedDischargeReason?.name || 'Routine';
   const text =
-    mode === 'cancel'
+    mode === 'cancel_financial'
+      ? [
+          `⚠️ Confirm Cancel Financial Discharge`,
+          `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,
+          '',
+          'This cancels the Financial Discharge order in HMIS.',
+        ].join('\n')
+      : mode === 'cancel'
       ? [
           `⚠️ Confirm Cancel Medical Discharge Order`,
           `• Patient: ${p.name} | MRN: ${p.mrn}${p.bed ? ` | Bed: ${p.bed}` : ''}`,

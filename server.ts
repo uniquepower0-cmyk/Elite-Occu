@@ -47,6 +47,7 @@ import {
   buildPhysicianPatientHubView,
   buildPhysicianPatientListView,
   buildPhysicianSectionView,
+  getPhysicianAllowedDischargeButton,
   type PhysicianSectionKey,
 } from './server/services/hmisPhysicianPortalService.js';
 import {
@@ -22276,6 +22277,10 @@ const telegramBotHandlers: TelegramBotHandlers = {
         return { replyText: `⏳ Saving Progress Note for ${pat.name}...`, callbackToast: 'Saving...', editMessageId: msgId };
       }
       if (op === 'pp_do') {
+        const pat = pp.selectedPatient;
+        if (!pat || getPhysicianAllowedDischargeButton(pat.admissionStatus) !== 'insert') {
+          return { replyText: 'Medical Discharge is only available when the patient is not medically discharged.', callbackToast: 'Not allowed' };
+        }
         await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });
         await store.enqueueJob({
           action: 'pp_discharge_options',
@@ -22297,14 +22302,30 @@ const telegramBotHandlers: TelegramBotHandlers = {
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm', editMessageId: msgId };
       }
       if (op === 'pp_dc') {
+        const pat = pp.selectedPatient;
+        if (!pat || getPhysicianAllowedDischargeButton(pat.admissionStatus) !== 'cancel') {
+          return { replyText: 'Cancel Medical Discharge is only available when the patient is medically discharged.', callbackToast: 'Not allowed' };
+        }
         const next = await store.saveSession({ ...session, step: 'pp_confirm', portalData: { ...pp, dischargeMode: 'cancel' } });
+        const view = buildPhysicianDischargeConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm cancel', editMessageId: msgId };
+      }
+      if (op === 'pp_df') {
+        const pat = pp.selectedPatient;
+        if (!pat || getPhysicianAllowedDischargeButton(pat.admissionStatus) !== 'cancel_financial') {
+          return { replyText: 'Cancel Financial Discharge is only available when the patient is medically and financially discharged.', callbackToast: 'Not allowed' };
+        }
+        const next = await store.saveSession({ ...session, step: 'pp_confirm', portalData: { ...pp, dischargeMode: 'cancel_financial' } });
         const view = buildPhysicianDischargeConfirmView(next);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm cancel', editMessageId: msgId };
       }
       if (op === 'pp_doc') {
         const pat = pp.selectedPatient;
         if (!pat) return { replyText: 'Select a patient first.', callbackToast: 'No patient' };
-        const mode = arg === 'cancel' ? 'cancel' : 'insert';
+        const mode = arg === 'cancel_financial' ? 'cancel_financial' : arg === 'cancel' ? 'cancel' : 'insert';
+        if (getPhysicianAllowedDischargeButton(pat.admissionStatus) !== mode) {
+          return { replyText: 'This discharge action is not valid for the patient\'s current HMIS status.', callbackToast: 'Invalid state' };
+        }
         await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
         await store.enqueueJob({
           action: 'pp_discharge_exec',
@@ -22318,7 +22339,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
             statusMessageId: msgId ?? session.statusMessageId ?? null,
           },
         });
-        return { replyText: `⏳ Submitting Medical Discharge (${mode}) for ${pat.name}...`, callbackToast: 'Executing...', editMessageId: msgId };
+        return { replyText: `⏳ Submitting Discharge Action (${mode}) for ${pat.name}...`, callbackToast: 'Executing...', editMessageId: msgId };
       }
       if (op === 'pp_cons') {
         await store.saveSession({ ...session, statusMessageId: msgId ?? session.statusMessageId });

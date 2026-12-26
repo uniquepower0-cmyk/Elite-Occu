@@ -329,6 +329,34 @@ describe('hmisCrawlerService helpers', () => {
     expect(buildInvoiceHubView(piSession).text).toContain('Bed: 401 (Floor 4)');
     expect(buildInvoiceListView(piSession).text).toContain('Open Invoices');
 
+    // Verify strict conditional Physician Portal discharge button rules
+    const hubActive = buildPhysicianPatientHubView({
+      ...ppSession,
+      portalData: { ...ppSession.portalData, selectedPatient: { ...ppSession.portalData!.selectedPatient, admissionStatus: 'StartEpisode' } },
+    });
+    const activeCbs = hubActive.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(activeCbs).toContain('cc:pp_do:pp_12345678');
+    expect(activeCbs).not.toContain('cc:pp_dc:pp_12345678');
+    expect(activeCbs).not.toContain('cc:pp_df:pp_12345678');
+
+    const hubMed = buildPhysicianPatientHubView({
+      ...ppSession,
+      portalData: { ...ppSession.portalData, selectedPatient: { ...ppSession.portalData!.selectedPatient, admissionStatus: 'MedicalDischarge' } },
+    });
+    const medCbs = hubMed.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(medCbs).toContain('cc:pp_dc:pp_12345678');
+    expect(medCbs).not.toContain('cc:pp_do:pp_12345678');
+    expect(medCbs).not.toContain('cc:pp_df:pp_12345678');
+
+    const hubFin = buildPhysicianPatientHubView({
+      ...ppSession,
+      portalData: { ...ppSession.portalData, selectedPatient: { ...ppSession.portalData!.selectedPatient, admissionStatus: 'FinancialDischarge' } },
+    });
+    const finCbs = hubFin.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(finCbs).toContain('cc:pp_df:pp_12345678');
+    expect(finCbs).not.toContain('cc:pp_do:pp_12345678');
+    expect(finCbs).not.toContain('cc:pp_dc:pp_12345678');
+
     for (const view of allViews) {
       expect(view.text.length).toBeGreaterThan(10);
       for (const b of view.replyMarkup.inline_keyboard.flat()) {
