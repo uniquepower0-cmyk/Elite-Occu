@@ -10360,6 +10360,10 @@ def _hmis_send_telegram_document_direct(
                 return True, ""
             return False, str(body.get("description") or "telegram_error")[:120]
         return False, f"HTTP {res.status_code}: {str(getattr(res, 'text', ''))[:120]}"
+    except requests.exceptions.ReadTimeout as exc:
+        # Telegram already accepted the upload; avoid falling back to Vercel callback and sending a duplicate
+        log(f"[HMIS Direct TG] sendDocument read timeout (assuming delivered, skipping fallback): {exc}", level="warning")
+        return True, "read_timeout_assumed_sent"
     except Exception as exc:
         return False, str(exc)[:120]
 
@@ -10401,6 +10405,10 @@ def _hmis_edit_or_send_telegram_text_direct(
         if 200 <= getattr(send_res, "status_code", 0) < 300:
             return True, ""
         return False, f"HTTP {send_res.status_code}: {str(getattr(send_res, 'text', ''))[:120]}"
+    except requests.exceptions.ReadTimeout as exc:
+        # Telegram already received the text request; avoid falling back to Vercel callback and sending a duplicate
+        log(f"[HMIS Direct TG] edit/sendMessage read timeout (assuming delivered, skipping fallback): {exc}", level="warning")
+        return True, "read_timeout_assumed_sent"
     except Exception as exc:
         return False, str(exc)[:120]
 
@@ -12855,14 +12863,16 @@ def _hmis_poll_queue_once() -> None:
         if res.status_code != 200 or not res.json():
             return
         row0 = res.json()[0]
-        if row0.get("updated_at"):
-            _hmis_last_queue_updated_at = str(row0.get("updated_at"))
+        remote_updated_at = str(row0.get("updated_at") or "")
+        if remote_updated_at:
+            _hmis_last_queue_updated_at = remote_updated_at
         data_obj = row0.get("data") or {}
         jobs = data_obj.get("jobs") if isinstance(data_obj, dict) else []
         if not isinstance(jobs, list) or not jobs:
             return
 
         pending: list[dict[str, Any]] = []
+        expired_ids: set[str] = set()
         for j in jobs:
             if not isinstance(j, dict) or not j.get("jobId"):
                 continue
@@ -12870,26 +12880,54 @@ def _hmis_poll_queue_once() -> None:
             if jid in _hmis_processed_job_ids:
                 continue
             if _hmis_is_job_expired(j):
-                _hmis_processed_job_ids.add(jid)
+                expired_ids.add(jid)
                 log(f"[HMIS Crawler] Skipping expired job {jid} (action={j.get('action')})")
                 continue
             pending.append(j)
 
-        # Claim & prune processed/expired jobs from Supabase queue BEFORE submitting workers
+        # Atomically claim & prune pending/expired jobs via optimistic-concurrency CAS PATCH
         claimed_ids = {str(j["jobId"]) for j in pending}
-        _hmis_processed_job_ids.update(claimed_ids)
-        remaining = [j for j in jobs if isinstance(j, dict) and str(j.get("jobId") or "") not in _hmis_processed_job_ids]
+        to_remove = _hmis_processed_job_ids | claimed_ids | expired_ids
+        remaining = [j for j in jobs if isinstance(j, dict) and str(j.get("jobId") or "") not in to_remove]
         if len(remaining) != len(jobs):
             new_ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            prune_res = session.post(
-                SUPABASE_REST_URL,
-                headers={**session.headers, "Prefer": "resolution=merge-duplicates"},
-                json={"path": HMIS_CRAWLER_QUEUE_PATH, "data": {"jobs": remaining}, "updated_at": new_ts},
-                timeout=10,
-                verify=SUPABASE_SSL_VERIFY,
-            )
-            if 200 <= prune_res.status_code < 300:
-                _hmis_last_queue_updated_at = new_ts
+            if remote_updated_at:
+                from urllib.parse import quote
+                patch_url = (
+                    f"{SUPABASE_REST_URL}?path=eq.{HMIS_CRAWLER_QUEUE_PATH}"
+                    f"&updated_at=eq.{quote(remote_updated_at, safe='')}"
+                )
+                prune_res = session.patch(
+                    patch_url,
+                    headers={**session.headers, "Prefer": "return=representation"},
+                    json={"data": {"jobs": remaining}, "updated_at": new_ts},
+                    timeout=10,
+                    verify=SUPABASE_SSL_VERIFY,
+                )
+                if not (200 <= prune_res.status_code < 300):
+                    log(f"[HMIS Crawler] Queue CAS claim HTTP {prune_res.status_code}; deferring to next poll.", level="warning")
+                    return
+                updated_rows = prune_res.json() if hasattr(prune_res, "json") else []
+                if isinstance(updated_rows, list) and len(updated_rows) == 0:
+                    log("[HMIS Crawler] Queue CAS claim won by another runner; skipping duplicate execution.")
+                    _hmis_last_queue_updated_at = ""
+                    return
+                if isinstance(updated_rows, list) and updated_rows and isinstance(updated_rows[0], dict):
+                    _hmis_last_queue_updated_at = str(updated_rows[0].get("updated_at") or new_ts)
+                else:
+                    _hmis_last_queue_updated_at = new_ts
+            else:
+                prune_res = session.post(
+                    SUPABASE_REST_URL,
+                    headers={**session.headers, "Prefer": "resolution=merge-duplicates"},
+                    json={"path": HMIS_CRAWLER_QUEUE_PATH, "data": {"jobs": remaining}, "updated_at": new_ts},
+                    timeout=10,
+                    verify=SUPABASE_SSL_VERIFY,
+                )
+                if 200 <= prune_res.status_code < 300:
+                    _hmis_last_queue_updated_at = new_ts
+
+        _hmis_processed_job_ids.update(claimed_ids | expired_ids)
 
         if not pending:
             return

@@ -24227,6 +24227,18 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
 app.get('/api/telegram/setup-webhook', handleSetupTelegramWebhook);
 app.post('/api/telegram/setup-webhook', handleSetupTelegramWebhook);
 
+telegramBotService.setDedupeClaimer(async (key, ttlSeconds) => {
+  if (!supabaseAdmin) return true;
+  const { data, error } = await supabaseAdmin.rpc('claim_telegram_dedupe', {
+    p_key: key,
+    p_ttl_seconds: ttlSeconds,
+  });
+  if (error) {
+    throw new Error(error.message || 'claim_telegram_dedupe RPC error');
+  }
+  return Boolean(data);
+});
+
 app.post('/api/telegram/webhook', async (req, res) => {
   try {
     if (!telegramBotService.isConfigured()) {

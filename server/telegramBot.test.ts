@@ -190,4 +190,101 @@ describe('TelegramBotService.handleUpdate', () => {
     expect(urls.some((u) => u.includes('/sendDocument'))).toBe(true);
     expect(urls.some((u) => u.includes('/sendMessage'))).toBe(true);
   });
+
+  it('prevents duplicate replies across separate instances sharing claimDedupeKey (Primary + Mirror)', async () => {
+    const sharedClaims = new Set<string>();
+    const claimDedupeKey = vi.fn(async (key: string) => {
+      if (sharedClaims.has(key)) return false;
+      sharedClaims.add(key);
+      return true;
+    });
+
+    const primaryBot = new TelegramBotService();
+    const mirrorBot = new TelegramBotService();
+    primaryBot.setDedupeClaimer(claimDedupeKey);
+    mirrorBot.setDedupeClaimer(claimDedupeKey);
+
+    const onCallbackQuery = vi.fn().mockResolvedValue({
+      replyText: 'Hospital KPI Snapshot',
+      callbackToast: 'Updated',
+    });
+    handlers.onCallbackQuery = onCallbackQuery;
+
+    const update: TelegramUpdate = {
+      update_id: 900001,
+      callback_query: {
+        id: 'cq_1',
+        from: { id: 55501, first_name: 'Owner' },
+        message: { message_id: 101, chat: { id: 55501, type: 'private' } },
+        data: 'cc:summary',
+      },
+    };
+
+    const [r1, r2] = await Promise.all([
+      primaryBot.handleUpdate(update, handlers),
+      mirrorBot.handleUpdate(update, handlers),
+    ]);
+
+    expect([r1.command, r2.command].sort()).toEqual(['callback:summary', 'duplicate']);
+    expect(onCallbackQuery).toHaveBeenCalledTimes(1);
+    const sendCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('/sendMessage'));
+    expect(sendCalls).toHaveLength(1);
+  });
+
+  it('suppresses rapid double-tap on inline buttons with different update_ids and answers callback immediately', async () => {
+    const callOrder: string[] = [];
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).includes('/answerCallbackQuery')) callOrder.push('answerCallbackQuery');
+      if (String(url).includes('/sendMessage')) callOrder.push('sendMessage');
+      return {
+        ok: true,
+        status: 200,
+        statusText: 'OK',
+        json: async () => ({ ok: true, result: { message_id: 102 } }),
+      };
+    });
+
+    const onCallbackQuery = vi.fn(async () => {
+      callOrder.push('onCallbackQuery');
+      return { replyText: 'Combined Images sent to Elite Buzz Group.', callbackToast: 'Sent!' };
+    });
+    handlers.onCallbackQuery = onCallbackQuery;
+
+    const tap1: TelegramUpdate = {
+      update_id: 900010,
+      callback_query: {
+        id: 'cq_tap_1',
+        from: { id: 55501, first_name: 'Owner' },
+        message: { message_id: 202, chat: { id: 55501, type: 'private' } },
+        data: 'cc:wa_go:refined_images',
+      },
+    };
+    const tap2: TelegramUpdate = {
+      update_id: 900011,
+      callback_query: {
+        id: 'cq_tap_2',
+        from: { id: 55501, first_name: 'Owner' },
+        message: { message_id: 202, chat: { id: 55501, type: 'private' } },
+        data: 'cc:wa_go:refined_images',
+      },
+    };
+
+    const first = await bot.handleUpdate(tap1, handlers);
+    const second = await bot.handleUpdate(tap2, handlers);
+
+    expect(first).toEqual({ handled: true, command: 'callback:wa_go' });
+    expect(second).toEqual({ handled: true, command: 'duplicate_callback' });
+    expect(onCallbackQuery).toHaveBeenCalledTimes(1);
+    // Immediate ack must fire before sendMessage
+    expect(callOrder[0]).toBe('answerCallbackQuery');
+  });
+
+  it('suppresses rapid duplicate text/reply-keyboard bursts with different update_ids', async () => {
+    const first = await bot.handleUpdate(createUpdate('Refined', 55599, 801), handlers);
+    const second = await bot.handleUpdate(createUpdate('Refined', 55599, 802), handlers);
+
+    expect(first).toEqual({ handled: true, command: 'refined' });
+    expect(second).toEqual({ handled: true, command: 'duplicate_burst' });
+    expect(handlers.onRefined).toHaveBeenCalledTimes(1);
+  });
 });

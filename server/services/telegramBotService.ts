@@ -132,11 +132,17 @@ export interface TelegramNaturalLanguageResult {
   }>;
 }
 
+export type TelegramDedupeClaimer = (
+  key: string,
+  ttlSeconds: number
+) => Promise<boolean>;
+
 export interface TelegramBotHandlers {
   onRefined: () => Promise<TelegramDocumentResult>;
   onDuty: () => Promise<TelegramDocumentResult>;
   onWhatsapp: () => Promise<TelegramWhatsAppResult>;
   onImage: () => Promise<TelegramWhatsAppResult>;
+  claimDedupeKey?: TelegramDedupeClaimer;
   onNaturalLanguage?: (
     chatId: number | string,
     text: string
@@ -213,23 +219,50 @@ export function normalizeTelegramCommand(rawText: string): string {
 export class TelegramBotService {
   private pollingActive = false;
   private pollingOffset = 0;
-  private seenUpdateIds = new Map<number, number>();
-  private static readonly SEEN_UPDATE_TTL_MS = 5 * 60 * 1000;
-  private static readonly SEEN_UPDATE_MAX = 500;
+  private seenDedupeKeys = new Map<string, number>();
+  private externalDedupeClaimer: TelegramDedupeClaimer | null = null;
+  private static readonly SEEN_DEDUPE_MAX = 1000;
 
-  private isDuplicateUpdate(updateId: number | undefined): boolean {
-    if (typeof updateId !== 'number' || !Number.isFinite(updateId)) return false;
+  public setDedupeClaimer(claimer: TelegramDedupeClaimer | null): void {
+    this.externalDedupeClaimer = claimer;
+  }
+
+  private claimLocalKey(key: string, ttlSeconds: number): boolean {
     const now = Date.now();
-    const prev = this.seenUpdateIds.get(updateId);
-    if (prev !== undefined && now - prev <= TelegramBotService.SEEN_UPDATE_TTL_MS) {
+    const prevExpiry = this.seenDedupeKeys.get(key);
+    if (prevExpiry !== undefined && prevExpiry > now) {
+      return false;
+    }
+    this.seenDedupeKeys.set(key, now + Math.max(1, ttlSeconds) * 1000);
+    if (this.seenDedupeKeys.size > TelegramBotService.SEEN_DEDUPE_MAX) {
+      const oldestKey = this.seenDedupeKeys.keys().next().value;
+      if (oldestKey !== undefined) this.seenDedupeKeys.delete(oldestKey);
+    }
+    return true;
+  }
+
+  private async claimDedupeKey(
+    key: string,
+    ttlSeconds: number,
+    overrideClaimer?: TelegramDedupeClaimer | null
+  ): Promise<boolean> {
+    if (!this.claimLocalKey(key, ttlSeconds)) {
+      return false;
+    }
+    const claimer = overrideClaimer ?? this.externalDedupeClaimer;
+    if (!claimer) {
       return true;
     }
-    this.seenUpdateIds.set(updateId, now);
-    if (this.seenUpdateIds.size > TelegramBotService.SEEN_UPDATE_MAX) {
-      const oldestKey = this.seenUpdateIds.keys().next().value;
-      if (oldestKey !== undefined) this.seenUpdateIds.delete(oldestKey);
+    try {
+      const claimed = await claimer(key, ttlSeconds);
+      return Boolean(claimed);
+    } catch (err: any) {
+      console.warn(
+        `[TelegramBotService] Shared dedupe claim failed for ${key}; falling back to local cache:`,
+        err?.message || err
+      );
+      return true;
     }
-    return false;
   }
 
   private getToken(): string {
@@ -434,9 +467,6 @@ export class TelegramBotService {
     if (options.replyMarkup) {
       formData.append('reply_markup', JSON.stringify(options.replyMarkup));
     }
-    if (options.replyMarkup) {
-      formData.append('reply_markup', JSON.stringify(options.replyMarkup));
-    }
 
     const response = await fetch(url, { method: 'POST', body: formData });
     const data = (await response.json().catch(() => ({}))) as {
@@ -633,9 +663,23 @@ export class TelegramBotService {
   ): Promise<{ handled: boolean; command?: string }> {
     const startedAt = Date.now();
 
-    // 0. Deduplicate retried Telegram webhook deliveries (e.g. slow PDF renders)
-    if (this.isDuplicateUpdate(update?.update_id)) {
-      return { handled: true, command: 'duplicate' };
+    // 0. Shared atomic deduplication across Primary, Mirror, and concurrent Vercel instances
+    if (typeof update?.update_id === 'number' && Number.isFinite(update.update_id)) {
+      const claimedUpdate = await this.claimDedupeKey(
+        `tg_upd:${update.update_id}`,
+        600,
+        handlers.claimDedupeKey
+      );
+      if (!claimedUpdate) {
+        console.log(
+          JSON.stringify({
+            event: 'telegram_update_deduped',
+            updateId: update.update_id,
+            reason: 'duplicate_update_id',
+          })
+        );
+        return { handled: true, command: 'duplicate' };
+      }
     }
 
     // 1. Handle inline keyboard button taps (`callback_query`)
@@ -647,13 +691,60 @@ export class TelegramBotService {
         void this.answerCallbackQuery(cq.id);
         return { handled: false };
       }
+
+      // Guard against accidental double-taps (new update_id for same button press)
+      const cbMsgId = cq.message?.message_id ?? 0;
+      const isHeavyCallback =
+        data.startsWith('cc:wa_go:') ||
+        data === 'cc:hmis_pdf' ||
+        data.startsWith('cc:hmis_go:') ||
+        data.startsWith('cc:hmis_fa:') ||
+        data.startsWith('cc:nd_c:') ||
+        data.startsWith('cc:dc_c:') ||
+        data.startsWith('cc:pp_doc:') ||
+        data.startsWith('cc:pi_go:');
+      const cbTtlSeconds = isHeavyCallback ? 60 : 8;
+      const cbClaimed = await this.claimDedupeKey(
+        `tg_cb:${chatId}:${cbMsgId}:${data.slice(0, 80)}`,
+        cbTtlSeconds,
+        handlers.claimDedupeKey
+      );
+      if (!cbClaimed) {
+        void this.answerCallbackQuery(cq.id, 'Already processing...');
+        console.log(
+          JSON.stringify({
+            event: 'telegram_update_deduped',
+            updateId: update.update_id,
+            route: `callback:${data.slice(0, 32)}`,
+            reason: 'duplicate_callback_tap',
+          })
+        );
+        return { handled: true, command: 'duplicate_callback' };
+      }
+
       const ownerRestricted = isOwnerRestrictionActive();
       const isOwner = !ownerRestricted || isTelegramOwner(chatId);
-      const isSlowCallback =
-        data === 'cc:hmis_pdf' ||
+      // Acknowledge async inline buttons immediately so Telegram clears the spinner and prevents double-taps
+      const isImmediateAckCallback =
+        isHeavyCallback ||
         data.startsWith('cc:simg:') ||
-        data.startsWith('cc:report:');
-      if (isSlowCallback) {
+        data.startsWith('cc:report:') ||
+        data.startsWith('cc:sboth:') ||
+        data.startsWith('cc:stab:') ||
+        data.startsWith('cc:sitem:') ||
+        data === 'cc:summary' ||
+        data === 'cc:vips' ||
+        data === 'cc:handover' ||
+        data.startsWith('cc:vacant:') ||
+        data.startsWith('cc:unit:') ||
+        data.startsWith('cc:p360:') ||
+        data.startsWith('cc:nd_') ||
+        data.startsWith('cc:dc_') ||
+        data.startsWith('cc:pp_') ||
+        data.startsWith('cc:pi_') ||
+        data.startsWith('cc:hmis_') ||
+        data.startsWith('cc:sync:');
+      if (isImmediateAckCallback) {
         void this.answerCallbackQuery(cq.id, 'Working...');
       }
       try {
@@ -666,7 +757,7 @@ export class TelegramBotService {
                 }
               : undefined;
           const reply = await handlers.onCallbackQuery(chatId, data, isOwner, cbContext);
-          if (!isSlowCallback) {
+          if (!isImmediateAckCallback) {
             void this.answerCallbackQuery(cq.id, reply?.callbackToast);
           }
           if (reply) {
@@ -691,6 +782,27 @@ export class TelegramBotService {
 
     const chatId = message.chat.id;
     const messageId = message.message_id;
+
+    // Message-level dedupe (guards against re-delivered message updates across nodes)
+    if (typeof messageId === 'number' && Number.isFinite(messageId)) {
+      const msgClaimed = await this.claimDedupeKey(
+        `tg_msg:${chatId}:${messageId}`,
+        600,
+        handlers.claimDedupeKey
+      );
+      if (!msgClaimed) {
+        console.log(
+          JSON.stringify({
+            event: 'telegram_update_deduped',
+            updateId: update.update_id,
+            chatId,
+            messageId,
+            reason: 'duplicate_message_id',
+          })
+        );
+        return { handled: true, command: 'duplicate_message' };
+      }
+    }
     const ownerRestricted = isOwnerRestrictionActive();
     const isOwner = !ownerRestricted || isTelegramOwner(chatId);
 
@@ -740,6 +852,30 @@ export class TelegramBotService {
 
     const fastIntent = matchFastPathIntent(rawText);
     const userLang = detectUserLanguage(rawText);
+
+    // Burst dedupe for repeated identical text/menu requests (e.g. double-tapped reply keyboard button)
+    const normalizedBurst = rawText.toLowerCase().replace(/\s+/g, ' ').slice(0, 80);
+    const burstTtlSeconds =
+      fastIntent === 'whatsapp' || fastIntent === 'image' || fastIntent === 'refined' || fastIntent === 'duty'
+        ? 30
+        : 8;
+    const burstClaimed = await this.claimDedupeKey(
+      `tg_req:${chatId}:${normalizedBurst}`,
+      burstTtlSeconds,
+      handlers.claimDedupeKey
+    );
+    if (!burstClaimed) {
+      console.log(
+        JSON.stringify({
+          event: 'telegram_update_deduped',
+          updateId: update.update_id,
+          chatId,
+          messageId,
+          reason: 'duplicate_text_burst',
+        })
+      );
+      return { handled: true, command: 'duplicate_burst' };
+    }
 
     try {
       // 3. Zero-token /hmis Patient Crawler command
