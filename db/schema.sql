@@ -1,9 +1,18 @@
 -- ==============================================================================
--- HOSPITAL OCCUPANCY MANAGER: BULLETPROOF RELATIONAL MIGRATION (V2.2)
+-- HOSPITAL OCCUPANCY MANAGER: BULLETPROOF RELATIONAL MIGRATION (V2.3)
 -- ==============================================================================
 -- INSTRUCTIONS: Copy and paste this entire file into the Supabase SQL Editor.
 -- Fully idempotent: Works on fresh databases AND databases with existing v1/v2 tables.
 -- Uses dynamic execution to guarantee schema catalog cache alignment.
+-- Canonical migration order on a fresh database:
+--   1. db/schema.sql
+--   2. db/specialties_migration.sql
+--   3. db/auth_migration.sql
+--   4. db/whitelist_setup.sql (supersedes handle_new_user from auth_migration.sql)
+--   5. db/cumulative_occupancy_migration.sql
+--   6. db/rpc_sync.sql & db/rpc_sync_or_cases_v3.sql
+--   7. db/retention_30_days_migration.sql
+--   8. db/security_and_parity_hardening.sql
 -- ==============================================================================
 
 -- 1. Create Enums for standardized types (Safe duplicate handling)
@@ -155,7 +164,7 @@ BEGIN
     -- 9. Enhanced Real-Time Occupancy View (created dynamically after column verification)
     EXECUTE '
         DROP VIEW IF EXISTS public.active_occupancy_view CASCADE;
-        CREATE VIEW public.active_occupancy_view AS
+        CREATE VIEW public.active_occupancy_view WITH (security_invoker = true) AS
         SELECT 
             a.id AS admission_id,
             p.id AS patient_id,
@@ -190,7 +199,6 @@ CREATE TABLE IF NOT EXISTS public.rtdb_nodes (
     data JSONB NOT NULL DEFAULT '{}',
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX IF NOT EXISTS idx_rtdb_nodes_path_pattern ON public.rtdb_nodes (path text_pattern_ops);
 ALTER TABLE public.rtdb_nodes ENABLE ROW LEVEL SECURITY;
 
 -- 10. Atomic In-Memory Lock Function for Daily Reset Rollover (11:59 PM Cairo)
@@ -233,7 +241,14 @@ DROP POLICY IF EXISTS "Allow authenticated read or_cases" ON public.or_cases;
 CREATE POLICY "Allow authenticated read or_cases" ON public.or_cases FOR SELECT TO authenticated USING (true);
 
 DROP POLICY IF EXISTS "Allow authenticated read rtdb_nodes" ON public.rtdb_nodes;
-CREATE POLICY "Allow authenticated read rtdb_nodes" ON public.rtdb_nodes FOR SELECT TO authenticated USING (true);
+CREATE POLICY "Allow authenticated read rtdb_nodes"
+    ON public.rtdb_nodes
+    FOR SELECT
+    TO authenticated
+    USING (
+        path NOT IN ('settings/bridge_env_push', 'settings/hmis_crawler_sessions')
+        AND path NOT LIKE 'locks/%'
+    );
 
 -- 12. Realtime publication additions (only rtdb_nodes is used for state/metadata change notifications;
 -- drop high-churn relational tables from publication to prevent WAL/log bloat)
@@ -464,7 +479,7 @@ ANALYZE public.admissions;
 -- ==============================================================================
 
 -- Financial debt monitoring view
-CREATE OR REPLACE VIEW public.active_debt_watch_view AS
+CREATE OR REPLACE VIEW public.active_debt_watch_view WITH (security_invoker = true) AS
 SELECT 
     a.id AS admission_id,
     p.mrn,
@@ -487,7 +502,7 @@ LEFT JOIN public.staff s ON a.physician_id = s.id
 WHERE a.status = 'Admitted' AND a.remaining_debt > 0;
 
 -- Operating Room scheduling parity view
-CREATE OR REPLACE VIEW public.or_schedule_occupancy_view AS
+CREATE OR REPLACE VIEW public.or_schedule_occupancy_view WITH (security_invoker = true) AS
 SELECT 
     oc.id AS or_case_id,
     oc.scheduled_date,
@@ -654,6 +669,8 @@ DECLARE
   v_cutoff_date DATE := v_ref_date - (v_effective_max_days - 1);
   v_cutoff_ts TIMESTAMPTZ := (v_cutoff_date::TEXT || 'T00:00:00Z')::TIMESTAMPTZ;
   v_kept_occ_dates TEXT[];
+  v_kept_or_past_dates TEXT[];
+  v_kept_or_future_dates TEXT[];
   v_kept_or_dates TEXT[];
   v_kept_cl_dates TEXT[];
   v_deleted_rtdb INT := 0;
@@ -716,9 +733,9 @@ BEGIN
   WHERE n.path = 'history/occupancy_index'
     AND jsonb_typeof(n.data) = 'array';
 
-  -- 2. OR RTDB history & index retention (max 30 days)
+  -- 2. OR RTDB history & index retention (max 30 past/today + up to 21 future scheduled dates)
   SELECT COALESCE(ARRAY_AGG(d ORDER BY d DESC), ARRAY[]::TEXT[])
-  INTO v_kept_or_dates
+  INTO v_kept_or_past_dates
   FROM (
     SELECT DISTINCT d
     FROM (
@@ -736,9 +753,36 @@ BEGIN
     WHERE d IS NOT NULL
       AND d ~ '^\d{4}-\d{2}-\d{2}$'
       AND d::DATE >= v_cutoff_date
+      AND d::DATE <= v_ref_date
     ORDER BY d DESC
     LIMIT v_effective_max_days
-  ) kept;
+  ) kept_past;
+
+  SELECT COALESCE(ARRAY_AGG(d ORDER BY d ASC), ARRAY[]::TEXT[])
+  INTO v_kept_or_future_dates
+  FROM (
+    SELECT DISTINCT d
+    FROM (
+      SELECT (regexp_match(path, '^history/or/(\d{4}-\d{2}-\d{2})'))[1] AS d
+      FROM public.rtdb_nodes
+      WHERE path LIKE 'history/or/%'
+      UNION
+      SELECT COALESCE(elem->>'date', TRIM(BOTH '"' FROM elem::TEXT)) AS d
+      FROM public.rtdb_nodes n,
+           LATERAL jsonb_array_elements(
+             CASE WHEN jsonb_typeof(n.data) = 'array' THEN n.data ELSE '[]'::jsonb END
+           ) AS elem
+      WHERE n.path = 'history/or_index'
+    ) raw_dates
+    WHERE d IS NOT NULL
+      AND d ~ '^\d{4}-\d{2}-\d{2}$'
+      AND d::DATE > v_ref_date
+      AND d::DATE <= v_ref_date + 21
+    ORDER BY d ASC
+    LIMIT 21
+  ) kept_future;
+
+  v_kept_or_dates := v_kept_or_past_dates || v_kept_or_future_dates;
 
   DELETE FROM public.rtdb_nodes
   WHERE path LIKE 'history/or/%'
@@ -760,7 +804,6 @@ BEGIN
         ) WITH ORDINALITY AS t(elem, ord)
         WHERE COALESCE(elem->>'date', TRIM(BOTH '"' FROM elem::TEXT)) = ANY(v_kept_or_dates)
         ORDER BY COALESCE(elem->>'date', TRIM(BOTH '"' FROM elem::TEXT)) DESC, ord ASC
-        LIMIT v_effective_max_days
       ) sub
     ),
     '[]'::jsonb
@@ -813,12 +856,13 @@ BEGIN
   updated_at = NOW()
   WHERE n.path = 'history/changelog_index';
 
-  -- 4. Relational table pruning (preserving cumulative analytics & settings/vip_cases & active inpatients)
+  -- 4. Relational table pruning (preserving cumulative analytics, settings/vip_cases, active inpatients & future scheduled OR cases)
   DELETE FROM public.or_cases
   WHERE scheduled_date < v_cutoff_date
      OR (
-       CARDINALITY(v_kept_or_dates) >= v_effective_max_days
-       AND NOT (scheduled_date::TEXT = ANY(v_kept_or_dates))
+       scheduled_date <= v_ref_date
+       AND CARDINALITY(v_kept_or_past_dates) >= v_effective_max_days
+       AND NOT (scheduled_date::TEXT = ANY(v_kept_or_past_dates))
      );
   GET DIAGNOSTICS v_deleted_or_cases = ROW_COUNT;
 

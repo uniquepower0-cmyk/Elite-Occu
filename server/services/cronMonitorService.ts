@@ -398,9 +398,58 @@ export class CronMonitorHistoryStore {
 
   /**
    * Claims today's auto-run slot BEFORE generating images or sending WhatsApp messages.
-   * Eliminates the 15-40s Primary/Mirror or scheduler-retry race window.
+   * Uses an atomic INSERT-only Postgres lock row (unique path `locks/cron/<jobKey>/<date>`)
+   * to eliminate the Primary/Mirror or scheduler-retry race window.
    */
   public async claimAutoRunForDate(jobKey: CronJobKey, cairoDateStr: string): Promise<boolean> {
+    const lockPath = `locks/cron/${jobKey}/${cairoDateStr}`;
+    const nowMs = Date.now();
+    const lockTtlMs = 24 * 60 * 60 * 1000;
+
+    if (this.supabase) {
+      try {
+        const table: any = this.supabase.from('rtdb_nodes');
+        if (typeof table.insert === 'function') {
+          const nowIso = new Date(nowMs).toISOString();
+          const { error } = await table.insert({
+            path: lockPath,
+            data: { claimedAt: nowMs, expiresAt: nowMs + lockTtlMs, jobKey, date: cairoDateStr },
+            updated_at: nowIso,
+          });
+          if (error) {
+            const isDuplicate = error.code === '23505' || /duplicate key/i.test(String(error.message || ''));
+            if (isDuplicate) {
+              // Check if existing lock is expired; otherwise another node already owns today's slot
+              const { data: existing } = await this.supabase
+                .from('rtdb_nodes')
+                .select('data, updated_at')
+                .eq('path', lockPath)
+                .maybeSingle();
+              const exp = Number((existing?.data as any)?.expiresAt || 0);
+              if (!Number.isFinite(exp) || exp > nowMs) {
+                return false;
+              }
+              if (typeof table.delete === 'function') {
+                await this.supabase.from('rtdb_nodes').delete().eq('path', lockPath);
+                const retry = await table.insert({
+                  path: lockPath,
+                  data: { claimedAt: nowMs, expiresAt: nowMs + lockTtlMs, jobKey, date: cairoDateStr },
+                  updated_at: nowIso,
+                });
+                if (retry?.error) return false;
+              } else {
+                return false;
+              }
+            } else {
+              console.warn('[CronMonitor] Non-fatal atomic lock insert warning:', error.message || error);
+            }
+          }
+        }
+      } catch (lockErr: any) {
+        console.warn('[CronMonitor] Non-fatal atomic lock exception:', lockErr?.message || lockErr);
+      }
+    }
+
     const current = await this.read(true);
     if (current.lastAutoRunByJob[jobKey] === cairoDateStr) {
       return false;
@@ -439,6 +488,17 @@ export class CronMonitorHistoryStore {
    * Releases a previously claimed auto-run slot if the run failed completely with 0 messages sent.
    */
   public async releaseAutoRunForDate(jobKey: CronJobKey, cairoDateStr: string): Promise<void> {
+    if (this.supabase) {
+      try {
+        const table: any = this.supabase.from('rtdb_nodes');
+        if (typeof table.delete === 'function') {
+          await table.delete().eq('path', `locks/cron/${jobKey}/${cairoDateStr}`);
+        }
+      } catch (lockErr: any) {
+        console.warn('[CronMonitor] Non-fatal atomic lock release warning:', lockErr?.message || lockErr);
+      }
+    }
+
     const current = await this.read(true);
     if (current.lastAutoRunByJob[jobKey] !== cairoDateStr) {
       return;

@@ -124,7 +124,6 @@ export async function isPrimaryNodeHealthy(options?: {
   const base = String(
     options?.primaryUrl ||
       process.env.PRIMARY_APP_URL ||
-      process.env.APP_URL ||
       DEFAULT_PRIMARY_APP_URL,
   )
     .trim()
@@ -144,7 +143,8 @@ export async function isPrimaryNodeHealthy(options?: {
     });
     if (res && res.ok) {
       const json: any = await res.json().catch(() => null);
-      healthy = Boolean(json && json.ok === true);
+      const nodeLabel = json && typeof json.node === 'string' ? json.node.trim().toLowerCase() : '';
+      healthy = Boolean(json && json.ok === true && (!nodeLabel || nodeLabel === 'primary'));
     }
   } catch {
     healthy = false;

@@ -11448,10 +11448,23 @@ async function checkOpdAutoPurge(options?: { force?: boolean }): Promise<{
   }
 
   isOpdPurging = true;
+  let opdLockPath = '';
+  let opdCompleted = false;
   try {
     const targetOpdDate = decision.targetOpdDate;
     const stampDate = decision.purgeStampDate || cairo.dateStr;
     const nowIso = new Date().toISOString();
+
+    // Atomic Postgres lock: prevents simultaneous Primary+Mirror cron race
+    if (!options?.force && supabaseAdmin) {
+      opdLockPath = `locks/cron/opd_purge/${stampDate}`;
+      const acquired = await claimAtomicRtdbLock(opdLockPath, Date.now(), 60 * 60 * 1000);
+      if (!acquired) {
+        lastOpdPurgeDate = stampDate;
+        opdLockPath = '';
+        return { purged: false, targetOpdDate, reason: 'already_locked_by_another_node' };
+      }
+    }
 
     // Fresh cloud guard: prevent duplicate purges if another node (e.g. Primary) already purged for this date
     let existingMeta: Record<string, any> = {};
@@ -11512,8 +11525,12 @@ async function checkOpdAutoPurge(options?: { force?: boolean }): Promise<{
       lastKnownDatabaseUpdatedAt = nowIso;
     }
 
+    opdCompleted = true;
     return { purged: true, targetOpdDate, reason: decision.reason };
   } finally {
+    if (opdLockPath && !opdCompleted) {
+      await releaseAtomicRtdbLock(opdLockPath);
+    }
     isOpdPurging = false;
   }
 }
@@ -11579,14 +11596,26 @@ async function rolloverAllProcedureFeeds(targetRefDate?: string): Promise<{
 async function performDailyRollover(closingDate: string): Promise<boolean> {
   if (isDailyResetting) return false;
   isDailyResetting = true;
+  let rolloverLockPath = '';
+  let rolloverCompleted = false;
   try {
     const cairo = getCairoDateTime();
     const targetDate = closingDate || cairo.dateStr;
 
-    // Concurrency & idempotency check (in-memory + fresh Supabase metadata guard for multi-node Primary/Mirror safety)
+    // Concurrency & idempotency check (in-memory + atomic Postgres lock + fresh Supabase metadata guard for Primary/Mirror safety)
     if (lastEgyptianAutoResetDate === targetDate) {
       console.log(`[Daily Rollover] Date ${targetDate} has already been snapshotted and reset.`);
       return false;
+    }
+    if (supabaseAdmin) {
+      rolloverLockPath = `locks/cron/daily_reset/${targetDate}`;
+      const acquired = await claimAtomicRtdbLock(rolloverLockPath, Date.now(), 60 * 60 * 1000);
+      if (!acquired) {
+        lastEgyptianAutoResetDate = targetDate;
+        rolloverLockPath = '';
+        console.log(`[Daily Rollover] Date ${targetDate} is already locked/running on another node; skipping duplicate rollover.`);
+        return false;
+      }
     }
     if (supabaseAdmin) {
       try {
@@ -11800,11 +11829,15 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
     }
 
     console.log(`[Daily Rollover] Rollover completed successfully for closing date ${targetDate}. Inpatients retained in beds, daily datasets zeroed, baseline established for new day ${newDayDateStr}.`);
+    rolloverCompleted = true;
     return true;
   } catch (err) {
     console.error('[Daily Rollover] Error executing performDailyRollover:', err);
     return false;
   } finally {
+    if (rolloverLockPath && !rolloverCompleted) {
+      await releaseAtomicRtdbLock(rolloverLockPath);
+    }
     isDailyResetting = false;
   }
 }
@@ -21631,12 +21664,11 @@ const telegramBotHandlers: TelegramBotHandlers = {
           .digest('hex');
 
         const baseUrl = (
-          process.env.APP_URL ||
           (process.env.VERCEL_PROJECT_PRODUCTION_URL
             ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
             : process.env.VERCEL_URL
             ? `https://${process.env.VERCEL_URL}`
-            : 'https://elite-occu.vercel.app')
+            : process.env.APP_URL || 'https://elite-occu.vercel.app')
         ).replace(/\/+$/, '');
 
         const pdfResp = await fetch(`${baseUrl}/api/render-pdf`, {

@@ -2536,7 +2536,7 @@ def fetch_existing_supabase_state(
         cairo_date_str = get_cairo_now().strftime("%Y-%m-%d")
 
     node_batches = (
-        "state/metadata,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index,settings/vip_cases",
+        "state/metadata,state/or_transfer_monitor,state/discharged,state/dialysis,state/transfers,state/entries,history/occupancy_index,settings/vip_cases",
         "state/occupancy,state/registry",
     )
     all_paths_csv = ",".join(node_batches)
@@ -2690,11 +2690,15 @@ def fetch_existing_supabase_state(
             "vip_discharge_automation_paused": False,
             "occupancy_index": [],
             "existing_metadata": {},
+            "existing_or_monitor": {},
             "is_new_day": False,
             "is_system_reset": False,
         }
 
     meta = state_map.get("state/metadata") or {}
+    or_monitor = state_map.get("state/or_transfer_monitor") or {}
+    if not isinstance(or_monitor, dict):
+        or_monitor = {}
     last_active = str(meta.get("lastActiveDate") or "").strip()
     is_new_day = bool(last_active and last_active < cairo_date_str)
 
@@ -2818,14 +2822,29 @@ def fetch_existing_supabase_state(
             meta.get("vipAdmissionNotifiedAt"), meta.get("vipAdmissionNotified"), now_ms=now_ms, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS
         )
         or_transfer_notified_at = prune_rolling_dedup_map(
-            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS
+            or_monitor.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS
         )
+        for k, v in prune_rolling_dedup_map(
+            meta.get("orTransferNotifiedAt"), None, now_ms=now_ms, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS
+        ).items():
+            or_transfer_notified_at[k] = max(or_transfer_notified_at.get(k, 0), v)
         or_recent_sightings = _prune_or_sightings(meta.get("orRecentSightings"), now_ms=now_ms)
+        for k, v in _prune_or_sightings(or_monitor.get("orRecentSightings"), now_ms=now_ms).items():
+            prev_v = or_recent_sightings.get(k)
+            if not prev_v or int(v.get("lastSeenAt") or 0) >= int(prev_v.get("lastSeenAt") or 0):
+                or_recent_sightings[k] = v
     vip_discharge_notified = list(vip_discharge_notified_at.keys())
     vip_admission_notified = list(vip_admission_notified_at.keys())
     vip_discharge_automation_paused = bool(meta.get("vipDischargeAutomationPaused", False))
-    or_transfer_automation_paused = bool(meta.get("orTransferAutomationPaused", False))
-    raw_or_to_room_transfers = meta.get("orToRoomTransfers") or []
+    if isinstance(or_monitor.get("orTransferAutomationPaused"), bool):
+        or_transfer_automation_paused = bool(or_monitor.get("orTransferAutomationPaused"))
+    else:
+        or_transfer_automation_paused = bool(meta.get("orTransferAutomationPaused", False))
+    raw_or_to_room_transfers = (
+        or_monitor.get("orToRoomTransfers")
+        if isinstance(or_monitor.get("orToRoomTransfers"), list)
+        else (meta.get("orToRoomTransfers") or [])
+    )
     if not isinstance(raw_or_to_room_transfers, list) or is_new_day or is_system_reset:
         raw_or_to_room_transfers = []
     or_to_room_transfers = [t for t in raw_or_to_room_transfers if isinstance(t, dict)]
@@ -2864,6 +2883,7 @@ def fetch_existing_supabase_state(
         "vip_discharge_automation_paused": vip_discharge_automation_paused,
         "occupancy_index": state_map.get("history/occupancy_index") or [],
         "existing_metadata": meta,
+        "existing_or_monitor": or_monitor,
         "is_new_day": is_new_day,
         "is_system_reset": is_system_reset,
     }
@@ -4707,10 +4727,13 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                 pass
 
             # Union-merge latest VIP & OR dedup maps from Supabase right before upserting state/metadata
-            # so a full sync never clobbers keys written concurrently by the 3-min watcher or Vercel.
+            # and state/or_transfer_monitor so a full sync never clobbers keys written concurrently
+            # by the 3-min watcher, Cloudflare Gateway, or Vercel.
             merged_vip_disc_at: dict[str, int] = {}
             merged_vip_adm_at: dict[str, int] = {}
             merged_or_tr_at: dict[str, int] = {}
+            fresh_or_monitor: dict[str, Any] = dict(existing.get("existing_or_monitor") or {})
+            merged_or_sightings: dict[str, dict[str, Any]] = {} if existing.get("is_system_reset") else dict(updated_or_sightings)
             if not existing.get("is_system_reset"):
                 now_ms_meta = int(time.time() * 1000)
                 merged_vip_disc_at = prune_rolling_dedup_map(
@@ -4727,21 +4750,60 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                 )
                 try:
                     fresh_meta_resp = session.get(
-                        f"{SUPABASE_REST_URL}?path=eq.state/metadata&select=data",
+                        f"{SUPABASE_REST_URL}?path=in.(state/metadata,state/or_transfer_monitor)&select=path,data",
                         timeout=8,
                         verify=SUPABASE_SSL_VERIFY,
                     )
-                    if fresh_meta_resp.status_code == 200 and fresh_meta_resp.json():
-                        fm = fresh_meta_resp.json()[0].get("data") or {}
-                        if isinstance(fm, dict):
-                            for k, v in prune_rolling_dedup_map(fm.get("vipDischargeNotifiedAt"), fm.get("vipDischargeNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
-                                merged_vip_disc_at[k] = max(merged_vip_disc_at.get(k, 0), v)
-                            for k, v in prune_rolling_dedup_map(fm.get("vipAdmissionNotifiedAt"), fm.get("vipAdmissionNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
-                                merged_vip_adm_at[k] = max(merged_vip_adm_at.get(k, 0), v)
-                            for k, v in prune_rolling_dedup_map(fm.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS).items():
-                                merged_or_tr_at[k] = max(merged_or_tr_at.get(k, 0), v)
+                    if fresh_meta_resp.status_code == 200 and isinstance(fresh_meta_resp.json(), list):
+                        for row in fresh_meta_resp.json():
+                            r_path = row.get("path")
+                            r_data = row.get("data")
+                            if not isinstance(r_data, dict):
+                                continue
+                            if r_path == "state/metadata":
+                                for k, v in prune_rolling_dedup_map(r_data.get("vipDischargeNotifiedAt"), r_data.get("vipDischargeNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
+                                    merged_vip_disc_at[k] = max(merged_vip_disc_at.get(k, 0), v)
+                                for k, v in prune_rolling_dedup_map(r_data.get("vipAdmissionNotifiedAt"), r_data.get("vipAdmissionNotified"), now_ms=now_ms_meta, ttl_ms=ROLLING_VIP_DEDUP_TTL_MS).items():
+                                    merged_vip_adm_at[k] = max(merged_vip_adm_at.get(k, 0), v)
+                                for k, v in prune_rolling_dedup_map(r_data.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS).items():
+                                    merged_or_tr_at[k] = max(merged_or_tr_at.get(k, 0), v)
+                            elif r_path == "state/or_transfer_monitor":
+                                fresh_or_monitor = dict(r_data)
+                                for k, v in prune_rolling_dedup_map(r_data.get("orTransferNotifiedAt"), None, now_ms=now_ms_meta, ttl_ms=OR_TRANSFER_DEDUP_TTL_MS).items():
+                                    merged_or_tr_at[k] = max(merged_or_tr_at.get(k, 0), v)
+                                for k, v in _prune_or_sightings(r_data.get("orRecentSightings"), now_ms=now_ms_meta).items():
+                                    prev_v = merged_or_sightings.get(k)
+                                    if not prev_v or int(v.get("lastSeenAt") or 0) > int(prev_v.get("lastSeenAt") or 0):
+                                        merged_or_sightings[k] = v
                 except Exception as merge_meta_err:
                     log(f"[Sync] Non-fatal metadata dedup union-merge warning: {merge_meta_err}", level="warning")
+
+            clean_existing_meta = {
+                k: v for k, v in (existing.get("existing_metadata") or {}).items()
+                if k not in ("orTransferNotifiedAt", "orRecentSightings", "orTransferAutomationPaused", "orToRoomTransfers")
+            }
+            or_monitor_paused = (
+                bool(fresh_or_monitor.get("orTransferAutomationPaused"))
+                if isinstance(fresh_or_monitor.get("orTransferAutomationPaused"), bool)
+                else bool(existing.get("or_transfer_automation_paused", False))
+            )
+            or_monitor_transfers = (
+                []
+                if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset"))
+                else (
+                    fresh_or_monitor.get("orToRoomTransfers")
+                    if isinstance(fresh_or_monitor.get("orToRoomTransfers"), list)
+                    else (existing.get("or_to_room_transfers") or [])
+                )
+            )
+            updated_or_monitor_payload = {
+                **fresh_or_monitor,
+                "dayKey": cairo_date_str,
+                "orTransferNotifiedAt": merged_or_tr_at,
+                "orRecentSightings": {} if existing.get("is_system_reset") else merged_or_sightings,
+                "orTransferAutomationPaused": or_monitor_paused,
+                "orToRoomTransfers": or_monitor_transfers,
+            }
 
             granular_nodes = [
                 {"path": "state/occupancy", "data": {"current": legacy_occupancy_rows, "previous": previous_occupancy}, "updated_at": now_iso},
@@ -4755,10 +4817,11 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                 {"path": "state/entries", "data": {"items": cumulative_entries}, "updated_at": now_iso},
                 {"path": "state/discharged", "data": {"patients": discharged_list}, "updated_at": now_iso},
                 {"path": "state/registry", "data": {"patientRoomRegistry": updated_registry}, "updated_at": now_iso},
+                {"path": "state/or_transfer_monitor", "data": updated_or_monitor_payload, "updated_at": now_iso},
                 {
                     "path": "state/metadata",
                     "data": {
-                        **(existing.get("existing_metadata") or {}),
+                        **clean_existing_meta,
                         "uploadedAt": now_iso,
                         "lastDatabaseUpdatedAt": now_iso,
                         "lastActiveDate": cairo_date_str,
@@ -4768,10 +4831,6 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                         "vipAdmissionNotified": list(merged_vip_adm_at.keys()),
                         "vipDischargeNotifiedAt": merged_vip_disc_at,
                         "vipAdmissionNotifiedAt": merged_vip_adm_at,
-                        "orTransferNotifiedAt": merged_or_tr_at,
-                        "orRecentSightings": {} if existing.get("is_system_reset") else updated_or_sightings,
-                        "orTransferAutomationPaused": bool(existing.get("or_transfer_automation_paused", False)),
-                        "orToRoomTransfers": [] if (is_1159_pm or existing.get("is_new_day") or existing.get("is_system_reset")) else (existing.get("or_to_room_transfers") or []),
                         "vipDischargeAutomationPaused": bool(existing.get("vip_discharge_automation_paused", False)),
                         "counts": {
                             "occupiedBeds": occupied_beds_count,
