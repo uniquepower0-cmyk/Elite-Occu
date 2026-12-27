@@ -1,15 +1,20 @@
 import { describe, it, expect, vi } from 'vitest';
 import ExcelJS from 'exceljs';
 import {
+  buildDamaNotificationClaimKeys,
   DEFAULT_DAMA_SOURCE_GROUP_ID,
+  dispatchDamaRecordWithAtomicClaim,
   evaluateDamaDailyPurge,
   extractGreenApiMessageEnvelope,
   formatDamaCellLabel,
   formatDamaExcelHeaderTitle,
   formatDamaWhatsAppAlert,
   getDamaTargetGroups,
+  isDefinitePreSendError,
   matchDamaForPatient,
+  mergeDamaStateNodes,
   parseDamaWhatsAppMessage,
+  type DamaStateNode,
 } from './damaTracker.js';
 import { addRefinedDamaSheet } from './damaExcelGenerator.js';
 
@@ -179,5 +184,137 @@ describe('damaTracker', () => {
     expect(sheet!.getRow(3).getCell(3).value).toBe('يحيى تامر محمد خليفه');
     expect(sheet!.getRow(3).getCell(4).value).toBe('278085');
     expect(sheet!.getRow(3).getCell(6).value).toBe('Financial');
+  });
+
+  it('builds stable messageKey and caseKey allowing same-day type escalation while blocking identical resends', () => {
+    const financial = parseDamaWhatsAppMessage(USER_EXACT_SAMPLE, DEFAULT_DAMA_SOURCE_GROUP_ID)!;
+    const keys1 = buildDamaNotificationClaimKeys(financial);
+    expect(keys1.messageKey).toBe('dama:msg:3EB01E50E3E155BFF918E5');
+    expect(keys1.caseKey).toBe('dama:case:2026-12-07:278085:financial');
+
+    // Resend with a different idMessage for same patient + same type collides on caseKey
+    const resent = { ...financial, idMessage: '3EB0_NEW_RESEND_ID' };
+    const keysResent = buildDamaNotificationClaimKeys(resent);
+    expect(keysResent.messageKey).not.toBe(keys1.messageKey);
+    expect(keysResent.caseKey).toBe(keys1.caseKey);
+
+    // Same patient escalating from Financial -> Personal gets a distinct caseKey
+    const personal = { ...financial, idMessage: '3EB0_PERSONAL_ID', damaType: 'Personal' as const };
+    const keysPersonal = buildDamaNotificationClaimKeys(personal);
+    expect(keysPersonal.caseKey).toBe('dama:case:2026-12-07:278085:personal');
+  });
+
+  it('merges concurrent DamaStateNode updates without dropping items or notifiedMessageIds', () => {
+    const recA = parseDamaWhatsAppMessage(USER_EXACT_SAMPLE, DEFAULT_DAMA_SOURCE_GROUP_ID)!;
+    const recB = {
+      ...recA,
+      idMessage: 'MSG_B',
+      mrn: '299999',
+      patientName: 'مريض آخر',
+      timestampSec: recA.timestampSec + 60,
+    };
+
+    const latest: DamaStateNode = {
+      damaDate: '2026-12-27',
+      items: [recA],
+      notifiedMessageIds: [recA.idMessage],
+      paused: false,
+      updatedAt: '2026-12-27T18:25:34.000Z',
+    };
+    const incoming: DamaStateNode = {
+      damaDate: '2026-12-27',
+      items: [recB],
+      notifiedMessageIds: [recB.idMessage],
+      paused: false,
+      updatedAt: '2026-12-27T18:25:35.000Z',
+    };
+
+    const merged = mergeDamaStateNodes(latest, incoming);
+    expect(merged.items.map((i) => i.idMessage)).toEqual(['MSG_B', recA.idMessage]);
+    expect(merged.notifiedMessageIds).toContain(recA.idMessage);
+    expect(merged.notifiedMessageIds).toContain('MSG_B');
+  });
+
+  it('classifies only definite pre-send errors for claim release (never ambiguous timeouts)', () => {
+    expect(isDefinitePreSendError(new Error('WhatsApp sender instance is not connected (Green API state: "notAuthorized").'))).toBe(true);
+    expect(isDefinitePreSendError(new Error('No target WhatsApp recipient IDs configured.'))).toBe(true);
+    expect(isDefinitePreSendError(new Error('The operation was aborted due to timeout'))).toBe(false);
+    expect(isDefinitePreSendError(new Error('Green API HTTP 502: Bad Gateway'))).toBe(false);
+  });
+
+  it('guarantees at-most-once WhatsApp broadcast when two concurrent webhooks race for the same DAMA message', async () => {
+    const record = parseDamaWhatsAppMessage(USER_EXACT_SAMPLE, DEFAULT_DAMA_SOURCE_GROUP_ID)!;
+    const claimedKeys = new Set<string>();
+    const sendSpy = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { anySuccess: true };
+    });
+
+    const deps = {
+      claimKey: async (key: string) => {
+        if (claimedKeys.has(key)) return false;
+        claimedKeys.add(key);
+        return true;
+      },
+      releaseKey: async (key: string) => {
+        claimedKeys.delete(key);
+      },
+      sendAlert: sendSpy,
+    };
+
+    const [resA, resB] = await Promise.all([
+      dispatchDamaRecordWithAtomicClaim(record, deps),
+      dispatchDamaRecordWithAtomicClaim(record, deps),
+    ]);
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect([resA.sent, resB.sent].filter(Boolean)).toHaveLength(1);
+    expect([resA.skippedReason, resB.skippedReason]).toContain('message_claimed');
+
+    // A resent duplicate with a new idMessage on the same day is also blocked by caseKey
+    const resent = { ...record, idMessage: '3EB0_RESENT_DIFFERENT_ID' };
+    const resResent = await dispatchDamaRecordWithAtomicClaim(resent, deps);
+    expect(resResent).toEqual({ sent: false, skippedReason: 'case_claimed' });
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases claim on definite pre-send error but keeps claim on ambiguous network timeout', async () => {
+    const record = parseDamaWhatsAppMessage(USER_EXACT_SAMPLE, DEFAULT_DAMA_SOURCE_GROUP_ID)!;
+    const claimedKeys = new Set<string>();
+    const releaseSpy = vi.fn(async (key: string) => {
+      claimedKeys.delete(key);
+    });
+    const claimKey = async (key: string) => {
+      if (claimedKeys.has(key)) return false;
+      claimedKeys.add(key);
+      return true;
+    };
+
+    // 1. Definite pre-send error -> releases claim so retry can succeed
+    await expect(
+      dispatchDamaRecordWithAtomicClaim(record, {
+        claimKey,
+        releaseKey: releaseSpy,
+        sendAlert: async () => {
+          throw new Error('WhatsApp sender instance is not connected (Green API state: "notAuthorized").');
+        },
+      }),
+    ).rejects.toThrow(/not connected/i);
+    expect(releaseSpy).toHaveBeenCalledTimes(2);
+    expect(claimedKeys.size).toBe(0);
+
+    // 2. Ambiguous timeout -> keeps claim so retry does NOT duplicate
+    releaseSpy.mockClear();
+    await expect(
+      dispatchDamaRecordWithAtomicClaim(record, {
+        claimKey,
+        releaseKey: releaseSpy,
+        sendAlert: async () => {
+          throw new Error('The operation was aborted due to timeout');
+        },
+      }),
+    ).rejects.toThrow(/timeout/i);
+    expect(releaseSpy).not.toHaveBeenCalled();
+    expect(claimedKeys.size).toBe(2);
   });
 });

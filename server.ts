@@ -229,13 +229,15 @@ import {
   type VipMatcherIndex,
 } from './server/cpuOptimizationHelpers.js';
 import {
+  dispatchDamaRecordWithAtomicClaim,
   evaluateDamaDailyPurge,
   extractGreenApiMessageEnvelope,
   formatDamaCellLabel,
-  formatDamaWhatsAppAlert,
   getConfiguredDamaSourceGroupId,
   getDamaTargetGroups,
+  isDefinitePreSendError,
   matchDamaForPatient,
+  mergeDamaStateNodes,
   parseDamaWhatsAppMessage,
   type DamaCaseRecord,
   type DamaStateNode,
@@ -700,9 +702,66 @@ let damaStateLoadedAt = 0;
 let damaLastHistorySyncMs = 0;
 const DAMA_STATE_TTL_MS = 15_000;
 const DAMA_HISTORY_SYNC_COOLDOWN_MS = 60_000;
+const DAMA_CLAIM_TTL_SECONDS = 86_400;
+const damaInFlightMessageIds = new Set<string>();
 
-async function saveDamaState(state: DamaStateNode): Promise<void> {
-  damaStateCache = state;
+async function claimDamaNotificationKey(key: string, ttlSeconds = DAMA_CLAIM_TTL_SECONDS): Promise<boolean> {
+  if (!supabaseAdmin) return true;
+  try {
+    const { data, error } = await supabaseAdmin.rpc('claim_dama_notification', {
+      p_key: key,
+      p_ttl_seconds: ttlSeconds,
+    });
+    if (error) {
+      // Fail-closed: do not risk duplicate WhatsApp sends on transient DB errors;
+      // history_sync will retry cleanly once Supabase recovers.
+      console.warn(`[DAMA] claim_dama_notification RPC error for ${key} (failing closed):`, error.message || error);
+      return false;
+    }
+    return Boolean(data);
+  } catch (err: any) {
+    console.warn(`[DAMA] claim_dama_notification exception for ${key} (failing closed):`, err?.message || err);
+    return false;
+  }
+}
+
+async function releaseDamaNotificationKey(key: string): Promise<void> {
+  if (!supabaseAdmin) return;
+  try {
+    await supabaseAdmin.rpc('release_dama_notification_claim', { p_key: key });
+  } catch (err: any) {
+    console.warn(`[DAMA] release_dama_notification_claim warning for ${key}:`, err?.message || err);
+  }
+}
+
+async function saveDamaState(
+  state: DamaStateNode,
+  options: { mergeWithLatest?: boolean } = {}
+): Promise<DamaStateNode> {
+  let stateToPersist = state;
+  if (options.mergeWithLatest) {
+    try {
+      const { data: node, error } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .select('data')
+        .eq('path', 'state/dama_cases')
+        .maybeSingle();
+      if (!error && node?.data && typeof node.data === 'object') {
+        const latest: DamaStateNode = {
+          damaDate: String(node.data.damaDate || state.damaDate),
+          items: Array.isArray(node.data.items) ? node.data.items : [],
+          notifiedMessageIds: Array.isArray(node.data.notifiedMessageIds) ? node.data.notifiedMessageIds : [],
+          paused: Boolean(node.data.paused),
+          updatedAt: node.data.updatedAt ? String(node.data.updatedAt) : new Date().toISOString(),
+        };
+        stateToPersist = mergeDamaStateNodes(latest, state);
+      }
+    } catch (readErr) {
+      console.warn('[DAMA] Could not read latest state/dama_cases before merge save:', readErr);
+    }
+  }
+
+  damaStateCache = stateToPersist;
   damaStateCheckedFromDb = true;
   damaStateLoadedAt = Date.now();
   try {
@@ -711,7 +770,7 @@ async function saveDamaState(state: DamaStateNode): Promise<void> {
       .upsert(
         {
           path: 'state/dama_cases',
-          data: state,
+          data: stateToPersist,
           updated_at: new Date().toISOString(),
         },
         { onConflict: 'path' }
@@ -719,6 +778,7 @@ async function saveDamaState(state: DamaStateNode): Promise<void> {
   } catch (err) {
     console.warn('[DAMA] Could not save state/dama_cases to Supabase:', err);
   }
+  return stateToPersist;
 }
 
 function createEmptyDamaState(damaDate: string, paused = false): DamaStateNode {
@@ -835,12 +895,12 @@ async function ingestDamaRecordsAndNotify(
   }
 
   const nextItems = [...added, ...state.items].sort((a, b) => (b.timestampSec || 0) - (a.timestampSec || 0));
-  const nextState: DamaStateNode = {
+  let nextState: DamaStateNode = {
     ...state,
     items: nextItems,
     updatedAt: new Date().toISOString(),
   };
-  await saveDamaState(nextState);
+  nextState = await saveDamaState(nextState, { mergeWithLatest: true });
   invalidateOccupancyResponseCache();
 
   let notified = 0;
@@ -858,31 +918,51 @@ async function ingestDamaRecordsAndNotify(
       const notifiedSet = new Set(nextState.notifiedMessageIds);
       for (const record of added) {
         if (notifiedSet.has(record.idMessage)) continue;
+        if (damaInFlightMessageIds.has(record.idMessage)) {
+          console.log(
+            `[DAMA] Skipped duplicate in-flight alert for ${record.patientName} (MRN ${record.mrn}, idMessage ${record.idMessage}) via ${source}.`
+          );
+          continue;
+        }
 
-        notifiedSet.add(record.idMessage);
-        nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
-        await saveDamaState(nextState);
-
+        damaInFlightMessageIds.add(record.idMessage);
         try {
-          const alertText = formatDamaWhatsAppAlert(record);
-          const broadcastRes = await greenApiSenderService.broadcastTextMessage(alertText, targetGroups);
-          const anySuccess = broadcastRes.some((r) => r.success);
-          if (anySuccess) {
+          const dispatchRes = await dispatchDamaRecordWithAtomicClaim(record, {
+            ttlSeconds: DAMA_CLAIM_TTL_SECONDS,
+            claimKey: claimDamaNotificationKey,
+            releaseKey: releaseDamaNotificationKey,
+            sendAlert: async (alertText) => {
+              const broadcastRes = await greenApiSenderService.broadcastTextMessage(alertText, targetGroups);
+              const anySuccess = broadcastRes.some((r) => r.success);
+              const allDefinitePreSendFailure =
+                !anySuccess &&
+                broadcastRes.length > 0 &&
+                broadcastRes.every((r) => isDefinitePreSendError(r.error));
+              return { anySuccess, allDefinitePreSendFailure };
+            },
+          });
+
+          if (dispatchRes.sent) {
             notified++;
+            notifiedSet.add(record.idMessage);
+            nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
+            nextState = await saveDamaState(nextState, { mergeWithLatest: true });
             console.log(
-              `[DAMA] Broadcasted ${record.damaType} alert for ${record.patientName} (MRN ${record.mrn}) via ${source} to ${targetGroups.length} group(s).`
+              `[DAMA] Broadcasted ${record.damaType} alert for ${record.patientName} (MRN ${record.mrn}, idMessage ${record.idMessage}) via ${source} to ${targetGroups.length} group(s).`
+            );
+          } else if (dispatchRes.skippedReason === 'message_claimed' || dispatchRes.skippedReason === 'case_claimed') {
+            notifiedSet.add(record.idMessage);
+            nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
+            console.log(
+              `[DAMA] Skipped duplicate alert (${dispatchRes.skippedReason}) for ${record.patientName} (MRN ${record.mrn}, idMessage ${record.idMessage}) via ${source}.`
             );
           } else {
-            notifiedSet.delete(record.idMessage);
-            nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
-            await saveDamaState(nextState);
-            console.warn(`[DAMA] All target WhatsApp sends failed for ${record.idMessage}; rolled back claim.`);
+            console.warn(`[DAMA] Target WhatsApp sends failed for ${record.idMessage} via ${source}.`);
           }
         } catch (sendErr) {
-          notifiedSet.delete(record.idMessage);
-          nextState.notifiedMessageIds = Array.from(notifiedSet).slice(-500);
-          await saveDamaState(nextState);
           console.warn(`[DAMA] Error broadcasting WhatsApp alert for ${record.idMessage}:`, sendErr);
+        } finally {
+          damaInFlightMessageIds.delete(record.idMessage);
         }
       }
     }
@@ -23666,6 +23746,9 @@ async function handleGreenApiGroupWebhook(req: express.Request, res: express.Res
 
     // Branch 1: DAMA Source Group
     if (incomingChatId && damaSourceGroupId && incomingChatId === damaSourceGroupId) {
+      console.log(
+        `[DAMA] Webhook received: type=${envelope?.typeWebhook || 'unknown'} idMessage=${envelope?.idMessage || 'none'}`
+      );
       const currentDama = await ensureDamaStateLoaded(true);
       if (currentDama.paused) {
         return res.status(200).json({

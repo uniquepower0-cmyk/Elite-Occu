@@ -375,3 +375,158 @@ export function formatDamaCellLabel(damaType?: DamaType | string | null): string
   if (damaType === 'Personal') return 'DAMA - Personal';
   return '—';
 }
+
+function normalizeClaimNameFragment(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/[^\p{L}\p{N}_-]+/gu, '');
+}
+
+/**
+ * Builds atomic deduplication keys for a DAMA WhatsApp alert:
+ * - `messageKey`: strictly deduplicates identical Green API message IDs across concurrent lambdas/retries.
+ * - `caseKey`: deduplicates identical patient + DAMA type on the same Cairo date even if resent with a new idMessage,
+ *   while still permitting a same-day DAMA type change (e.g. Personal -> Financial).
+ */
+export function buildDamaNotificationClaimKeys(record: DamaCaseRecord): {
+  messageKey: string;
+  caseKey: string | null;
+} {
+  const idMsg = String(record.idMessage || '').trim();
+  const messageKey = `dama:msg:${idMsg}`;
+  const mrn = normalizeMrnDigits(record.mrn);
+  const nameKey = normalizeClaimNameFragment(record.patientName);
+  const patientKey = mrn || nameKey;
+  const dateKey = String(record.cairoDate || '').trim();
+  const typeKey = String(record.damaType || 'Personal').trim().toLowerCase();
+  const caseKey = dateKey && patientKey ? `dama:case:${dateKey}:${patientKey}:${typeKey}` : null;
+  return { messageKey, caseKey };
+}
+
+/**
+ * Merges an incoming DAMA state snapshot with the latest persisted Supabase snapshot so
+ * concurrent writers never drop simultaneously ingested items or notifiedMessageIds.
+ */
+export function mergeDamaStateNodes(
+  latest: DamaStateNode | null | undefined,
+  incoming: DamaStateNode,
+): DamaStateNode {
+  if (!latest) {
+    return {
+      ...incoming,
+      notifiedMessageIds: Array.from(new Set(incoming.notifiedMessageIds || [])).slice(-500),
+    };
+  }
+
+  // Never let a stale previous-day writer overwrite a newer day's purged state
+  if (latest.damaDate && incoming.damaDate && latest.damaDate > incoming.damaDate) {
+    return latest;
+  }
+
+  // If incoming is for a strictly newer day, keep incoming as the new day's baseline
+  if (latest.damaDate && incoming.damaDate && incoming.damaDate > latest.damaDate) {
+    return {
+      ...incoming,
+      notifiedMessageIds: Array.from(new Set(incoming.notifiedMessageIds || [])).slice(-500),
+    };
+  }
+
+  const itemMap = new Map<string, DamaCaseRecord>();
+  for (const item of latest.items || []) {
+    if (item && item.idMessage) itemMap.set(item.idMessage, item);
+  }
+  for (const item of incoming.items || []) {
+    if (item && item.idMessage && !itemMap.has(item.idMessage)) {
+      itemMap.set(item.idMessage, item);
+    }
+  }
+  const mergedItems = Array.from(itemMap.values()).sort(
+    (a, b) => (b.timestampSec || 0) - (a.timestampSec || 0),
+  );
+
+  const mergedNotified = Array.from(
+    new Set([...(latest.notifiedMessageIds || []), ...(incoming.notifiedMessageIds || [])]),
+  ).slice(-500);
+
+  return {
+    damaDate: incoming.damaDate || latest.damaDate,
+    items: mergedItems,
+    notifiedMessageIds: mergedNotified,
+    paused: typeof incoming.paused === 'boolean' ? incoming.paused : Boolean(latest.paused),
+    updatedAt: incoming.updatedAt || new Date().toISOString(),
+  };
+}
+
+/**
+ * Returns true ONLY for definite pre-send failures where no WhatsApp message POST was attempted.
+ * Ambiguous errors (e.g. AbortError / TimeoutError / network reset) return false so we do NOT
+ * release the dedupe claim and risk sending a duplicate on retry.
+ */
+export function isDefinitePreSendError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  if (!msg) return false;
+  return (
+    msg.includes('instance is not connected') ||
+    msg.includes('not authorized') ||
+    msg.includes('notauthorized') ||
+    msg.includes('no target whatsapp recipient') ||
+    msg.includes('missing credentials')
+  );
+}
+
+export interface DamaAtomicDispatchDeps {
+  claimKey: (key: string, ttlSeconds: number) => Promise<boolean>;
+  releaseKey: (key: string) => Promise<void>;
+  sendAlert: (alertText: string) => Promise<{ anySuccess: boolean; allDefinitePreSendFailure?: boolean }>;
+  ttlSeconds?: number;
+}
+
+/**
+ * Claims both message-level and case-level dedupe keys atomically before sending a DAMA alert.
+ * Guarantees at-most-once delivery across concurrent serverless invocations.
+ */
+export async function dispatchDamaRecordWithAtomicClaim(
+  record: DamaCaseRecord,
+  deps: DamaAtomicDispatchDeps,
+): Promise<{ sent: boolean; skippedReason?: 'message_claimed' | 'case_claimed' | 'send_failed' }> {
+  const ttl = deps.ttlSeconds ?? 86_400;
+  const { messageKey, caseKey } = buildDamaNotificationClaimKeys(record);
+
+  const claimedMsg = await deps.claimKey(messageKey, ttl);
+  if (!claimedMsg) {
+    return { sent: false, skippedReason: 'message_claimed' };
+  }
+
+  let claimedCase = false;
+  if (caseKey) {
+    claimedCase = await deps.claimKey(caseKey, ttl);
+    if (!claimedCase) {
+      return { sent: false, skippedReason: 'case_claimed' };
+    }
+  }
+
+  const alertText = formatDamaWhatsAppAlert(record);
+  try {
+    const res = await deps.sendAlert(alertText);
+    if (res.anySuccess) {
+      return { sent: true };
+    }
+    if (res.allDefinitePreSendFailure) {
+      await deps.releaseKey(messageKey).catch(() => {});
+      if (claimedCase && caseKey) {
+        await deps.releaseKey(caseKey).catch(() => {});
+      }
+    }
+    return { sent: false, skippedReason: 'send_failed' };
+  } catch (err) {
+    if (isDefinitePreSendError(err)) {
+      await deps.releaseKey(messageKey).catch(() => {});
+      if (claimedCase && caseKey) {
+        await deps.releaseKey(caseKey).catch(() => {});
+      }
+    }
+    throw err;
+  }
+}
