@@ -1130,7 +1130,26 @@ function cleanPhoneStr(val: any): string {
 }
 
 function parseRoomNumbers(text: string): string[] {
-  return sheetGen.parseEarlyDischargeRoomTokens(text);
+  if (!text) return [];
+  const rawSegments = String(text)
+    .split(/[\n\r,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  const tokens: string[] = [];
+  for (const seg of rawSegments) {
+    const upper = seg.replace(/\s+/g, ' ').toUpperCase();
+    const parts = upper.split(' ');
+    const looksLikePlainList =
+      parts.length > 1 &&
+      parts.every((p) => /^\d{2,4}[A-Z]?$/.test(p));
+    if (looksLikePlainList) {
+      tokens.push(...parts);
+    } else {
+      tokens.push(upper);
+    }
+  }
+  return tokens;
 }
 
 function isOperatingRoom(roomStr: string): boolean {
@@ -15605,6 +15624,17 @@ app.get('/api/reports/occupancy_charts_dashboard', async (req, res) => {
   }
 });
 
+type EarlyDischargeCaseRowLocal = {
+  room: string;
+  formattedRoom: string;
+  accommodationCategory: string;
+  name: string;
+  contractor: string;
+  responsibleOfficer: string;
+  specialty: string;
+  formattedDate: string;
+};
+
 function buildEarlyDischargeCasesZones(data: any[][], roomsText: string): {
   zones: Array<{
     zoneName: string;
@@ -15612,7 +15642,7 @@ function buildEarlyDischargeCasesZones(data: any[][], roomsText: string): {
     rowArgb: string;
     badgeColor: string;
     rowColor: string;
-    items: sheetGen.EarlyDischargeCaseRow[];
+    items: EarlyDischargeCaseRowLocal[];
   }>;
   totalCount: number;
 } {
@@ -15698,7 +15728,7 @@ function buildEarlyDischargeCasesZones(data: any[][], roomsText: string): {
     }
   }
 
-  const groupedZones: { [key: string]: sheetGen.EarlyDischargeCaseRow[] } = {};
+  const groupedZones: { [key: string]: EarlyDischargeCaseRowLocal[] } = {};
   ZONE_ORDER.forEach(z => { groupedZones[z] = []; });
 
   processedData.forEach(p => {
