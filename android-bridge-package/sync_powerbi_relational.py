@@ -8193,14 +8193,20 @@ def _count_xlsx_rows(xlsx_bytes: bytes) -> int:
         return 0
 
 
+_ec_preferred_export_mode: str = ""
+_ec_preferred_export_mode_ts: float = 0.0
+_ec_poll_fail_count: int = 0
+
+
 def fetch_elite_comply_occupancy_xlsx(
     auth: Optional[Any] = None,
 ) -> tuple[bytes, str, int]:
     """Fetches a fresh Occupancy .xlsx from Power BI using Elite-Comply's dedicated column set.
 
-    Tries ORDERED_POWERBI_COLUMNS + ELITE_COMPLY_EXTRA_COLUMNS first, then falls back cleanly
-    to ORDERED_POWERBI_COLUMNS ('standard_40') or the live report visual ('fallback_visual').
+    Caches the last working mode for 24h so a known-500 column variant (e.g. 'elite_comply')
+    doesn't waste a round-trip and emit repeated 500 warnings on every cycle.
     """
+    global _ec_preferred_export_mode, _ec_preferred_export_mode_ts
     active_auth = auth if auth is not None else (HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None)
     active_model_id, exploration_data = _get_elite_comply_model_info(auth=active_auth)
     elite_cols = list(ORDERED_POWERBI_COLUMNS) + list(ELITE_COMPLY_EXTRA_COLUMNS)
@@ -8212,6 +8218,9 @@ def fetch_elite_comply_occupancy_xlsx(
     fallback_visual = build_fallback_visual_payload(active_model_id, exploration_data)
     if fallback_visual:
         candidates.append(("fallback_visual", fallback_visual))
+
+    if _ec_preferred_export_mode and (time.time() - _ec_preferred_export_mode_ts) < 86400.0:
+        candidates.sort(key=lambda c: 0 if c[0] == _ec_preferred_export_mode else 1)
 
     last_err: Optional[Exception] = None
     for mode, payload in candidates:
@@ -8226,6 +8235,8 @@ def fetch_elite_comply_occupancy_xlsx(
             if not resp.content or len(resp.content) < 512:
                 raise ValueError(f"Empty or truncated .xlsx response ({len(resp.content)} bytes)")
             row_count = _count_xlsx_rows(resp.content)
+            _ec_preferred_export_mode = mode
+            _ec_preferred_export_mode_ts = time.time()
             return resp.content, mode, row_count
         except Exception as err:
             last_err = err
@@ -8408,7 +8419,11 @@ def poll_elite_comply_control(init_only: bool = False) -> None:
                 slot_label=f"manual-{cairo_now.strftime('%H-%M')}",
             )
     except Exception as err:
-        log(f"[Elite-Comply] Control poll warning: {err}", level="warning")
+        global _ec_session, _ec_poll_fail_count
+        _ec_session = None
+        _ec_poll_fail_count += 1
+        if _ec_poll_fail_count == 1 or _ec_poll_fail_count % 5 == 0:
+            log(f"[Elite-Comply] Control poll warning (#{_ec_poll_fail_count}): {err}", level="warning")
 
 
 def run_elite_comply_sync_job(
@@ -10475,33 +10490,42 @@ def _hmis_post_callback(payload: dict[str, Any], post_fn: Optional[Any] = None) 
         "X-VIP-Alert-Signature": sig,
     }
 
-    poster = post_fn or _hmis_get_callback_session().post
-    last_err = "no app URLs"
     ordered_bases = _order_app_base_urls_by_health(get_app_base_urls())
     for idx, base in enumerate(ordered_bases):
         url = f"{base}/api/internal/hmis-crawler-callback"
-        try:
-            res = poster(url, data=raw_bytes, headers=headers, timeout=45)
-            status = getattr(res, "status_code", 0)
-            if 200 <= status < 300:
-                _APP_NODE_DISABLED_UNTIL.pop(base, None)
-                _APP_NODE_HEALTH_CACHE[base] = (time.time(), True, "hmis")
-                return True, ""
-            body_preview = str(getattr(res, "text", ""))[:120]
-            last_err = f"HTTP {status}: {body_preview}"
-            now = time.time()
-            if status == 402 or "DEPLOYMENT_DISABLED" in body_preview:
-                _APP_NODE_DISABLED_UNTIL[base] = now + _APP_NODE_DISABLED_COOLDOWN_SEC
-                _APP_NODE_HEALTH_CACHE[base] = (now, False, "disabled")
-                next_hint = f" Failing over to {ordered_bases[idx + 1]} (cooldown {int(_APP_NODE_DISABLED_COOLDOWN_SEC)}s)." if idx + 1 < len(ordered_bases) else ""
-                log(f"[HMIS Crawler] Callback {url} {last_err}.{next_hint}", level="warning")
-            else:
-                _APP_NODE_HEALTH_CACHE[base] = (now, False, "error")
-                log(f"[HMIS Crawler] Callback {url} {last_err}", level="warning")
-        except Exception as exc:
-            last_err = str(exc)[:120]
-            _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, "error")
-            log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
+        for attempt in range(2):
+            try:
+                active_poster = post_fn or _hmis_get_callback_session().post
+                req_headers = headers if attempt == 0 else {**headers, "Connection": "close"}
+                res = active_poster(url, data=raw_bytes, headers=req_headers, timeout=(8, 25))
+                status = getattr(res, "status_code", 0)
+                if 200 <= status < 300:
+                    _APP_NODE_DISABLED_UNTIL.pop(base, None)
+                    _APP_NODE_HEALTH_CACHE[base] = (time.time(), True, "hmis")
+                    return True, ""
+                body_preview = str(getattr(res, "text", ""))[:120]
+                last_err = f"HTTP {status}: {body_preview}"
+                now = time.time()
+                if status == 402 or "DEPLOYMENT_DISABLED" in body_preview:
+                    _APP_NODE_DISABLED_UNTIL[base] = now + _APP_NODE_DISABLED_COOLDOWN_SEC
+                    _APP_NODE_HEALTH_CACHE[base] = (now, False, "disabled")
+                    next_hint = f" Failing over to {ordered_bases[idx + 1]} (cooldown {int(_APP_NODE_DISABLED_COOLDOWN_SEC)}s)." if idx + 1 < len(ordered_bases) else ""
+                    log(f"[HMIS Crawler] Callback {url} {last_err}.{next_hint}", level="warning")
+                else:
+                    _APP_NODE_HEALTH_CACHE[base] = (now, False, "error")
+                    log(f"[HMIS Crawler] Callback {url} {last_err}", level="warning")
+                break
+            except Exception as exc:
+                last_err = str(exc)[:120]
+                if post_fn is None:
+                    global _hmis_callback_session
+                    with _hmis_lock:
+                        _hmis_callback_session = None
+                if attempt == 0:
+                    log(f"[HMIS Crawler] Callback {url} transient error ({type(exc).__name__}); retrying on fresh socket...", level="warning")
+                    continue
+                _APP_NODE_HEALTH_CACHE[base] = (time.time(), False, "error")
+                log(f"[HMIS Crawler] Callback {url} error: {exc}", level="warning")
     return False, last_err
 
 
@@ -10987,6 +11011,41 @@ def hmis_execute_nurse_discharge_action(
             err_msg = f"Unable to discharge (patient invoice may still be open): {err_msg}"
         log(f"[HMIS Discharge] FAILED | action={act} | mrn={mrn} | bed={bed} | {err_msg}", level="warning")
         return {"ok": False, "dryRun": False, "action": act, "actionLabel": label, "patientName": pname, "mrn": mrn, "bed": bed, "message": err_msg}
+
+
+def hmis_execute_nurse_discharge_batch(
+    cases: list[dict[str, Any]],
+    action: str,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Executes a Nurse Discharge action across multiple selected patients (respects HMIS_DISCHARGE_ACTIONS_DRY_RUN)."""
+    t0 = time.monotonic()
+    act = str(action or "").strip().lower()
+    label = _HMIS_DISCHARGE_LABELS.get(act, act)
+    results: list[dict[str, Any]] = []
+    ok_count = 0
+    fail_count = 0
+    for c in cases if isinstance(cases, list) else []:
+        if not isinstance(c, dict):
+            continue
+        r = hmis_execute_nurse_discharge_action(c, act, requested_by=requested_by)
+        results.append(r)
+        if r.get("ok"):
+            ok_count += 1
+        else:
+            fail_count += 1
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    return {
+        "ok": fail_count == 0 and ok_count > 0,
+        "dryRun": HMIS_DISCHARGE_ACTIONS_DRY_RUN,
+        "action": act,
+        "actionLabel": label,
+        "total": len(results),
+        "okCount": ok_count,
+        "failCount": fail_count,
+        "elapsedMs": elapsed_ms,
+        "results": results,
+    }
 
 
 def hmis_list_nurse_inpatients(search: str = "") -> list[dict[str, Any]]:
@@ -11983,6 +12042,57 @@ def hmis_pi_search(query: str) -> list[dict[str, Any]]:
     return _hmis_pi_enrich_beds(out[:15])
 
 
+def _hmis_pi_extract_lines_and_totals(
+    hdr: dict[str, Any],
+    inv_kind: str = "inpatient",
+) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """Extracts active invoice lines from InvoiceDetails (or fallback keys) and computes exact HMIS totals."""
+    raw_lines = hdr.get("InvoiceDetails") or hdr.get("PatientInvoiceDetails") or hdr.get("Details") or []
+    all_lines = [ln for ln in raw_lines if isinstance(ln, dict) and not ln.get("IsRemoved")]
+    fb_before = 0.0
+    fb_disc = 0.0
+    fb_after = 0.0
+    fb_pat = 0.0
+    fb_comp = 0.0
+    for ln in all_lines:
+        qty = float(ln.get("Qty") if ln.get("Qty") is not None else (ln.get("LineQuantity") if ln.get("LineQuantity") is not None else (ln.get("Quantity") or 1)))
+        up = float(ln.get("LinePrice") or ln.get("Price") or 0)
+        orig = float(ln.get("OriginalAmount") or ln.get("NetAmount") or (qty * up))
+        disc_ln = float(ln.get("ContractDiscount") or 0) + float(ln.get("TotalOtherDiscountValue") or 0)
+        after_ln = float(
+            ln.get("LinePriceAfterContractDiscount")
+            if ln.get("LinePriceAfterContractDiscount") is not None
+            else (ln.get("NetAmount") if ln.get("NetAmount") is not None else max(0.0, orig - disc_ln))
+        )
+        ps, cs = _hmis_invoice_line_shares(ln, inv_kind)
+        fb_before += orig
+        fb_disc += disc_ln
+        fb_after += after_ln
+        fb_pat += ps
+        fb_comp += cs
+
+    tot_sf, _, _, tot_ms, _, _ = _hmis_invoice_fees(hdr)
+    gross = float(hdr.get("InvoiceTotal") or hdr.get("OriginalTotal") or fb_before)
+    disc = float(hdr.get("TotalContractDiscount") or fb_disc)
+    net = float(hdr.get("InvoiceNetAmount") or hdr.get("TotalNetAmount") or (fb_after + tot_sf + tot_ms))
+    comp = float(hdr.get("CompanyShareAfterDiscount") or hdr.get("CompanyShare") or fb_comp)
+    pat = float(hdr.get("PatientShareAfterDiscount") or hdr.get("PatientShare") or fb_pat)
+    paid = float(hdr.get("TotalPayments") or hdr.get("PaidAmount") or 0)
+    rem_raw = hdr.get("CurrentRemaining") if hdr.get("CurrentRemaining") is not None else hdr.get("TotalRemainingPaid")
+    rem = float(rem_raw) if rem_raw is not None else max(0.0, (pat if pat > 0 else net) - paid)
+    return all_lines, {
+        "gross": gross,
+        "disc": disc,
+        "tot_sf": tot_sf,
+        "tot_ms": tot_ms,
+        "net": net,
+        "comp": comp,
+        "pat": pat,
+        "paid": paid,
+        "rem": rem,
+    }
+
+
 def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optional[tuple[str, str]]]:
     """Fetches a read-only section for a Patient Invoice. Returns (text, optional_(filename, html_str))."""
     sec = str(section or "summary").strip().lower()
@@ -12023,44 +12133,18 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
                 rem_so = None
         lines: list[str] = []
         if isinstance(hdr, dict):
-            # Line-level fallback aggregation when header summary fields are 0
-            details = hdr.get("PatientInvoiceDetails") or hdr.get("Details") or []
-            fb_before = 0.0
-            fb_disc = 0.0
-            fb_after = 0.0
-            fb_pat = 0.0
-            fb_comp = 0.0
-            for ln in details if isinstance(details, list) else []:
-                if not isinstance(ln, dict):
-                    continue
-                orig = float(ln.get("OriginalAmount") or (float(ln.get("LinePrice") or ln.get("Price") or 0) * float(ln.get("Quantity") or 1)))
-                net_ln = float(ln.get("NetAmount") if ln.get("NetAmount") is not None else orig)
-                disc_ln = float(ln.get("ContractDiscount") or max(0.0, orig - net_ln))
-                ps, cs = _hmis_invoice_line_shares(ln, "inpatient")
-                fb_before += orig
-                fb_disc += disc_ln
-                fb_after += net_ln
-                fb_pat += ps
-                fb_comp += cs
-
-            tot_sf, _, _, tot_ms, _, _ = _hmis_invoice_fees(hdr)
-            gross = float(hdr.get("InvoiceTotal") or hdr.get("OriginalTotal") or fb_before)
-            disc = float(hdr.get("TotalContractDiscount") or fb_disc)
-            net = float(hdr.get("InvoiceNetAmount") or hdr.get("TotalNetAmount") or (fb_after + tot_sf + tot_ms))
-            comp = float(hdr.get("CompanyShareAfterDiscount") or hdr.get("CompanyShare") or fb_comp)
-            pat = float(hdr.get("PatientShareAfterDiscount") or hdr.get("PatientShare") or fb_pat)
-            paid = float(hdr.get("TotalPayments") or hdr.get("PaidAmount") or 0)
-            rem = float(hdr.get("CurrentRemaining") if hdr.get("CurrentRemaining") is not None else (hdr.get("TotalRemainingPaid") if hdr.get("TotalRemainingPaid") is not None else max(0.0, pat - paid)))
+            bed_lbl = str(inv.get("bed") or hdr.get("BedName_EN") or hdr.get("BedName") or "").strip()
+            unit_lbl = str(inv.get("structure") or hdr.get("FloorStructureName_EN") or "").strip()
+            is_er_inv = bool(inv.get("isEr")) or _hmis_is_er_case(unit_lbl, bed_lbl, inv.get("visitTypeGuid") or hdr.get("VisitTypeGUID"))
+            is_adm_inv = bool(inv.get("isAdmitted")) if "isAdmitted" in inv else bool(bed_lbl)
+            inv_kind = "er" if is_er_inv else "inpatient"
+            all_lines, totals = _hmis_pi_extract_lines_and_totals(hdr, inv_kind=inv_kind)
 
             inv_code = str(hdr.get("PatientInvoiceCode") or hdr.get("SeqID") or hdr.get("InvoiceNumber") or inv.get("invoiceNo") or "Draft / Open").strip()
             status = str(hdr.get("InvoiceStatus") or hdr.get("Status") or inv.get("status") or "N/A").strip()
             contractor = str(hdr.get("ContractorName") or hdr.get("ContractorType") or inv.get("contractor") or ("Cash" if str(hdr.get("FinancialStatusGUID") or "") == "Cash" else "—")).strip()
-            bed_lbl = str(inv.get("bed") or hdr.get("BedName_EN") or hdr.get("BedName") or "").strip()
-            unit_lbl = str(inv.get("structure") or hdr.get("FloorStructureName_EN") or "").strip()
 
             lines.append(f"• Invoice #: {inv_code}")
-            is_er_inv = bool(inv.get("isEr")) or _hmis_is_er_case(unit_lbl, bed_lbl, inv.get("visitTypeGuid"))
-            is_adm_inv = bool(inv.get("isAdmitted")) if "isAdmitted" in inv else bool(bed_lbl)
             if bed_lbl:
                 er_prefix = "ER — " if is_er_inv else ""
                 lines.append(f"• Bed: {er_prefix}{bed_lbl}" + (f" ({unit_lbl})" if unit_lbl else ""))
@@ -12071,19 +12155,20 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
             lines.extend([
                 f"• Status: {status}",
                 f"• Contractor: {contractor}",
-                f"• Gross Total: {hmis_format_money(gross)} EGP",
-                f"• Discount: {hmis_format_money(disc)} EGP",
+                f"• Line Items: {len(all_lines)}",
+                f"• Gross Total: {hmis_format_money(totals['gross'])} EGP",
+                f"• Discount: {hmis_format_money(totals['disc'])} EGP",
             ])
-            if tot_sf > 0:
-                lines.append(f"• Service Fees: {hmis_format_money(tot_sf)} EGP")
-            if tot_ms > 0:
-                lines.append(f"• Medical Stamp: {hmis_format_money(tot_ms)} EGP")
+            if totals["tot_sf"] > 0:
+                lines.append(f"• Service Fees: {hmis_format_money(totals['tot_sf'])} EGP")
+            if totals["tot_ms"] > 0:
+                lines.append(f"• Medical Stamp: {hmis_format_money(totals['tot_ms'])} EGP")
             lines.extend([
-                f"• Net Total: {hmis_format_money(net)} EGP",
-                f"• Company Share: {hmis_format_money(comp)} EGP",
-                f"• Patient Share: {hmis_format_money(pat)} EGP",
-                f"• Paid: {hmis_format_money(paid)} EGP",
-                f"• Remaining Balance: {hmis_format_money(rem)} EGP",
+                f"• Net Total: {hmis_format_money(totals['net'])} EGP",
+                f"• Company Share: {hmis_format_money(totals['comp'])} EGP",
+                f"• Patient Share: {hmis_format_money(totals['pat'])} EGP",
+                f"• Paid: {hmis_format_money(totals['paid'])} EGP",
+                f"• Remaining Balance: {hmis_format_money(totals['rem'])} EGP",
             ])
             if hdr.get("Notes") or hdr.get("InvoiceNotes"):
                 lines.append(f"• Note: {str(hdr.get('Notes') or hdr.get('InvoiceNotes')).strip()[:200]}")
@@ -12167,23 +12252,31 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
         return ("\n".join(lines) or "No log entries found."), None
 
     if sec == "print_html":
-        hdr = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=60)
+        hdr = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=60) if eguid else None
         if isinstance(hdr, list) and hdr:
             hdr = hdr[0]
         if not isinstance(hdr, dict):
             return "Unable to load printable invoice header.", None
         logo_uri = _hmis_fetch_logo_data_uri()
-        pinfo = {"EnglishFullName": inv.get("patientName") or "", "PatientBarcode": inv.get("mrn") or ""}
-        sec_html = _hmis_build_invoice_section(logo_uri, pinfo, hdr, "inpatient")
+        is_er_inv = bool(inv.get("isEr")) or _hmis_is_er_case(inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid") or hdr.get("VisitTypeGUID"))
+        inv_kind = "er" if is_er_inv else "inpatient"
+        all_lines, _totals = _hmis_pi_extract_lines_and_totals(hdr, inv_kind=inv_kind)
+        pinfo = {
+            "EnglishFullName": inv.get("patientName") or hdr.get("EnglishFullName") or "",
+            "PatientBarcode": inv.get("mrn") or hdr.get("PatientBarcode") or "",
+            "FinancialStatusGUID": hdr.get("FinancialStatusGUID") or "",
+            "ContractorName": hdr.get("ContractorName") or inv.get("contractor") or "",
+        }
+        sec_html = _hmis_build_invoice_section(logo_uri, pinfo, inv_kind, hdr, all_lines)
         doc_html = hmis_combine_category_html(
-            f"Invoice — {inv.get('patientName') or inv.get('mrn')}",
-            "Patient Invoice",
+            f"{'ER ' if is_er_inv else ''}Invoice — {inv.get('patientName') or inv.get('mrn')}",
+            "ER Invoice" if is_er_inv else "Inpatient Invoice",
             str(inv.get("patientName") or ""),
             str(inv.get("mrn") or ""),
             [("Invoice", sec_html)],
         )
-        fname = f"Invoice_{hmis_sanitize_filename(str(inv.get('mrn') or inv.get('invoiceNo') or 'patient'))}.html"
-        return "Printable HTML invoice generated and attached.", (fname, doc_html)
+        fname = f"{'ER_' if is_er_inv else ''}Invoice_{hmis_sanitize_filename(str(inv.get('mrn') or inv.get('invoiceNo') or 'patient'))}.html"
+        return f"Printable HTML invoice generated ({len(all_lines)} line items) and sent directly to Telegram.", (fname, doc_html)
 
     return f"Unsupported invoice section: {sec}", None
 
@@ -12200,6 +12293,7 @@ _HMIS_INVOICE_ACTION_LABELS: Final[dict[str, str]] = {
 
 def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str = "") -> dict[str, Any]:
     """Executes Approve / Close / Reopen / Accountant / FullRecalc / PartialRecalc on live HMIS Billing."""
+    t0 = time.monotonic()
     act = str(action or "").strip().lower()
     label = _HMIS_INVOICE_ACTION_LABELS.get(act, act)
     iguid = str(inv.get("invoiceGuid") or "").strip()
@@ -12210,6 +12304,15 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
 
     if act not in _HMIS_INVOICE_ACTION_LABELS:
         return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"Unsupported action: {act}"}
+    if not iguid and eguid and act in ("approve", "full_recalc", "partial_recalc", "accountant"):
+        try:
+            hdr_lookup = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=30)
+            if isinstance(hdr_lookup, list) and hdr_lookup:
+                hdr_lookup = hdr_lookup[0]
+            if isinstance(hdr_lookup, dict):
+                iguid = str(hdr_lookup.get("PatientInvoiceGUID") or hdr_lookup.get("InvoiceGUID") or "").strip()
+        except Exception:
+            pass
     if not iguid and act in ("approve", "full_recalc", "partial_recalc", "accountant"):
         return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": "Missing PatientInvoiceGUID."}
     if not eguid and act in ("close", "reopen"):
@@ -12217,7 +12320,8 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
 
     log(f"[HMIS Invoice] {label} by chat={requested_by} | mrn={mrn} | inv={iguid} | dry_run={HMIS_INVOICE_ACTIONS_DRY_RUN}")
     if HMIS_INVOICE_ACTIONS_DRY_RUN:
-        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"[DRY-RUN] Would execute {label} for {pname} ({mrn})."}
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": True, "dryRun": True, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "elapsedMs": elapsed_ms, "message": f"[DRY-RUN] Would execute {label} for {pname} ({mrn})."}
 
     try:
         _tok, uid = _hmis_get_token_info(force_refresh=False)
@@ -12260,9 +12364,26 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
         else:
             _hmis_get_json("BillingModule/api/PatientInvoice/PartialReCalculate", {"invoiceGUID": iguid}, timeout=60)
             msg = "Partial invoice recalculation completed."
-        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": msg}
+
+        if act in ("full_recalc", "partial_recalc") and eguid:
+            with _hmis_cache_lock:
+                _hmis_episode_cache.clear()
+            try:
+                refreshed = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=45)
+                if isinstance(refreshed, list) and refreshed:
+                    refreshed = refreshed[0]
+                if isinstance(refreshed, dict):
+                    is_er_r = bool(inv.get("isEr")) or _hmis_is_er_case(inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid") or refreshed.get("VisitTypeGUID"))
+                    _, tot_r = _hmis_pi_extract_lines_and_totals(refreshed, inv_kind="er" if is_er_r else "inpatient")
+                    msg += f" Updated Net: {hmis_format_money(tot_r['net'])} EGP | Remaining: {hmis_format_money(tot_r['rem'])} EGP."
+            except Exception:
+                pass
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": True, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "elapsedMs": elapsed_ms, "message": f"{msg} ({elapsed_ms}ms)"}
     except Exception as exc:
-        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": str(exc)[:220]}
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "elapsedMs": elapsed_ms, "message": str(exc)[:220]}
 
 
 def hmis_pi_execute_note(inv: dict[str, Any], note_text: str, requested_by: str = "") -> dict[str, Any]:
@@ -12339,6 +12460,39 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 "chatId": chat_id,
                 "statusMessageId": payload.get("statusMessageId"),
                 **result,
+            })
+            return
+
+        if action == "nurse_discharge_batch_exec":
+            cases = payload.get("cases") if isinstance(payload.get("cases"), list) else []
+            act = str(payload.get("action") or "").strip()
+            requested_by = str(payload.get("requestedByChatId") or chat_id)
+            batch_res = hmis_execute_nurse_discharge_batch(cases, act, requested_by=requested_by)
+            if _hmis_get_tg_token():
+                icon = "🧪" if batch_res.get("dryRun") else ("✅" if batch_res.get("failCount") == 0 else "⚠️")
+                lines = [
+                    f"{icon} Batch {batch_res.get('actionLabel')} ({batch_res.get('okCount')}/{batch_res.get('total')} succeeded · {batch_res.get('elapsedMs')}ms)",
+                ]
+                for r in (batch_res.get("results") or [])[:15]:
+                    st_ic = "✅" if r.get("ok") else "❌"
+                    lines.append(f"{st_ic} {r.get('bed') or 'Bed'} — {r.get('patientName') or r.get('mrn')}: {str(r.get('message') or '')[:90]}")
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔄 Refresh List", "callback_data": f"cc:nd_r:{session_id}"},
+                            {"text": "❌ Close", "callback_data": f"cc:nd_x:{session_id}"},
+                        ]
+                    ]
+                }
+                ok_d, _ = _hmis_edit_or_send_telegram_text_direct(chat_id, "\n".join(lines), payload.get("statusMessageId"), reply_markup=markup)
+                if ok_d:
+                    return
+            _hmis_post_callback({
+                "event": "nurse_discharge_batch_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "statusMessageId": payload.get("statusMessageId"),
+                **batch_res,
             })
             return
 
@@ -12956,12 +13110,15 @@ _hmis_sync_control_dirty = threading.Event()
 _hmis_ec_control_dirty = threading.Event()
 _hmis_worker_thread: Optional[threading.Thread] = None
 _hmis_worker_last_ok_ts: float = 0.0
+_hmis_poll_fail_count: int = 0
+_hmis_last_fortinet_heal_ts: float = 0.0
 
 
 def _hmis_poll_all_control_nodes_once() -> None:
     """Single batched PostgREST metadata poll for HMIS queue + sync_control + elite_comply_control (~48% fewer Supabase calls).
-    NOTE: sync_control / elite_comply_control MUST run on the main thread because Env Push / OTA / Restart call sys.exit().
+    Resets stale HTTPS sessions on transport failure and auto-heals Fortinet captive portal after 3 consecutive errors.
     """
+    global _hmis_worker_last_ok_ts, _hmis_poll_fail_count, _hmis_last_fortinet_heal_ts, _supabase_session
     if not SUPABASE_KEY:
         return
     try:
@@ -12969,12 +13126,14 @@ def _hmis_poll_all_control_nodes_once() -> None:
         in_csv = ",".join(_HMIS_BATCH_POLL_PATHS)
         meta = session.get(
             f"{SUPABASE_REST_URL}?path=in.({in_csv})&select=path,updated_at",
-            timeout=8,
+            timeout=(5, 10),
             verify=SUPABASE_SSL_VERIFY,
         )
         if meta.status_code != 200:
             return
-        global _hmis_worker_last_ok_ts
+        if _hmis_poll_fail_count > 0:
+            log(f"[HMIS Crawler] Outbound Supabase poll recovered after {_hmis_poll_fail_count} transient error(s).")
+            _hmis_poll_fail_count = 0
         _hmis_worker_last_ok_ts = time.time()
         rows = meta.json() or []
         changed: set[str] = set()
@@ -12995,7 +13154,18 @@ def _hmis_poll_all_control_nodes_once() -> None:
         if "settings/elite_comply_control" in changed:
             _hmis_ec_control_dirty.set()
     except Exception as exc:
-        log(f"[HMIS Crawler] Batched poll warn: {exc}", level="warning")
+        _supabase_session = None
+        _hmis_poll_fail_count += 1
+        if _hmis_poll_fail_count == 1 or _hmis_poll_fail_count % 5 == 0:
+            log(f"[HMIS Crawler] Batched poll warn (#{_hmis_poll_fail_count}): {exc}", level="warning")
+        now_t = time.time()
+        if _hmis_poll_fail_count >= 3 and (now_t - _hmis_last_fortinet_heal_ts) >= 120.0:
+            _hmis_last_fortinet_heal_ts = now_t
+            try:
+                log("[HMIS Crawler] 3+ outbound Supabase failures; running Fortinet auto-reconnect...", level="warning")
+                fortinet_reconnect()
+            except Exception as f_exc:
+                log(f"[HMIS Crawler] Fortinet auto-reconnect warn: {f_exc}", level="warning")
 
 
 def _hmis_crawler_worker_loop() -> None:

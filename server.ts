@@ -17,6 +17,7 @@ import {
   buildDoctorCallPatientListView,
   buildDoctorCallRecentView,
   buildHmisPdfButtonMarkup,
+  buildNurseDischargeBatchConfirmView,
   buildNurseDischargeCaseView,
   buildNurseDischargeConfirmView,
   buildNurseDischargeListView,
@@ -21949,13 +21950,100 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'nd_b') {
         const next = await store.saveSession({ ...session, step: 'nd_list', pendingDischargeAction: undefined });
-        const view = buildNurseDischargeListView(next, 0);
+        const view = buildNurseDischargeListView(next, next.ndPage ?? 0);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'List', editMessageId: msgId };
       }
       if (op === 'nd_pg') {
         const pg = Number(arg) || 0;
-        const view = buildNurseDischargeListView(session, pg);
+        const next = await store.saveSession({ ...session, ndPage: pg });
+        const view = buildNurseDischargeListView(next, pg);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'nd_mt') {
+        const next = await store.saveSession({
+          ...session,
+          step: 'nd_list',
+          ndMultiMode: !session.ndMultiMode,
+          ndSelectedIndices: [],
+          pendingDischargeAction: undefined,
+        });
+        const view = buildNurseDischargeListView(next, next.ndPage ?? 0);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: next.ndMultiMode ? 'Multi-Select ON' : 'Single Mode',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'nd_tg') {
+        const idx = Number(arg);
+        const cur = new Set(Array.isArray(session.ndSelectedIndices) ? session.ndSelectedIndices : []);
+        if (Number.isInteger(idx) && idx >= 0 && idx < (session.nurseDischargeCases?.length || 0)) {
+          if (cur.has(idx)) cur.delete(idx);
+          else cur.add(idx);
+        }
+        const next = await store.saveSession({
+          ...session,
+          ndMultiMode: true,
+          ndSelectedIndices: Array.from(cur).sort((a, b) => a - b),
+        });
+        const view = buildNurseDischargeListView(next, next.ndPage ?? 0);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `${cur.size} selected`, editMessageId: msgId };
+      }
+      if (op === 'nd_sa') {
+        const pg = Number(arg) || 0;
+        const cases = session.nurseDischargeCases || [];
+        const start = pg * 12;
+        const cur = new Set(Array.isArray(session.ndSelectedIndices) ? session.ndSelectedIndices : []);
+        for (let i = start; i < Math.min(cases.length, start + 12); i++) {
+          cur.add(i);
+        }
+        const next = await store.saveSession({
+          ...session,
+          ndMultiMode: true,
+          ndPage: pg,
+          ndSelectedIndices: Array.from(cur).sort((a, b) => a - b),
+        });
+        const view = buildNurseDischargeListView(next, pg);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `${cur.size} selected`, editMessageId: msgId };
+      }
+      if (op === 'nd_sc') {
+        const next = await store.saveSession({ ...session, ndMultiMode: true, ndSelectedIndices: [] });
+        const view = buildNurseDischargeListView(next, next.ndPage ?? 0);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Cleared', editMessageId: msgId };
+      }
+      if (op === 'nd_ba') {
+        const act = arg as HmisNurseDischargeAction;
+        const next = await store.saveSession({ ...session, step: 'nd_confirm', pendingDischargeAction: act });
+        const view = buildNurseDischargeBatchConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm batch', editMessageId: msgId };
+      }
+      if (op === 'nd_bc') {
+        const act = arg as HmisNurseDischargeAction;
+        const cases = session.nurseDischargeCases || [];
+        const eligible = (Array.isArray(session.ndSelectedIndices) ? session.ndSelectedIndices : [])
+          .map((i) => cases[i])
+          .filter((c) => c && getAllowedDischargeActions(c).includes(act));
+        if (eligible.length === 0) {
+          return { replyText: 'No selected patients are eligible for this action. Please refresh.', callbackToast: 'None eligible' };
+        }
+        await store.saveSession({ ...session, step: 'fetching', statusMessageId: msgId ?? session.statusMessageId });
+        await store.enqueueJob({
+          action: 'nurse_discharge_batch_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            cases: eligible,
+            action: act,
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return {
+          replyText: `⏳ Executing Batch ${formatNurseDischargeActionLabel(act)} for ${eligible.length} patient(s) in HMIS Nurse Portal...`,
+          callbackToast: `Executing (${eligible.length})...`,
+          editMessageId: msgId,
+        };
       }
       if (op === 'nd_p') {
         const idx = Number(arg);
@@ -23907,6 +23995,41 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
         }
       }
       await telegramBotService.sendMessage(chatId, finalText, undefined, replyMarkup);
+      return res.json({ success: true, event, ok });
+    }
+
+    if (event === 'nurse_discharge_batch_result') {
+      const ok = Boolean(body.ok);
+      const dryRun = Boolean(body.dryRun);
+      const actLabel = String(body.actionLabel || body.action || 'Batch Discharge');
+      const okCount = Number(body.okCount || 0);
+      const total = Number(body.total || 0);
+      const elapsedMs = Number(body.elapsedMs || 0);
+      const results = Array.isArray(body.results) ? body.results : [];
+      const icon = dryRun ? '🧪' : ok ? '✅' : '⚠️';
+      const lines = [`${icon} Batch ${actLabel} (${okCount}/${total} succeeded · ${elapsedMs}ms)`];
+      results.slice(0, 15).forEach((r: any) => {
+        const st = r?.ok ? '✅' : '❌';
+        lines.push(`${st} ${r?.bed || 'Bed'} — ${r?.patientName || r?.mrn}: ${String(r?.message || '').slice(0, 90)}`);
+      });
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '🔄 Refresh List', callback_data: `cc:nd_r:${sessionId}` },
+            { text: '❌ Close', callback_data: `cc:nd_x:${sessionId}` },
+          ],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, lines.join('\n'), replyMarkup);
+          return res.json({ success: true, event, ok });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, lines.join('\n'), undefined, replyMarkup);
       return res.json({ success: true, event, ok });
     }
 

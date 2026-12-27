@@ -147,6 +147,9 @@ export interface HmisCrawlerSession {
   nurseDischargeSearch?: string;
   selectedDischargeIdx?: number;
   pendingDischargeAction?: HmisNurseDischargeAction;
+  ndMultiMode?: boolean;
+  ndSelectedIndices?: number[];
+  ndPage?: number;
   doctorCallPatients?: HmisDoctorCallPatient[];
   doctorCallGroups?: HmisDoctorCallGroup[];
   doctorCallSearch?: string;
@@ -166,6 +169,7 @@ export interface HmisCrawlerJob {
     | 'quick_fetch'
     | 'nurse_discharge_list'
     | 'nurse_discharge_exec'
+    | 'nurse_discharge_batch_exec'
     | 'nurse_doctor_call_patients'
     | 'nurse_doctor_call_exec'
     | 'nurse_doctor_call_recent'
@@ -765,6 +769,12 @@ export function buildNurseDischargeListView(
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const cases = session.nurseDischargeCases || [];
+  const multiMode = Boolean(session.ndMultiMode);
+  const selectedSet = new Set(
+    (Array.isArray(session.ndSelectedIndices) ? session.ndSelectedIndices : []).filter(
+      (i) => Number.isInteger(i) && i >= 0 && i < cases.length
+    )
+  );
   const medCount = cases.filter((c) => c.admissionStatus === 'MedicalDischarge').length;
   const finCount = cases.filter((c) => c.admissionStatus === 'FinancialDischarge').length;
   const searchNote = session.nurseDischargeSearch
@@ -775,7 +785,9 @@ export function buildNurseDischargeListView(
   const lines = [
     `🏥 HMIS Nurse Portal — Discharge Cases (${cases.length}${pageNote})${searchNote}`,
     `• 🟡 Medical Discharge: ${medCount} · 🟢 Financial Discharge: ${finCount}`,
-    cases.length > 0
+    multiMode
+      ? `☑️ Multi-Select Mode (${selectedSet.size} selected) — tap patients to toggle, then pick a batch action:`
+      : cases.length > 0
       ? 'Tap a patient below to see valid discharge actions:'
       : 'No active Medical/Financial Discharge cases match.',
   ];
@@ -784,24 +796,97 @@ export function buildNurseDischargeListView(
     const badge = c.admissionStatus === 'FinancialDischarge' ? '🟢 Fin' : '🟡 Med';
     const isEr = Boolean(c.isEr) || /\ber\b|emergency|observation|triage|طوارئ/i.test(`${c.structure || ''} ${c.bed || ''}`);
     const bed = `${isEr ? 'ER ' : ''}${c.bed || 'Bed'}`.slice(0, 15);
-    const nm = (c.name || c.nameEn || c.mrn || 'Patient').slice(0, 22);
+    const nm = (c.name || c.nameEn || c.mrn || 'Patient').slice(0, 20);
+    const check = multiMode ? (selectedSet.has(origIdx) ? '☑️ ' : '⬜ ') : '';
     rows.push([
       {
-        text: `${badge} | ${bed} — ${nm}`,
-        callback_data: `cc:nd_p:${sid}:${origIdx}`,
+        text: `${check}${badge} | ${bed} — ${nm}`,
+        callback_data: multiMode ? `cc:nd_tg:${sid}:${origIdx}` : `cc:nd_p:${sid}:${origIdx}`,
       },
     ]);
   });
   const navRow = buildPaginationRow(`cc:nd_pg:${sid}`, page, totalPages);
   if (navRow) rows.push(navRow);
+
+  if (multiMode) {
+    const selCases = Array.from(selectedSet).map((i) => cases[i]).filter(Boolean);
+    const eligiblePhys = selCases.filter((c) => getAllowedDischargeActions(c).includes('physical_discharge')).length;
+    const eligibleCancelMed = selCases.filter((c) => getAllowedDischargeActions(c).includes('cancel_medical')).length;
+    const eligibleCancelFin = selCases.filter((c) => getAllowedDischargeActions(c).includes('cancel_financial')).length;
+    const batchRow: Array<{ text: string; callback_data: string }> = [];
+    if (eligiblePhys > 0) {
+      batchRow.push({ text: `🚪 Physical (${eligiblePhys})`, callback_data: `cc:nd_ba:${sid}:physical_discharge` });
+    }
+    if (eligibleCancelMed > 0) {
+      batchRow.push({ text: `↩️ Cancel Med (${eligibleCancelMed})`, callback_data: `cc:nd_ba:${sid}:cancel_medical` });
+    }
+    if (eligibleCancelFin > 0) {
+      batchRow.push({ text: `↩️ Cancel Fin (${eligibleCancelFin})`, callback_data: `cc:nd_ba:${sid}:cancel_financial` });
+    }
+    if (batchRow.length > 0) rows.push(batchRow);
+    rows.push([
+      { text: '☑️ Select Page', callback_data: `cc:nd_sa:${sid}:${page}` },
+      { text: '🧹 Clear', callback_data: `cc:nd_sc:${sid}` },
+      { text: '1️⃣ Single Mode', callback_data: `cc:nd_mt:${sid}` },
+    ]);
+  } else {
+    rows.push([
+      { text: '☑️ Multi-Select', callback_data: `cc:nd_mt:${sid}` },
+      { text: '🔎 Search Room/MRN', callback_data: `cc:nd_s:${sid}` },
+    ]);
+  }
   rows.push([
-    { text: '🔎 Search Room/MRN', callback_data: `cc:nd_s:${sid}` },
     { text: '🔄 Refresh', callback_data: `cc:nd_r:${sid}` },
+    { text: '❌ Close', callback_data: `cc:nd_x:${sid}` },
   ]);
-  rows.push([{ text: '❌ Close', callback_data: `cc:nd_x:${sid}` }]);
   return {
     text: lines.join('\n'),
     replyMarkup: { inline_keyboard: rows },
+  };
+}
+
+export function buildNurseDischargeBatchConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const cases = session.nurseDischargeCases || [];
+  const act = session.pendingDischargeAction;
+  if (!act) return buildNurseDischargeListView(session, session.ndPage ?? 0);
+  const selectedIndices = (Array.isArray(session.ndSelectedIndices) ? session.ndSelectedIndices : []).filter(
+    (i) => Number.isInteger(i) && i >= 0 && i < cases.length
+  );
+  const eligible = selectedIndices
+    .map((i) => cases[i])
+    .filter((c) => c && getAllowedDischargeActions(c).includes(act));
+  if (eligible.length === 0) {
+    return buildNurseDischargeListView(session, session.ndPage ?? 0);
+  }
+  const label = formatNurseDischargeActionLabel(act);
+  const warn =
+    act === 'physical_discharge'
+      ? '\n\n⚠️ This closes each HMIS episode and marks beds VacantDirty (no patient SMS sent).'
+      : '\n\nThis updates live HMIS Nurse Portal orders immediately for all listed patients.';
+  const listLines = eligible.slice(0, 15).map((c, idx) => `${idx + 1}. ${c.bed || 'Bed'} | ${c.mrn || 'N/A'} — ${c.name || c.nameEn || 'Patient'}`);
+  if (eligible.length > 15) {
+    listLines.push(`...and ${eligible.length - 15} more`);
+  }
+  const text = [
+    `⚠️ Confirm Batch ${label} (${eligible.length} patient${eligible.length === 1 ? '' : 's'})`,
+    '',
+    ...listLines,
+    warn,
+  ].join('\n');
+  return {
+    text,
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: `✅ Confirm Batch (${eligible.length})`, callback_data: `cc:nd_bc:${sid}:${act}` },
+          { text: '⬅️ Back', callback_data: `cc:nd_b:${sid}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:nd_x:${sid}` }],
+      ],
+    },
   };
 }
 

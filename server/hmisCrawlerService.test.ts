@@ -7,6 +7,7 @@ import {
   buildDoctorCallRecentView,
   buildEpisodePickerView,
   buildHmisPdfButtonMarkup,
+  buildNurseDischargeBatchConfirmView,
   buildNurseDischargeCaseView,
   buildNurseDischargeConfirmView,
   buildNurseDischargeListView,
@@ -434,6 +435,34 @@ describe('hmisCrawlerService helpers', () => {
     expect(sFiltered.replyMarkup.inline_keyboard[0][0].callback_data).toBe('cc:pp_cs:pp_12345678:25');
 
     for (const v of [rPage0, rPage5, rFiltered, sFiltered]) {
+      for (const b of v.replyMarkup.inline_keyboard.flat()) {
+        expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
+    }
+
+    // Verify Multi-Select Nurse Discharge UI & batch eligibility filtering
+    const ndMultiSession: HmisCrawlerSession = {
+      ...ndErSession,
+      ndMultiMode: true,
+      ndSelectedIndices: [0, 1],
+      pendingDischargeAction: 'physical_discharge',
+      nurseDischargeCases: [
+        { ...ndErSession.nurseDischargeCases![0], admissionStatus: 'MedicalDischarge', hasDischargeRequest: false },
+        { ...ndErSession.nurseDischargeCases![0], episodeGuid: 'ep-fin', bed: 'Room 402', structure: 'Floor 4', isEr: false, admissionStatus: 'FinancialDischarge', hasDischargeRequest: true },
+      ],
+    };
+    const multiList = buildNurseDischargeListView(ndMultiSession, 0);
+    const multiCbs = multiList.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(multiList.text).toContain('Multi-Select Mode (2 selected)');
+    expect(multiCbs).toContain('cc:nd_tg:nd_er12345:0');
+    expect(multiCbs).toContain('cc:nd_ba:nd_er12345:physical_discharge');
+    expect(multiCbs).toContain('cc:nd_ba:nd_er12345:cancel_medical');
+    expect(multiCbs).toContain('cc:nd_ba:nd_er12345:cancel_financial');
+    const batchConfirm = buildNurseDischargeBatchConfirmView(ndMultiSession);
+    expect(batchConfirm.text).toContain('Confirm Batch');
+    expect(batchConfirm.text).toContain('(1 patient)');
+    expect(batchConfirm.text).toContain('Room 402');
+    for (const v of [multiList, batchConfirm]) {
       for (const b of v.replyMarkup.inline_keyboard.flat()) {
         expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
       }
