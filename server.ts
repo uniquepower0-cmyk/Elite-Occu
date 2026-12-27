@@ -25248,9 +25248,9 @@ async function executeScheduledWhatsAppReports(params: {
       } else if (itemKey === 'early_discharge_cases') {
         // Refresh the latest settings/early_discharge_rooms from Supabase so warm instances
         // always pick up the 11:45 PM Bridge autofill before the 11:50 PM night cron.
-        if (supabase) {
+        if (supabaseAdmin) {
           try {
-            const { data: edNode } = await supabase
+            const { data: edNode } = await supabaseAdmin
               .from('rtdb_nodes')
               .select('data')
               .eq('path', 'settings/early_discharge_rooms')
