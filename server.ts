@@ -9894,6 +9894,42 @@ app.post('/api/vip-cases', async (req, res) => {
   vipCasesText = newText;
   vipExplicitlyCleared = !vipCasesText.trim();
   vipCasesCheckedFromDb = true;
+
+  // Suppress retroactive WhatsApp alerts for patients already admitted or already discharged today
+  // BEFORE persisting settings/vip_cases so neither this handler nor a subsequent occupancy_data_refresh
+  // fires a late "New VIP Patient Admitted" or "VIP Patient Discharged" alert.
+  try {
+    if (vipCasesText.trim()) {
+      const cairoToday = getCairoDateTime().dateStr;
+      const activeTodayEntries = (cumulativeEntries || []).filter((e: any) => {
+        if (!e || !e.name || !isPatientVip(e.name)) return false;
+        const isEntryToday =
+          isToday(e.date, cairoToday) ||
+          isToday(e.rawDate, cairoToday) ||
+          isToday((e.date || '').split(' ')[0], cairoToday) ||
+          isToday((e.rawDate || '').split(' ')[0], cairoToday);
+        if (!isEntryToday) return false;
+        const alreadyDisc = (cumulativeDischarged || []).some(
+          (d: any) => isPatientMatch(d, e) || isNameMatch(d?.name, e.name)
+        );
+        return !alreadyDisc;
+      });
+      const todayDischarges = (cumulativeDischarged || []).filter((d: any) => {
+        if (!d || !d.name || !isPatientVip(d.name)) return false;
+        const discDate = d.dischargeDate || d.date || '';
+        return !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
+      });
+      await suppressRetroactiveVipAlertsForPatients({
+        admittedPatients: activeTodayEntries,
+        dischargedPatients: todayDischarges,
+        cairoToday,
+        source: 'manual_vip_cases_update',
+      });
+    }
+  } catch (vipSupErr) {
+    console.warn('[VIP WhatsApp] Non-fatal error suppressing retroactive VIP alerts on /api/vip-cases:', vipSupErr);
+  }
+
   try {
     const nowIso = new Date().toISOString();
     await supabaseAdmin.from('rtdb_nodes').upsert({
@@ -9903,41 +9939,6 @@ app.post('/api/vip-cases', async (req, res) => {
     });
   } catch (err) {
     console.error('Failed to persist VIP cases to settings/vip_cases in Supabase:', err);
-  }
-
-  // Case B: If user pastes a today-admitted or today-discharged patient into VIP Cases later the same day,
-  // notify once for today's VIP admissions & discharges not yet alerted today.
-  try {
-    const cairoToday = getCairoDateTime().dateStr;
-    const activeTodayEntries = (cumulativeEntries || []).filter((e: any) => {
-      if (!e || !e.name) return false;
-      const isEntryToday =
-        isToday(e.date, cairoToday) ||
-        isToday(e.rawDate, cairoToday) ||
-        isToday((e.date || '').split(' ')[0], cairoToday) ||
-        isToday((e.rawDate || '').split(' ')[0], cairoToday);
-      if (!isEntryToday) return false;
-      const alreadyDisc = (cumulativeDischarged || []).some(
-        (d: any) => isPatientMatch(d, e) || isNameMatch(d?.name, e.name)
-      );
-      return !alreadyDisc;
-    });
-    const todayDischarges = (cumulativeDischarged || []).filter((d: any) => {
-      if (!d || !d.name) return false;
-      const discDate = d.dischargeDate || d.date || '';
-      return !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
-    });
-    if (activeTodayEntries.length > 0 || todayDischarges.length > 0) {
-      await reconcileAndNotifyVipEvents({
-        admissions: activeTodayEntries,
-        discharges: todayDischarges,
-        includeManualDischarges: true,
-        allowOnMirror: true,
-        source: 'vip_cases_update',
-      });
-    }
-  } catch (vipAdmErr) {
-    console.warn('[VIP WhatsApp] Non-fatal error evaluating VIP alerts on /api/vip-cases:', vipAdmErr);
   }
 
   setSaveChangeType('setting');
@@ -11251,6 +11252,104 @@ async function reconcileAppStateOrTransfersIfChanged(source: string): Promise<vo
   }
 }
 
+async function suppressRetroactiveVipAlertsForPatients(params: {
+  admittedPatients?: Array<{ name?: string; mrn?: string; admissionDate?: string; date?: string }>;
+  dischargedPatients?: Array<{ name?: string; mrn?: string; dischargeDate?: string; date?: string }>;
+  cairoToday: string;
+  source: string;
+}): Promise<{ suppressedAdmissions: number; suppressedDischarges: number }> {
+  const admitted = Array.isArray(params.admittedPatients) ? params.admittedPatients : [];
+  const discharged = Array.isArray(params.dischargedPatients) ? params.dischargedPatients : [];
+  let suppressedAdmissions = 0;
+  let suppressedDischarges = 0;
+
+  if (admitted.length > 0) {
+    const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
+    const seen = new Set<string>(vipAdmissionNotified || []);
+    for (const p of admitted) {
+      if (!p || !p.name) continue;
+      const admDate = extractIsoDatePart(p.admissionDate || p.date) || params.cairoToday;
+      const key = buildVipEventDedupKey(p, admDate);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        const claimed = await admHooks.claimKeyFn(key);
+        if (claimed) suppressedAdmissions++;
+      }
+    }
+  }
+
+  if (discharged.length > 0) {
+    const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
+    const seen = new Set<string>(vipDischargeNotified || []);
+    for (const p of discharged) {
+      if (!p || !p.name) continue;
+      const discDate = extractIsoDatePart(p.dischargeDate || p.date) || params.cairoToday;
+      const key = buildVipEventDedupKey(p, discDate);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        const claimed = await discHooks.claimKeyFn(key);
+        if (claimed) suppressedDischarges++;
+      }
+    }
+  }
+
+  if (suppressedAdmissions > 0 || suppressedDischarges > 0) {
+    console.log(
+      `[VIP WhatsApp:${params.source}] Pre-seeded dedup keys to suppress retroactive alerts: ${suppressedAdmissions} admission(s), ${suppressedDischarges} discharge(s).`
+    );
+  }
+  return { suppressedAdmissions, suppressedDischarges };
+}
+
+async function suppressRetroactiveVipAlertsForAutoAdded(
+  addedEntries: Array<{ name: string; mrn?: string; room?: string }>,
+  cairoToday: string
+): Promise<void> {
+  if (!Array.isArray(addedEntries) || addedEntries.length === 0) return;
+
+  const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
+  const admittedToSuppress: Array<{ name?: string; mrn?: string; admissionDate?: string; date?: string }> = [];
+  const dischargedToSuppress: Array<{ name?: string; mrn?: string; dischargeDate?: string; date?: string }> = [];
+
+  for (const entry of addedEntries) {
+    if (!entry?.name) continue;
+    const entryStub = { name: entry.name, mrn: entry.mrn };
+
+    // Match against cumulativeEntries & rawPatients so we seed the exact canonical MRN + admission date key
+    const matchedEntries = (cumulativeEntries || []).filter(
+      (e: any) => e && e.name && (isPatientMatch(e, entryStub) || isNameMatch(e.name, entry.name))
+    );
+    const matchedRaw = rawPatients.filter(
+      (p: any) => p && p.name && (isPatientMatch(p, entryStub) || isNameMatch(p.name, entry.name))
+    );
+    if (matchedEntries.length > 0) {
+      admittedToSuppress.push(...matchedEntries);
+    } else if (matchedRaw.length > 0) {
+      admittedToSuppress.push(...matchedRaw);
+    } else {
+      admittedToSuppress.push(entryStub);
+    }
+
+    // Also suppress retroactive discharge alert ONLY if the patient was ALREADY discharged today
+    const matchedDischarged = (cumulativeDischarged || []).filter((d: any) => {
+      if (!d || !d.name) return false;
+      const discDate = d.dischargeDate || d.date || '';
+      const isTodayDisc = !discDate || isToday(discDate, cairoToday) || isToday(String(discDate).split(' ')[0], cairoToday);
+      return isTodayDisc && (isPatientMatch(d, entryStub) || isNameMatch(d.name, entry.name));
+    });
+    if (matchedDischarged.length > 0) {
+      dischargedToSuppress.push(...matchedDischarged);
+    }
+  }
+
+  await suppressRetroactiveVipAlertsForPatients({
+    admittedPatients: admittedToSuppress,
+    dischargedPatients: dischargedToSuppress,
+    cairoToday,
+    source: 'auto_vip_webhook',
+  });
+}
+
 async function reconcileAndNotifyVipEvents(params: {
   discharges?: any[];
   admissions?: any[];
@@ -11328,12 +11427,37 @@ async function reconcileAndNotifyVipEvents(params: {
     return true;
   });
 
+  const webhookAlreadyAdmittedToday = (currentAutoVip.autoAddedToday || []).filter(
+    (entry) => entry && entry.name && entry.matchSource === 'webhook_already_admitted'
+  );
+  const isAlreadyAdmittedAutoVip = (p: any): boolean =>
+    webhookAlreadyAdmittedToday.some(
+      (entry) =>
+        isPatientMatch(p, { name: entry.name, mrn: entry.mrn }) || isNameMatch(p?.name, entry.name)
+    );
+
+  const suppressedWebhookAdmissions: any[] = [];
   const candidateAdmissions = admissions.filter((p) => {
     if (!p || !p.name) return false;
     if (!isPatientVip(p.name)) return false;
     const k = buildVipEventDedupKey(p, extractIsoDatePart(p.admissionDate || p.date) || cairoToday);
-    return Boolean(k && !admNotifiedSet.has(k));
+    if (!k || admNotifiedSet.has(k)) return false;
+    // Secondary safeguard: never fire a retroactive "New VIP Patient Admitted" alert
+    // for a patient who was already admitted when detected in the WhatsApp VIP group.
+    if (isAlreadyAdmittedAutoVip(p)) {
+      suppressedWebhookAdmissions.push(p);
+      return false;
+    }
+    return true;
   });
+
+  if (suppressedWebhookAdmissions.length > 0) {
+    await suppressRetroactiveVipAlertsForPatients({
+      admittedPatients: suppressedWebhookAdmissions,
+      cairoToday,
+      source: `${params.source}:webhook_already_admitted_guard`,
+    });
+  }
 
   if (candidateDischarges.length === 0 && candidateAdmissions.length === 0) {
     return { sentDischarges: 0, sentAdmissions: 0 };
@@ -23331,7 +23455,7 @@ app.get('/api/occupancy/vacant-rooms', async (_req, res) => {
   }
 });
 
-function collectVipMatchPatients(): Array<{ name: string; room: string }> {
+function collectVipMatchPatients(): Array<{ name: string; room: string; mrn?: string }> {
   const cairoTodayStr = getCairoDateTime().dateStr;
   const rawPatients = hospitalData ? extractRawPatientsFromRows(hospitalData) : [];
   const todayDischarged = (cumulativeDischarged || []).filter((p: any) => {
@@ -23339,22 +23463,30 @@ function collectVipMatchPatients(): Array<{ name: string; room: string }> {
     return !dVal || isToday(dVal, cairoTodayStr) || isToday(dVal);
   });
   return [
-    ...rawPatients.map((p: any) => ({ name: String(p?.name || ''), room: String(p?.room || '') })),
+    ...rawPatients.map((p: any) => ({
+      name: String(p?.name || ''),
+      room: String(p?.room || ''),
+      mrn: p?.mrn ? String(p.mrn).trim() : undefined,
+    })),
     ...(cumulativeLOS || []).map((p: any) => ({
       name: String(p?.name || p?.patientName || ''),
       room: String(p?.room || ''),
+      mrn: p?.mrn ? String(p.mrn).trim() : undefined,
     })),
     ...(cumulativeEntries || []).map((p: any) => ({
       name: String(p?.name || ''),
       room: String(p?.room || ''),
+      mrn: p?.mrn ? String(p.mrn).trim() : undefined,
     })),
     ...(cumulativeORList || []).map((p: any) => ({
       name: String(p?.patientName || p?.name || ''),
       room: String(p?.admittedRoom || p?.currentRoom || p?.orRoom || ''),
+      mrn: p?.mrn ? String(p.mrn).trim() : undefined,
     })),
     ...todayDischarged.map((p: any) => ({
       name: String(p?.name || ''),
       room: String(p?.room || p?.colB || ''),
+      mrn: p?.mrn ? String(p.mrn).trim() : undefined,
     })),
   ].filter((p) => p.name.trim().length > 0);
 }
@@ -23575,6 +23707,7 @@ async function handleGreenApiGroupWebhook(req: express.Request, res: express.Res
 
     const activePatients = collectVipMatchPatients();
 
+    const cairoTodayStr = getCairoDateTime().dateStr;
     const headerTs = String(req.headers['x-vip-message-timestamp'] || '').trim() || undefined;
     const result = processGreenApiVipWebhook({
       payload: req.body,
@@ -23582,11 +23715,21 @@ async function handleGreenApiGroupWebhook(req: express.Request, res: express.Res
       currentVipCasesText: vipCasesText,
       currentState,
       activePatients,
-      currentCairoDateStr: getCairoDateTime().dateStr,
+      currentCairoDateStr: cairoTodayStr,
       headerTimestampIso: headerTs,
     });
 
     if (result.vipTextChanged) {
+      // Pre-seed dedup keys BEFORE persisting settings/vip_cases so neither occupancy_data_refresh
+      // nor any concurrent Vercel instance fires a retroactive "New VIP Patient Admitted" (or
+      // "VIP Patient Discharged" for already-discharged patients) for patients detected via WhatsApp.
+      if (result.added.length > 0) {
+        try {
+          await suppressRetroactiveVipAlertsForAutoAdded(result.added, cairoTodayStr);
+        } catch (supErr) {
+          console.warn('[Auto-VIP] Non-fatal warning pre-seeding retroactive VIP alert dedup keys:', supErr);
+        }
+      }
       vipCasesText = result.nextVipCasesText;
       vipExplicitlyCleared = false;
       await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(result.nextState)]);

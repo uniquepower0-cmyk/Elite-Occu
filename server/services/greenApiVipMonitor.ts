@@ -4,10 +4,12 @@ export const DEFAULT_VIP_GROUP_ID = '120363024373522952@g.us';
 
 export interface AutoAddedVipEntry {
   name: string;
+  mrn?: string;
   room?: string;
   addedAt: string;
   sourceMessageId?: string;
   sourceSnippet?: string;
+  matchSource?: 'webhook_already_admitted' | 'pending_reconciled';
 }
 
 export interface PendingVipMessage {
@@ -654,7 +656,7 @@ export function processGreenApiVipWebhook(params: {
   vipGroupId: string;
   currentVipCasesText: string;
   currentState: AutoVipState;
-  activePatients: Array<{ name: string; room?: string }>;
+  activePatients: Array<{ name: string; room?: string; mrn?: string }>;
   currentCairoDateStr: string;
   headerTimestampIso?: string;
 }): ProcessVipWebhookResult {
@@ -787,6 +789,7 @@ export function processGreenApiVipWebhook(params: {
     activePatients,
     currentVipCasesText,
     dismissedSet,
+    matchSource: 'webhook_already_admitted',
   });
 
   for (const entry of added) {
@@ -844,22 +847,34 @@ function matchMessageAgainstPatients(params: {
   text: string;
   messageId: string;
   messageTimestampIso: string;
-  activePatients: Array<{ name: string; room?: string }>;
+  activePatients: Array<{ name: string; room?: string; mrn?: string }>;
   currentVipCasesText: string;
   dismissedSet: Set<string>;
+  matchSource?: 'webhook_already_admitted' | 'pending_reconciled';
 }): {
   added: AutoAddedVipEntry[];
   skippedAlreadyInVip: number;
   skippedDismissed: number;
 } {
-  const { text, messageId, messageTimestampIso, activePatients, currentVipCasesText, dismissedSet } =
-    params;
+  const {
+    text,
+    messageId,
+    messageTimestampIso,
+    activePatients,
+    currentVipCasesText,
+    dismissedSet,
+    matchSource,
+  } = params;
 
   const added: AutoAddedVipEntry[] = [];
   let skippedAlreadyInVip = 0;
   let skippedDismissed = 0;
 
-  const scoredMatches: Array<{ pt: { name: string; room?: string }; name: string; score: number }> = [];
+  const scoredMatches: Array<{
+    pt: { name: string; room?: string; mrn?: string };
+    name: string;
+    score: number;
+  }> = [];
   for (const pt of activePatients) {
     const pName = String(pt?.name || '').trim();
     if (!pName) continue;
@@ -892,10 +907,12 @@ function matchMessageAgainstPatients(params: {
 
     added.push({
       name: pName,
+      mrn: pt.mrn ? String(pt.mrn).trim() : undefined,
       room: pt.room ? String(pt.room).trim() : undefined,
       addedAt: messageTimestampIso,
       sourceMessageId: messageId || undefined,
       sourceSnippet: text.slice(0, 120),
+      matchSource,
     });
   }
 
@@ -917,7 +934,7 @@ export interface ReconcilePendingVipResult {
 export function reconcilePendingVipMessages(params: {
   currentVipCasesText: string;
   currentState: AutoVipState;
-  activePatients: Array<{ name: string; room?: string }>;
+  activePatients: Array<{ name: string; room?: string; mrn?: string }>;
   currentCairoDateStr: string;
   nowMs?: number;
 }): ReconcilePendingVipResult {
@@ -962,6 +979,7 @@ export function reconcilePendingVipMessages(params: {
       activePatients: params.activePatients,
       currentVipCasesText: nextVipCasesText,
       dismissedSet,
+      matchSource: 'pending_reconciled',
     });
 
     if (added.length > 0) {

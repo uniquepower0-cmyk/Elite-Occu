@@ -339,4 +339,74 @@ Admitted: 03-12-2026 19:00`;
     expect(res.added[0].name).toBe('فريد كريم محمد سميح');
     expect(res.nextVipCasesText.split('\n')[0]).toBe('فريد كريم محمد سميح');
   });
+
+  it('tags already-admitted webhook matches as webhook_already_admitted with MRN, while pre-admission pending matches are tagged pending_reconciled', () => {
+    // Regression modeled on 2026-12-27 incident (MRN 75414 already admitted in Bed 325)
+    const webhookRes = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'ACC3D8254A2D6B1F25C79C32BA259E6D',
+        timestamp: 1798370447,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: {
+          typeMessage: 'textMessage',
+          textMessageData: {
+            textMessage:
+              '🏥 *VIP Patient*\n━━━━━━━━━━━━━━━━━━━━\n• *Patient:* نيفين عمرو عبدالحميد احمد\n• *MRN:* 75414\n• *To:* Bed 325',
+          },
+        },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: '',
+      currentState: createEmptyAutoVipState('2026-12-27'),
+      activePatients: [
+        { name: 'نيفين عمرو عبدالحميد احمد', room: 'Bed 325', mrn: '75414' },
+      ],
+      currentCairoDateStr: '2026-12-27',
+    });
+
+    expect(webhookRes.added).toHaveLength(1);
+    expect(webhookRes.added[0].name).toBe('نيفين عمرو عبدالحميد احمد');
+    expect(webhookRes.added[0].mrn).toBe('75414');
+    expect(webhookRes.added[0].matchSource).toBe('webhook_already_admitted');
+
+    // Contrast: pre-admission message buffered first, then matched later on HIS sync
+    const buffered = processGreenApiVipWebhook({
+      payload: {
+        typeWebhook: 'incomingMessageReceived',
+        idMessage: 'PRE-ADM-NEW-VIP-1',
+        timestamp: 1798371000,
+        senderData: { chatId: DEFAULT_VIP_GROUP_ID },
+        messageData: {
+          typeMessage: 'textMessage',
+          textMessageData: { textMessage: 'وصول حاله كريم طارق محمود حسن' },
+        },
+      },
+      vipGroupId: DEFAULT_VIP_GROUP_ID,
+      currentVipCasesText: webhookRes.nextVipCasesText,
+      currentState: webhookRes.nextState,
+      activePatients: [
+        { name: 'نيفين عمرو عبدالحميد احمد', room: 'Bed 325', mrn: '75414' },
+      ],
+      currentCairoDateStr: '2026-12-27',
+    });
+
+    expect(buffered.added).toHaveLength(0);
+    expect(buffered.nextState.pendingMessages).toHaveLength(1);
+
+    const reconciled = reconcilePendingVipMessages({
+      currentVipCasesText: buffered.nextVipCasesText,
+      currentState: buffered.nextState,
+      activePatients: [
+        { name: 'نيفين عمرو عبدالحميد احمد', room: 'Bed 325', mrn: '75414' },
+        { name: 'كريم طارق محمود حسن', room: 'Bed 410', mrn: '99123' },
+      ],
+      currentCairoDateStr: '2026-12-27',
+      nowMs: 1798371000 * 1000 + 10 * 60 * 1000,
+    });
+
+    expect(reconciled.added).toHaveLength(1);
+    expect(reconciled.added[0].mrn).toBe('99123');
+    expect(reconciled.added[0].matchSource).toBe('pending_reconciled');
+  });
 });

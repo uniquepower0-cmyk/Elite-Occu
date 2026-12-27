@@ -559,4 +559,56 @@ describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient 
     expect(genuineReadmissionDischarge.sentCount).toBe(1);
     expect(sendFn).toHaveBeenCalledTimes(1);
   });
+
+  it('suppresses retroactive admission alert when pre-seeded for an already-admitted auto-VIP while still allowing future discharge alert', async () => {
+    const sendFn = vi.fn().mockResolvedValue(undefined);
+    const isVipFn = (name: string) => name.includes('نيفين عمرو');
+
+    // Pre-seeded key written when WhatsApp VIP webhook matched already-admitted patient MRN 75414
+    const preSeededAdmKeys = ['mrn:75414@2026-12-27'];
+
+    // 1. Subsequent occupancy_data_refresh evaluates today's admissions -> MUST NOT fire admission alert
+    const admRes = await notifyPowerBiVipAdmissions({
+      admissions: [
+        {
+          name: 'نيفين عمرو عبدالحميد احمد',
+          room: 'Bed 325',
+          mrn: '75414',
+          date: '27-12-2026 08:58',
+          physician: 'Tarek koraitim',
+          contractor: 'شركة سوميد Main',
+        },
+      ],
+      isVipFn,
+      notifiedKeys: preSeededAdmKeys,
+      paused: false,
+      cairoToday: '2026-12-27',
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(admRes.sentCount).toBe(0);
+    expect(sendFn).not.toHaveBeenCalled();
+
+    // 2. Later when the patient is genuinely discharged -> MUST still fire discharge alert
+    const discRes = await notifyPowerBiVipDischarges({
+      discharges: [
+        {
+          name: 'نيفين عمرو عبدالحميد احمد',
+          room: 'Bed 325',
+          mrn: '75414',
+          contractor: 'شركة سوميد Main',
+          dischargeType: 'auto',
+          dischargeDate: '27-12-2026 19:00',
+        },
+      ],
+      isVipFn,
+      notifiedKeys: [],
+      paused: false,
+      cairoToday: '2026-12-27',
+      targetGroups: ['deputy@g.us'],
+      sendFn,
+    });
+    expect(discRes.sentCount).toBe(1);
+    expect(sendFn).toHaveBeenCalledTimes(1);
+  });
 });
