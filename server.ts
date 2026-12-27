@@ -1130,11 +1130,7 @@ function cleanPhoneStr(val: any): string {
 }
 
 function parseRoomNumbers(text: string): string[] {
-  if (!text) return [];
-  return text
-    .split(/[\s,;\n\r]+/)
-    .map(r => r.toUpperCase().trim())
-    .filter(r => r.length > 0);
+  return sheetGen.parseEarlyDischargeRoomTokens(text);
 }
 
 function isOperatingRoom(roomStr: string): boolean {
@@ -15609,15 +15605,21 @@ app.get('/api/reports/occupancy_charts_dashboard', async (req, res) => {
   }
 });
 
-async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any[][], roomsText: string) {
-  const sheet = workbook.addWorksheet('Early Discharge Cases', {
-    views: [{ rightToLeft: false }] 
-  });
-
+function buildEarlyDischargeCasesZones(data: any[][], roomsText: string): {
+  zones: Array<{
+    zoneName: string;
+    badgeArgb: string;
+    rowArgb: string;
+    badgeColor: string;
+    rowColor: string;
+    items: sheetGen.EarlyDischargeCaseRow[];
+  }>;
+  totalCount: number;
+} {
   const inputtedRooms = parseRoomNumbers(roomsText);
   const normalizedInputs = new Set(inputtedRooms.map(r => normalizeRoom(r)));
 
-  let processedData = data.slice(3)
+  const processedData = (data || []).slice(3)
     .map(row => ({
       room: String(row[0] || "").trim(),
       name: String(row[1] || "").trim(),
@@ -15630,12 +15632,11 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
       const rowAsString = Object.values(p).join(" ").toLowerCase();
       const isHeader = p.room.toLowerCase() === "bed" || p.room.toLowerCase() === "room" || p.room === "الغرفة" || p.name.toLowerCase() === "patient" || p.name === "المريض";
       const isOR = isOperatingRoom(p.room);
-      
+
       const match = normalizedInputs.has(normalizeRoom(p.room));
       return match && !KEYWORDS_TO_EXCLUDE.some(kw => rowAsString.includes(kw)) && !isHeader && !isOR;
     });
 
-  // Sort by room numeric or status
   processedData.sort((a, b) => {
     const roomA = a.room.toUpperCase();
     const roomB = b.room.toUpperCase();
@@ -15649,7 +15650,6 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
     const rUpper = roomStr.toUpperCase();
     const isClosedUnit = ["ICU", "PICU", "NICU", "CCU", "SICU", "VIP ISOLATION", "VIP ICU", "VIP CCU"].some(dept => rUpper.includes(dept));
     if (isClosedUnit) return "Closed Units";
-    
     if (rUpper.includes("VIP")) return "VIP Floor";
 
     const roomNum = parseInt(roomStr.match(/\d+/)?.[0] || "0");
@@ -15672,7 +15672,7 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
     "OTHER"
   ];
 
-  const zoneColors: { [key: string]: { badge: string, row: string } } = {
+  const zoneColors: { [key: string]: { badge: string; row: string } } = {
     "First Floor": { badge: 'FF5C5A7F', row: 'FFF1EFF5' },
     "Zone A (301-319)": { badge: 'FF1565C0', row: 'FFEBF5FB' },
     "Zone B (320-329)": { badge: 'FF3F889E', row: 'FFEBF2F5' },
@@ -15683,18 +15683,82 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
     "OTHER": { badge: 'FF455A64', row: 'FFF5F7F8' }
   };
 
-  const groupedZones: { [key: string]: typeof processedData } = {};
-  ZONE_ORDER.forEach(z => {
-    groupedZones[z] = [];
-  });
+  const planByRoom = new Map<string, any>();
+  const planByName = new Map<string, any>();
+  if (cumulativeMedicalPlans && cumulativeMedicalPlans.length > 0) {
+    for (const pl of cumulativeMedicalPlans) {
+      if (pl.colB) {
+        const nr = normalizeRoom(pl.colB);
+        if (nr && !planByRoom.has(nr)) planByRoom.set(nr, pl);
+      }
+      if (pl.colD) {
+        const nm = normalizeArabicName(pl.colD);
+        if (nm && !planByName.has(nm)) planByName.set(nm, pl);
+      }
+    }
+  }
+
+  const groupedZones: { [key: string]: sheetGen.EarlyDischargeCaseRow[] } = {};
+  ZONE_ORDER.forEach(z => { groupedZones[z] = []; });
 
   processedData.forEach(p => {
     const z = getRoomZoneText(p.room);
-    if (!groupedZones[z]) {
-      groupedZones[z] = [];
+    if (!groupedZones[z]) groupedZones[z] = [];
+
+    let specialty = "Other / غير محدد";
+    if (cumulativeMedicalPlans && cumulativeMedicalPlans.length > 0) {
+      const normRoom = normalizeRoom(p.room);
+      const normName = normalizeArabicName(p.name);
+      let plan = (normRoom ? planByRoom.get(normRoom) : null) || (normName ? planByName.get(normName) : null);
+      if (!plan) {
+        plan = cumulativeMedicalPlans.find(pl => {
+          if (pl.colD && p.name && isNameMatch(pl.colD, p.name)) return true;
+          if (pl.colB && p.room && normalizeRoom(pl.colB) === normRoom) return true;
+          return false;
+        });
+      }
+      if (plan && plan.colX) {
+        const specVal = (plan.colX || "").trim();
+        if (specVal) specialty = normalizeSpecialty(specVal);
+      }
     }
-    groupedZones[z].push(p);
+
+    groupedZones[z].push({
+      room: p.room,
+      formattedRoom: formatRoomForSheet(p.room),
+      accommodationCategory: getAccommodationCategory(p.room),
+      name: p.name,
+      contractor: cleanContractorForDisplay(p.contractor),
+      responsibleOfficer: getResponsibleOfficer(p.contractor),
+      specialty,
+      formattedDate: formatDateForSheet(p.date),
+    });
   });
+
+  const zones = ZONE_ORDER
+    .map(zoneName => {
+      const items = groupedZones[zoneName] || [];
+      const colors = zoneColors[zoneName] || { badge: 'FF455A64', row: 'FFF5F7F8' };
+      return {
+        zoneName,
+        badgeArgb: colors.badge,
+        rowArgb: colors.row,
+        badgeColor: `#${colors.badge.slice(2)}`,
+        rowColor: `#${colors.row.slice(2)}`,
+        items,
+      };
+    })
+    .filter(z => z.items.length > 0);
+
+  return { zones, totalCount: processedData.length };
+}
+
+async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any[][], roomsText: string) {
+  const sheet = workbook.addWorksheet('Early Discharge Cases', {
+    views: [{ rightToLeft: false }]
+  });
+
+  const { zones } = buildEarlyDischargeCasesZones(data, roomsText);
 
   const customBg = getCustomHeaderBgInfo();
   sheet.mergeCells('A1:H1');
@@ -15745,67 +15809,23 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
 
   let serial = 1;
 
-  // Pre-index medical plans by normalized room and normalized name for O(1) lookups
-  const planByRoom = new Map<string, any>();
-  const planByName = new Map<string, any>();
-  if (cumulativeMedicalPlans && cumulativeMedicalPlans.length > 0) {
-    for (const pl of cumulativeMedicalPlans) {
-      if (pl.colB) {
-        const nr = normalizeRoom(pl.colB);
-        if (nr && !planByRoom.has(nr)) planByRoom.set(nr, pl);
-      }
-      if (pl.colD) {
-        const nm = normalizeArabicName(pl.colD);
-        if (nm && !planByName.has(nm)) planByName.set(nm, pl);
-      }
-    }
-  }
-
-  ZONE_ORDER.forEach(zoneName => {
-    const list = groupedZones[zoneName] || [];
-    if (list.length === 0) return; 
-    
-    const colors = zoneColors[zoneName] || { badge: 'FF455A64', row: 'FFF5F7F8' };
-    
+  zones.forEach(zone => {
     const startRow = sheet.rowCount + 1;
     sheet.addRow(['', '', '', '', '', '', '', '']);
     sheet.mergeCells(startRow, 1, startRow, 8);
     const separatorCell = sheet.getCell(startRow, 1);
-    
-    separatorCell.value = `■  ${zoneName} (Early Discharge Cases: ${list.length})  ■`;
-    separatorCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: colors.badge } };
+
+    separatorCell.value = `■  ${zone.zoneName} (Early Discharge Cases: ${zone.items.length})  ■`;
+    separatorCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zone.badgeArgb } };
     separatorCell.font = { bold: true, size: 12, name: 'Calibri', color: { argb: 'FFFFFFFF' } };
     separatorCell.alignment = { horizontal: 'center', vertical: 'middle' };
     sheet.getRow(startRow).height = 26;
 
-    list.forEach(p => {
-      const category = getAccommodationCategory(p.room);
-      
-      let specialty = "Other / غير محدد";
-      if (cumulativeMedicalPlans && cumulativeMedicalPlans.length > 0) {
-        const normRoom = normalizeRoom(p.room);
-        const normName = normalizeArabicName(p.name);
-        let plan = (normRoom ? planByRoom.get(normRoom) : null) || (normName ? planByName.get(normName) : null);
-        if (!plan) {
-          plan = cumulativeMedicalPlans.find(pl => {
-            if (pl.colD && p.name && isNameMatch(pl.colD, p.name)) return true;
-            if (pl.colB && p.room && normalizeRoom(pl.colB) === normRoom) return true;
-            return false;
-          });
-        }
-        if (plan && plan.colX) {
-          const specVal = (plan.colX || "").trim();
-          if (specVal) {
-            specialty = normalizeSpecialty(specVal);
-          }
-        }
-      }
-
-      const cleanedContractor = cleanContractorForDisplay(p.contractor);
-      const pRow = sheet.addRow([serial++, formatRoomForSheet(p.room), category, p.name, cleanedContractor, getResponsibleOfficer(p.contractor), specialty, formatDateForSheet(p.date)]);
+    zone.items.forEach(p => {
+      const pRow = sheet.addRow([serial++, p.formattedRoom, p.accommodationCategory, p.name, p.contractor, p.responsibleOfficer, p.specialty, p.formattedDate]);
       pRow.height = 24;
       pRow.eachCell((cell, colIndex) => {
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: colors.row } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: zone.rowArgb } };
         cell.alignment = { horizontal: 'center', vertical: 'middle' };
         cell.border = {
           top: { style: 'thin', color: { argb: 'FFD2D7D9' } },
@@ -15827,7 +15847,7 @@ async function addEarlyDischargeCasesSheet(workbook: ExcelJS.Workbook, data: any
             "رويال سويت": "FF880E4F",
             "بانوراما": "FF1B5E20"
           };
-          const colorHex = catColors[category];
+          const colorHex = catColors[p.accommodationCategory];
           if (colorHex) {
             cell.font = { bold: true, name: 'Calibri', size: 11, color: { argb: colorHex } };
           }
@@ -25225,6 +25245,65 @@ async function executeScheduledWhatsAppReports(params: {
           sentCount: 1,
           note: `${insRes.count} insured patient(s)`,
         });
+      } else if (itemKey === 'early_discharge_cases') {
+        // Refresh the latest settings/early_discharge_rooms from Supabase so warm instances
+        // always pick up the 11:45 PM Bridge autofill before the 11:50 PM night cron.
+        if (supabase) {
+          try {
+            const { data: edNode } = await supabase
+              .from('rtdb_nodes')
+              .select('data')
+              .eq('path', 'settings/early_discharge_rooms')
+              .maybeSingle();
+            if (edNode && edNode.data && typeof (edNode.data as any).text === 'string') {
+              earlyDischargeRoomsText = (edNode.data as any).text;
+            }
+          } catch (edErr: any) {
+            console.warn('[CronWhatsApp:early_discharge_cases] Non-fatal Supabase refresh error:', edErr?.message || edErr);
+          }
+        }
+        const ds = await getOccDs();
+        const occRows = ds.hospitalData && ds.hospitalData.length > 0 ? getOccupancyRows(ds.hospitalData) : [];
+        const { zones, totalCount } = buildEarlyDischargeCasesZones(occRows, earlyDischargeRoomsText);
+        if (totalCount === 0) {
+          const emptyEdMsg = `لا توجد حالات خروج مبكر مسجلة ليوم (${targetDate})\nNo Early Discharge Cases scheduled for ${targetDate}.`;
+          batchEntries.push({
+            kind: 'text',
+            itemKey,
+            message: emptyEdMsg,
+            targetChannels: itemTargets,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            targets: itemTargets,
+            status: 'sent_empty_notice',
+            sentCount: 1,
+            note: emptyEdMsg,
+          });
+        } else {
+          const edRes = await sheetGen.generateEarlyDischargeCasesJpeg(zones, targetDate);
+          batchEntries.push({
+            kind: 'image',
+            itemKey,
+            fileBuffer: edRes.buffer,
+            fileName: `Early_Discharge_Cases_${targetDate}.jpg`,
+            caption: `حالات الخروج المبكر — Early Discharge Cases (${targetDate})\nإجمالي الحالات: ${edRes.count}`,
+            targetChannels: itemTargets,
+          });
+          outcomes.push({
+            key: itemKey,
+            label: itemLabel,
+            dayMode,
+            targetDate,
+            targets: itemTargets,
+            status: 'sent',
+            sentCount: 1,
+            note: `${edRes.count} early discharge case(s)`,
+          });
+        }
       } else if (itemKey === 'simple_or_list') {
         let orListData: any[] = [];
         let resolvedDateLabel = targetDate;
@@ -25817,6 +25896,7 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
     const validKeys = new Set<CronReportItemKey>([
       'combined_sheets',
       'insured_non_cash',
+      'early_discharge_cases',
       'simple_or_list',
       'endoscopy_list',
       'cathlab_list',

@@ -1,0 +1,81 @@
+import datetime
+import io
+import os
+import sys
+from unittest.mock import patch
+
+import openpyxl
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "Bridge"))
+import sync_powerbi_relational as br
+
+
+def _build_sample_early_discharge_xlsx(rows: list[tuple]) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append([None] * 8)
+    ws.append([None] * 8)
+    ws.append([
+        "Bed Name",
+        "PatientID",
+        "Patient Name",
+        "Discharge Date",
+        "Discharge Time",
+        "Admitting Physiciain",
+        "Parent Speciality",
+        "Created By",
+    ])
+    for r in rows:
+        ws.append(list(r))
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_parse_filters_strictly_to_target_date_and_deduplicates():
+    xlsx = _build_sample_early_discharge_xlsx([
+        ("Bed 327", "1001", "Old Case", "2026-12-13", "01:00", "Dr A", "ICU", "User 1"),
+        ("Bed 404 B", "1002", "Today Case", "2026-12-27", "08:45", "Dr B", "OBGYN", "User 2"),
+        ("Bed 406", "1003", "Tomorrow 1", "2026-12-28", "10:00", "Dr C", "Pediatrics", "User 3"),
+        ("NICU Bed 1", "1004", "Tomorrow 2", "2026-12-28", "12:00", "Dr D", "Pediatrics", "User 3"),
+        ("Well Baby Bed 7", "1005", "Tomorrow 3", datetime.date(2026, 12, 28), "14:00", "Dr D", "Pediatrics", "User 3"),
+        ("  bed   406  ", "1006", "Duplicate Bed", "2026-12-28", "15:00", "Dr E", "Pediatrics", "User 3"),
+    ])
+
+    beds = br.parse_powerbi_early_discharge_excel(xlsx, "2026-12-28")
+    assert beds == ["Bed 406", "NICU Bed 1", "Well Baby Bed 7"]
+
+
+def test_parse_returns_empty_when_no_tomorrow_cases():
+    xlsx = _build_sample_early_discharge_xlsx([
+        ("Bed 327", "1001", "Old Case", "2026-12-13", "01:00", "Dr A", "ICU", "User 1"),
+        ("Bed 404 B", "1002", "Today Case", "2026-12-27", "08:45", "Dr B", "OBGYN", "User 2"),
+    ])
+    assert br.parse_powerbi_early_discharge_excel(xlsx, "2026-12-28") == []
+
+
+def test_scheduled_early_discharge_runs_once_at_23_45_to_23_54_cairo():
+    br._early_discharge_last_synced_cairo_date = None
+    br._early_discharge_retry_after_ts = 0.0
+
+    with patch.object(br, "fetch_powerbi_early_discharge_and_sync", return_value={"ok": True, "beds": ["Bed 406"]}) as mock_sync:
+        # Too early (23:44)
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 44)) is False
+        assert mock_sync.call_count == 0
+
+        # Too late (23:55 — daily reset time)
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 55)) is False
+        assert mock_sync.call_count == 0
+
+        # Exact scheduled window (23:45) -> triggers for tomorrow 2026-12-28
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 45)) is True
+        mock_sync.assert_called_once_with(target_date_str="2026-12-28", force=True, dry_run=False)
+
+        # Second call same night (23:46) -> already synced, skips
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 46)) is False
+        assert mock_sync.call_count == 1
+
+        # Next night (2026-12-28 23:45) -> triggers for 2026-12-29
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 23, 45)) is True
+        assert mock_sync.call_count == 2
+        assert mock_sync.call_args.kwargs["target_date_str"] == "2026-12-29"

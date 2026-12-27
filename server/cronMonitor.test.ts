@@ -19,6 +19,8 @@ import {
   generateVacantRoomsAscendingJpeg,
   generateOpdScheduleJpeg,
   generateInsuredNonCashJpeg,
+  generateEarlyDischargeCasesJpeg,
+  parseEarlyDischargeRoomTokens,
 } from './services/sheetImageGenerator.js';
 
 describe('cronMonitorService', () => {
@@ -62,6 +64,7 @@ describe('cronMonitorService', () => {
     expect(byKey).toEqual({
       combined_sheets: 'today',
       insured_non_cash: 'today',
+      early_discharge_cases: 'tomorrow',
       simple_or_list: 'tomorrow',
       endoscopy_list: 'tomorrow',
       cathlab_list: 'tomorrow',
@@ -74,6 +77,7 @@ describe('cronMonitorService', () => {
     expect(targetsByKey).toEqual({
       combined_sheets: ['deputy'],
       insured_non_cash: ['elite_buzz'],
+      early_discharge_cases: ['elite_buzz', 'doctor_call'],
       simple_or_list: ['deputy', 'doctor_call'],
       endoscopy_list: ['deputy'],
       cathlab_list: ['deputy'],
@@ -84,6 +88,67 @@ describe('cronMonitorService', () => {
     expect(night.find((i) => i.key === 'combined_sheets')?.partTargets).toEqual({
       occupancy: ['deputy', 'doctor_call'],
     });
+  });
+
+  it('parses multi-word Power BI bed names and legacy space-separated room lists cleanly', () => {
+    expect(
+      parseEarlyDischargeRoomTokens('Bed 404 B\nBed 406\nNICU Bed 1\nWell Baby Bed 7')
+    ).toEqual(['BED 404 B', 'BED 406', 'NICU BED 1', 'WELL BABY BED 7']);
+
+    expect(parseEarlyDischargeRoomTokens('406 412 418')).toEqual(['406', '412', '418']);
+    expect(parseEarlyDischargeRoomTokens('Bed 404 B, 406; NICU Bed 1')).toEqual([
+      'BED 404 B',
+      '406',
+      'NICU BED 1',
+    ]);
+  });
+
+  it('generates a valid JPEG for Early Discharge Cases grouped by zone', async () => {
+    const res = await generateEarlyDischargeCasesJpeg(
+      [
+        {
+          zoneName: '4th Floor',
+          badgeColor: '#EF6C00',
+          rowColor: '#FFF5EB',
+          items: [
+            {
+              room: 'Bed 406',
+              formattedRoom: '406',
+              accommodationCategory: 'مميز جنوبي',
+              name: 'أحمد محمود',
+              contractor: 'MetLife',
+              responsibleOfficer: 'Officer A',
+              specialty: 'Pediatrics',
+              formattedDate: '25/12/2026',
+            },
+          ],
+        },
+        {
+          zoneName: 'Closed Units',
+          badgeColor: '#AD1457',
+          rowColor: '#FFEBEF',
+          items: [
+            {
+              room: 'NICU Bed 1',
+              formattedRoom: 'NICU 1',
+              accommodationCategory: 'NICU',
+              name: 'طفل ريان',
+              contractor: 'Cash',
+              responsibleOfficer: '-',
+              specialty: 'Pediatrics',
+              formattedDate: '24/12/2026',
+            },
+          ],
+        },
+      ],
+      '2026-12-28'
+    );
+    expect(res.count).toBe(2);
+    expect(res.buffer.length).toBeGreaterThan(5000);
+    // JPEG magic bytes FF D8 FF
+    expect(res.buffer[0]).toBe(0xff);
+    expect(res.buffer[1]).toBe(0xd8);
+    expect(res.buffer[2]).toBe(0xff);
   });
 
   it('extracts SBAR author and date+time from colAI/notes and falls back to colAG', () => {

@@ -16,6 +16,7 @@ import {
 type CronReportItemKey =
   | 'combined_sheets'
   | 'insured_non_cash'
+  | 'early_discharge_cases'
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
@@ -113,6 +114,13 @@ const MANUAL_ITEMS: Array<{
     kindLabel: 'Image',
   },
   {
+    key: 'early_discharge_cases',
+    label: 'Early Discharge Cases Sheet',
+    description: 'Early discharge rooms matched to occupancy and grouped by zone, or bilingual empty notice if none.',
+    supportsDayMode: true,
+    kindLabel: 'Image / Text',
+  },
+  {
     key: 'simple_or_list',
     label: 'Simple OR List',
     description: 'Operating room schedule image for the chosen day.',
@@ -172,6 +180,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
   const [selectedKeys, setSelectedKeys] = useState<Record<CronReportItemKey, boolean>>({
     combined_sheets: true,
     insured_non_cash: true,
+    early_discharge_cases: true,
     simple_or_list: true,
     endoscopy_list: true,
     cathlab_list: true,
@@ -181,6 +190,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     vip_sbar_text: true,
   });
   const [dayModes, setDayModes] = useState<Record<string, ReportDayMode>>({
+    early_discharge_cases: 'tomorrow',
     simple_or_list: 'today',
     endoscopy_list: 'today',
     cathlab_list: 'today',
@@ -244,6 +254,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     setSelectedKeys({
       combined_sheets: val,
       insured_non_cash: val,
+      early_discharge_cases: val,
       simple_or_list: val,
       endoscopy_list: val,
       cathlab_list: val,
@@ -256,6 +267,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const setProcedureDayModes = (mode: ReportDayMode) => {
     setDayModes({
+      early_discharge_cases: mode,
       simple_or_list: mode,
       endoscopy_list: mode,
       cathlab_list: mode,

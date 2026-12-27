@@ -151,6 +151,15 @@ POWERBI_ENDO_EXPORT_URL: Final[str] = os.getenv(
     "POWERBI_ENDO_EXPORT_URL",
     "http://10.12.0.11/powerbi/api/explore/reports/422ed23d-d03d-438f-86ba-ade901504e6e/export/xlsx"
 )
+POWERBI_EARLY_DISCHARGE_EXPORT_URL: Final[str] = os.getenv(
+    "POWERBI_EARLY_DISCHARGE_EXPORT_URL",
+    "http://10.12.0.11/powerbi/api/explore/reports/1eb6aa37-65b7-4141-927f-071bc994d6e2/export/xlsx"
+)
+POWERBI_EARLY_DISCHARGE_FALLBACK_MODEL_ID: Final[int] = 1604255185
+EARLY_DISCHARGE_SYNC_ENABLED: Final[bool] = os.getenv("EARLY_DISCHARGE_SYNC_ENABLED", "1").lower() not in ("0", "false", "no")
+EARLY_DISCHARGE_SYNC_HOUR: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_HOUR", "23"))
+EARLY_DISCHARGE_SYNC_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_MINUTE", "45"))
+EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE", "54"))
 POWERBI_USER: Final[str] = os.getenv("POWERBI_USER", "")
 POWERBI_PASS: Final[str] = os.getenv("POWERBI_PASS", "")
 POWERBI_TIMEOUT: Final[int] = int(os.getenv("POWERBI_TIMEOUT", "90"))
@@ -8541,6 +8550,210 @@ def maybe_run_scheduled_elite_comply_slot(now_cairo: Optional[datetime.datetime]
     return ok
 
 
+# --- EARLY DISCHARGE POWER BI SYNC (11:45 PM CAIRO — NEXT DAY'S CASES ONLY) ---
+
+_early_discharge_last_synced_cairo_date: Optional[str] = None
+_early_discharge_retry_after_ts: float = 0.0
+
+
+def _normalize_early_discharge_date(val: Any) -> str:
+    """Normalizes a Discharge Date cell from Power BI (date/datetime/ISO/DMY/MDY) to YYYY-MM-DD."""
+    if val is None:
+        return ""
+    if isinstance(val, datetime.datetime):
+        return val.date().isoformat()
+    if isinstance(val, datetime.date):
+        return val.isoformat()
+    s = str(val).strip()
+    if not s:
+        return ""
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m_iso:
+        return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
+    m_dmy = re.match(r"^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})", s)
+    if m_dmy:
+        p1, p2, yr = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+        if yr < 100:
+            yr += 2000
+        if p1 > 12:
+            day, month = p1, p2
+        elif p2 > 12:
+            month, day = p1, p2
+        else:
+            day, month = p1, p2
+        try:
+            return datetime.date(yr, month, day).isoformat()
+        except ValueError:
+            return ""
+    return ""
+
+
+def parse_powerbi_early_discharge_excel(excel_bytes: bytes, target_date_str: str) -> list[str]:
+    """Parses EarlyDischarge_Soussi Power BI XLSX export and returns deduplicated Bed Names
+    whose Discharge Date strictly matches target_date_str (YYYY-MM-DD)."""
+    if not excel_bytes:
+        return []
+    import openpyxl
+    # CRITICAL: Power BI's export for this report omits <dimension>, so read_only=True yields 1 empty row.
+    wb = openpyxl.load_workbook(io.BytesIO(excel_bytes), read_only=False, data_only=True)
+    ws = wb.active
+    if ws is None:
+        return []
+
+    rows = list(ws.iter_rows(values_only=True))
+    header_idx: Optional[int] = None
+    bed_col: Optional[int] = None
+    date_col: Optional[int] = None
+
+    for idx, row in enumerate(rows[:10]):
+        if not row:
+            continue
+        norm_cells = [str(c or "").strip().lower() for c in row]
+        b_idx = next((i for i, c in enumerate(norm_cells) if c in ("bed name", "bed", "room", "room name")), None)
+        d_idx = next((i for i, c in enumerate(norm_cells) if c in ("discharge date", "dischargedate", "date")), None)
+        if b_idx is not None and d_idx is not None:
+            header_idx = idx
+            bed_col = b_idx
+            date_col = d_idx
+            break
+
+    if header_idx is None or bed_col is None or date_col is None:
+        log("[Early Discharge] Could not locate 'Bed Name' / 'Discharge Date' header in Power BI export.", level="warning")
+        return []
+
+    target_norm = _normalize_early_discharge_date(target_date_str) or target_date_str.strip()
+    beds: list[str] = []
+    seen: set[str] = set()
+
+    for row in rows[header_idx + 1:]:
+        if not row or len(row) <= max(bed_col, date_col):
+            continue
+        raw_bed = str(row[bed_col] or "").strip()
+        if not raw_bed:
+            continue
+        row_date = _normalize_early_discharge_date(row[date_col])
+        if row_date != target_norm:
+            continue
+        cleaned_bed = re.sub(r"\s+", " ", raw_bed)
+        key = cleaned_bed.upper()
+        if key not in seen:
+            seen.add(key)
+            beds.append(cleaned_bed)
+
+    return beds
+
+
+def fetch_powerbi_early_discharge_and_sync(
+    target_date_str: Optional[str] = None,
+    force: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Fetches EarlyDischarge_Soussi from Power BI, filters to tomorrow (Cairo) by default,
+    and replaces settings/early_discharge_rooms in Supabase + notifies Vercel Primary/Mirror."""
+    cairo_now = get_cairo_now()
+    resolved_target = (
+        target_date_str.strip()
+        if target_date_str and target_date_str.strip()
+        else (cairo_now.date() + datetime.timedelta(days=1)).isoformat()
+    )
+
+    auth = HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None
+    try:
+        xlsx_bytes = _fetch_powerbi_table_export(
+            POWERBI_EARLY_DISCHARGE_EXPORT_URL,
+            fallback_model_id=POWERBI_EARLY_DISCHARGE_FALLBACK_MODEL_ID,
+            auth=auth,
+        )
+    except Exception as exc:
+        log(f"[Early Discharge] Failed to fetch Power BI export: {exc}", level="warning")
+        return {"ok": False, "target_date": resolved_target, "beds": [], "error": str(exc)}
+
+    beds = parse_powerbi_early_discharge_excel(xlsx_bytes, resolved_target)
+    rooms_text = "\n".join(beds)
+    log(
+        f"[Early Discharge] Target={resolved_target} | Matched {len(beds)} bed(s)"
+        + (f": {', '.join(beds)}" if beds else " (none — will clear box)")
+        + (" [DRY-RUN]" if dry_run else "")
+    )
+
+    if dry_run:
+        return {"ok": True, "dry_run": True, "target_date": resolved_target, "beds": beds, "text": rooms_text}
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    supa_ok = False
+    try:
+        session = get_supabase_session()
+        res = session.post(
+            SUPABASE_REST_URL,
+            json=[{
+                "path": "settings/early_discharge_rooms",
+                "data": {"text": rooms_text},
+                "updated_at": now_iso,
+            }],
+            timeout=15,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        res.raise_for_status()
+        supa_ok = True
+        log(f"[Early Discharge] Replaced Supabase settings/early_discharge_rooms ({len(beds)} bed(s)).")
+    except Exception as exc:
+        log(f"[Early Discharge] Failed to upsert Supabase settings/early_discharge_rooms: {exc}", level="warning")
+
+    # Also notify Primary & Mirror app endpoints so warm serverless instances update in-memory state immediately
+    api_notified = 0
+    for base in get_app_base_urls():
+        try:
+            r = requests.post(
+                f"{base}/api/early-discharge-rooms",
+                json={"text": rooms_text},
+                timeout=15,
+                verify=SUPABASE_SSL_VERIFY,
+            )
+            if r.ok:
+                api_notified += 1
+        except Exception as exc:
+            log(f"[Early Discharge] Non-fatal API sync to {base} failed: {exc}", level="warning")
+
+    return {
+        "ok": supa_ok or api_notified > 0,
+        "target_date": resolved_target,
+        "beds": beds,
+        "text": rooms_text,
+        "supabase_ok": supa_ok,
+        "api_notified": api_notified,
+    }
+
+
+def maybe_run_scheduled_early_discharge_sync(now_cairo: Optional[datetime.datetime] = None) -> bool:
+    """Runs once daily at 23:45–23:54 Cairo (before the 23:50 night cron and 23:55 daily reset)."""
+    global _early_discharge_last_synced_cairo_date, _early_discharge_retry_after_ts
+    if not EARLY_DISCHARGE_SYNC_ENABLED:
+        return False
+    if time.time() < _early_discharge_retry_after_ts:
+        return False
+    current = now_cairo or get_cairo_now()
+    today_iso = current.date().isoformat()
+    if _early_discharge_last_synced_cairo_date == today_iso:
+        return False
+    if current.hour != EARLY_DISCHARGE_SYNC_HOUR:
+        return False
+    if not (EARLY_DISCHARGE_SYNC_MINUTE <= current.minute <= EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE):
+        return False
+
+    tomorrow_iso = (current.date() + datetime.timedelta(days=1)).isoformat()
+    log(
+        f"[Early Discharge] Triggering scheduled {EARLY_DISCHARGE_SYNC_HOUR:02d}:"
+        f"{EARLY_DISCHARGE_SYNC_MINUTE:02d} Cairo sync for tomorrow ({tomorrow_iso})..."
+    )
+    result = fetch_powerbi_early_discharge_and_sync(target_date_str=tomorrow_iso, force=True, dry_run=False)
+    if result.get("ok"):
+        _early_discharge_last_synced_cairo_date = today_iso
+        _early_discharge_retry_after_ts = 0.0
+        return True
+    _early_discharge_retry_after_ts = time.time() + 120.0
+    return False
+
+
 # ===========================================================================
 # ON-PREMISES HMIS PATIENT CRAWLER (TELEGRAM OTA — PREVIEW-FIRST & COMBINED)
 # ===========================================================================
@@ -13216,6 +13429,25 @@ if __name__ == "__main__":
     sync_new_feeds_only = "--sync-new-feeds-only" in sys.argv
     elite_comply_dry_run = "--elite-comply-dry-run" in sys.argv
     elite_comply_once = "--elite-comply-once" in sys.argv
+    sync_early_discharge = "--sync-early-discharge" in sys.argv
+    early_discharge_dry_run = "--dry-run" in sys.argv or "--early-discharge-dry-run" in sys.argv
+    early_discharge_date_arg: Optional[str] = None
+    if "--early-discharge-date" in sys.argv:
+        try:
+            d_idx = sys.argv.index("--early-discharge-date")
+            if d_idx + 1 < len(sys.argv):
+                early_discharge_date_arg = sys.argv[d_idx + 1].strip()
+        except Exception:
+            pass
+
+    if sync_early_discharge:
+        fortinet_reconnect()
+        res = fetch_powerbi_early_discharge_and_sync(
+            target_date_str=early_discharge_date_arg,
+            force=True,
+            dry_run=early_discharge_dry_run,
+        )
+        sys.exit(0 if res.get("ok") else 1)
 
     if elite_comply_dry_run or elite_comply_once:
         ok = run_elite_comply_sync_job(
@@ -13288,6 +13520,7 @@ if __name__ == "__main__":
         check_cairo_day_rollover()
         if not _is_paused:
             schedule.run_pending()
+            maybe_run_scheduled_early_discharge_sync()
         maybe_run_scheduled_elite_comply_slot()
 
         # Main-thread dispatch for control nodes (so sys.exit() on Env Push / OTA / Restart exits the whole process)

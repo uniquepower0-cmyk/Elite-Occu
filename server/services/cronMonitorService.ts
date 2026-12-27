@@ -12,6 +12,7 @@ export type CronJobKey =
 export type CronReportItemKey =
   | 'combined_sheets'
   | 'insured_non_cash'
+  | 'early_discharge_cases'
   | 'simple_or_list'
   | 'endoscopy_list'
   | 'cathlab_list'
@@ -83,6 +84,7 @@ const CACHE_TTL_MS = 30_000;
 export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
   combined_sheets: "Combined Mohanad's Sheets (All Images)",
   insured_non_cash: 'Insured & Non-Cash Patients',
+  early_discharge_cases: 'Early Discharge Cases Sheet (Tomorrow)',
   simple_or_list: 'Simple OR List Sheet',
   endoscopy_list: 'Endoscopy List Sheet',
   cathlab_list: 'Cath Lab List Sheet',
@@ -107,6 +109,7 @@ export function buildNight1150pmItems(): SelectedReportItem[] {
       partTargets: { occupancy: ['deputy', 'doctor_call'] },
     },
     { key: 'insured_non_cash', dayMode: 'today', targets: ['elite_buzz'] },
+    { key: 'early_discharge_cases', dayMode: 'tomorrow', targets: ['elite_buzz', 'doctor_call'] },
     { key: 'simple_or_list', dayMode: 'tomorrow', targets: ['deputy', 'doctor_call'] },
     { key: 'endoscopy_list', dayMode: 'tomorrow', targets: ['deputy'] },
     { key: 'cathlab_list', dayMode: 'tomorrow', targets: ['deputy'] },

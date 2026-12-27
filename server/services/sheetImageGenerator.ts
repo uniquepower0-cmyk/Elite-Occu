@@ -2290,3 +2290,165 @@ export async function generateInsuredNonCashJpeg(
   const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
   return { buffer, count: sorted.length };
 }
+
+export interface EarlyDischargeCaseRow {
+  room: string;
+  formattedRoom: string;
+  accommodationCategory: string;
+  name: string;
+  contractor: string;
+  responsibleOfficer: string;
+  specialty: string;
+  formattedDate: string;
+}
+
+export interface EarlyDischargeZoneGroup {
+  zoneName: string;
+  badgeColor: string;
+  rowColor: string;
+  items: EarlyDischargeCaseRow[];
+}
+
+/**
+ * Parses room numbers from textarea / Power BI newline lists.
+ * Preserves multi-word bed names on individual lines/comma-segments (e.g. "Bed 404 B",
+ * "NICU Bed 1", "Well Baby Bed 7", "Room 307", "404 B", "VIP 1") while remaining
+ * 100% backward-compatible with legacy space-separated plain room numbers ("406 412 418").
+ */
+export function parseEarlyDischargeRoomTokens(text: string): string[] {
+  if (!text) return [];
+  const rawSegments = String(text)
+    .split(/[\n\r,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+
+  const tokens: string[] = [];
+  for (const seg of rawSegments) {
+    const upper = seg.replace(/\s+/g, ' ').toUpperCase();
+    // If segment contains only space-separated plain room numbers/codes (e.g. "406 412 418" or "301 302A"),
+    // split on whitespace for backward compatibility with manual space-separated input.
+    const parts = upper.split(' ');
+    const looksLikePlainList =
+      parts.length > 1 &&
+      parts.every((p) => /^\d{2,4}[A-Z]?$/.test(p));
+    if (looksLikePlainList) {
+      tokens.push(...parts);
+    } else {
+      tokens.push(upper);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * Generates a 1:1 JPEG rendering of the downloadable Early Discharge Cases Sheet
+ * (8 columns + color-coded Zone banners + Cairo header).
+ */
+export async function generateEarlyDischargeCasesJpeg(
+  zones: EarlyDischargeZoneGroup[],
+  dateLabel: string
+): Promise<{ buffer: Buffer; count: number }> {
+  const width = 1600;
+  const headerHeight = 180;
+  const tableHeaderHeight = 38;
+  const sectionHeight = 34;
+  const rowHeight = 32;
+
+  const cols = [
+    { label: '# / الرقم', width: 65 },
+    { label: 'Room / الغرفة', width: 145 },
+    { label: 'Accommodation Degree / درجة الإقامة', width: 225 },
+    { label: 'Patient / اسم المريض', width: 310 },
+    { label: 'Contract / التعاقد', width: 255 },
+    { label: 'مسئول التعاقد', width: 185 },
+    { label: 'Speciality / التخصص', width: 225 },
+    { label: 'Date of Admission / تاريخ الدخول', width: 190 },
+  ];
+
+  const catColors: Record<string, string> = {
+    'Day Case': '#5C5A7F',
+    'اقتصادي': '#E65100',
+    'مميز شمالي': '#006064',
+    'مميز جنوبي': '#0D47A1',
+    'أولي عاديه': '#3E2723',
+    'جونيور سويت': '#4A148C',
+    'امبريال سويت': '#D81B60',
+    'رويال سويت': '#880E4F',
+    'بانوراما': '#1B5E20',
+  };
+
+  const nonEmptyZones = (zones || []).filter((z) => Array.isArray(z.items) && z.items.length > 0);
+  const totalCount = nonEmptyZones.reduce((acc, z) => acc + z.items.length, 0);
+
+  const totalTableHeight =
+    tableHeaderHeight +
+    nonEmptyZones.length * sectionHeight +
+    Math.max(totalCount, 1) * rowHeight +
+    30;
+
+  let tableSvgContent = `
+    <rect width="${width}" height="${totalTableHeight}" fill="#FFFFFF"/>
+    <rect y="0" width="${width}" height="${tableHeaderHeight}" fill="#37474F"/>
+  `;
+
+  let colX = 0;
+  cols.forEach((col, idx) => {
+    const hdrCellId = `cp_edhdr_${idx}`;
+    tableSvgContent += `
+      <clipPath id="${hdrCellId}"><rect x="${colX + 2}" y="0" width="${col.width - 4}" height="${tableHeaderHeight}"/></clipPath>
+      <rect x="${colX}" y="0" width="${col.width}" height="${tableHeaderHeight}" fill="#37474F" stroke="#B2B2B2" stroke-width="0.8"/>
+      <text clip-path="url(#${hdrCellId})" x="${colX + col.width / 2}" y="${tableHeaderHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(col.label)}</text>
+    `;
+    colX += col.width;
+  });
+
+  let currentY = tableHeaderHeight;
+  let serial = 1;
+
+  nonEmptyZones.forEach((zone) => {
+    const bannerLabel = `■  ${zone.zoneName} (Early Discharge Cases: ${zone.items.length})  ■`;
+    tableSvgContent += `
+      <rect x="0" y="${currentY}" width="${width}" height="${sectionHeight}" fill="${zone.badgeColor}" stroke="#FFFFFF" stroke-width="0.6"/>
+      <text x="${width / 2}" y="${currentY + sectionHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="13.5" font-weight="bold" fill="#FFFFFF" text-anchor="middle">${escapeXml(bannerLabel)}</text>
+    `;
+    currentY += sectionHeight;
+
+    zone.items.forEach((p) => {
+      const rowValues = [
+        String(serial++),
+        p.formattedRoom || p.room || '-',
+        p.accommodationCategory || '-',
+        p.name || '-',
+        p.contractor || '-',
+        p.responsibleOfficer || '-',
+        p.specialty || '-',
+        p.formattedDate || '-',
+      ];
+
+      let cellX = 0;
+      rowValues.forEach((val, colIdx) => {
+        const colDef = cols[colIdx];
+        const cellId = `cp_ed_${serial}_${colIdx}`;
+        const maxChars = Math.max(Math.floor(colDef.width / 6.8), 6);
+        const displayVal = truncateText(val, maxChars);
+        const isCatCol = colIdx === 2;
+        const catHex = isCatCol ? catColors[p.accommodationCategory] : undefined;
+        const isBold = (colIdx >= 1 && colIdx <= 5) || Boolean(catHex);
+        const textColor = catHex || '#000000';
+
+        tableSvgContent += `
+          <clipPath id="${cellId}"><rect x="${cellX + 2}" y="${currentY}" width="${colDef.width - 4}" height="${rowHeight}"/></clipPath>
+          <rect x="${cellX}" y="${currentY}" width="${colDef.width}" height="${rowHeight}" fill="${zone.rowColor}" stroke="#D2D7D9" stroke-width="0.8"/>
+          <text clip-path="url(#${cellId})" x="${cellX + colDef.width / 2}" y="${currentY + rowHeight / 2 + 4}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="11.5" font-weight="${isBold ? 'bold' : 'normal'}" fill="${textColor}" text-anchor="middle">${escapeXml(displayVal)}</text>
+        `;
+        cellX += colDef.width;
+      });
+      currentY += rowHeight;
+    });
+  });
+
+  const tableSvg = `<svg width="${width}" height="${totalTableHeight}" xmlns="http://www.w3.org/2000/svg">${tableSvgContent}</svg>`;
+  const headerBuf = await createExcelHeaderBuffer(`حالات الخروج المبكر (${dateLabel})`, width, headerHeight);
+  const buffer = await assembleSheetImage(headerBuf, tableSvg, width, headerHeight, totalTableHeight);
+  return { buffer, count: totalCount };
+}
