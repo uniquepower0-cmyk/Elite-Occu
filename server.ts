@@ -22682,6 +22682,21 @@ const telegramBotHandlers: TelegramBotHandlers = {
         });
         return { replyText: `⏳ Loading ${arg} from HMIS Physician Portal for ${pat.name || pat.mrn}...`, callbackToast: 'Loading...', editMessageId: msgId };
       }
+      if (op === 'pp_oh') {
+        const pat = pp.selectedPatient;
+        const orderButtons = Array.isArray(pp.orderButtons) ? pp.orderButtons : [];
+        const order = orderButtons[Number(arg)];
+        if (!pat || !order) {
+          return { callbackToast: 'Order expired — tap Refresh' };
+        }
+        await store.enqueueJob({
+          action: 'pp_order_html',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: { patient: pat, order },
+        });
+        return { callbackToast: `⏳ Fetching ${order.kind === 'rad' ? 'Radiology' : 'Lab'} HTML...` };
+      }
       if (op === 'pp_note') {
         const pat = pp.selectedPatient;
         if (!pat) return { replyText: 'Select a patient first.', callbackToast: 'No patient' };
@@ -24441,7 +24456,14 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
       const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
       const pat = session?.portalData?.selectedPatient || { patientGuid: '', episodeGuid: '', mrn: 'N/A', name: 'Patient' };
       const sec = (String(body.section || 'overview') as PhysicianSectionKey);
-      const view = buildPhysicianSectionView(sessionId, pat, sec, String(body.bodyText || ''));
+      const orderButtons = Array.isArray(body.orderButtons) ? body.orderButtons : undefined;
+      if (session && orderButtons) {
+        await store.saveSession({
+          ...session,
+          portalData: { ...(session.portalData || {}), orderButtons },
+        });
+      }
+      const view = buildPhysicianSectionView(sessionId, pat, sec, String(body.bodyText || ''), orderButtons);
       if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
         try {
           await telegramBotService.editMessageText(chatId, targetMsgId, view.text, view.replyMarkup);

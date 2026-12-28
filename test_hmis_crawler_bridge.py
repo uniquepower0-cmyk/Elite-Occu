@@ -552,6 +552,150 @@ class TestHmisCrawlerBridge(unittest.TestCase):
                 ["https://elite-occu-mirror.vercel.app/api/internal/hmis-crawler-callback"],
             )
 
+    def test_pp_orders_extracts_lab_rad_surgery_and_clickable_buttons(self) -> None:
+        patient = {"patientGuid": "p1", "episodeGuid": "e1", "conditionGuid": "c1", "name": "Test Patient", "mrn": "0000280728"}
+        master_payload = {
+            "LabOrders": [
+                {"PatientLabOrderGUID": "lab-1", "CreationDatetime": "2026-12-27T08:00:00", "StatusGUID": "12345678-1234-1234-1234-1234567890ab"},
+                {"PatientLabOrderGUID": "lab-2", "LabInvestigationName": "CRP Quantitative", "CreationDatetime": "2026-12-28T09:15:00", "StatusName": "Completed"},
+            ],
+            "RadOrders": [
+                {"PatientMIOrderDetailGUID": "rad-1", "MIInvestigationName": "CT Chest Without Contrast", "CreationDatetime": "2026-12-27T14:20:00", "ReportHTML": "<p>Clear lungs</p>"},
+                {"PatientMIOrderDetailGUID": "rad-2", "MIInvestigationName": "Chest X-Ray PA", "CreationDatetime": "2026-12-25T16:00:00", "ReportHTML": ""},
+            ],
+            "SurgeryOrders": [
+                {"FLOperationName": "Laparoscopic Cholecystectomy", "CreationDatetime": "2026-12-26T10:00:00", "Status": "Scheduled"},
+            ],
+        }
+
+        def fake_get_cached(rel_path: str, params=None, timeout=30):
+            if "GetMedicalOrdersMaster" in rel_path:
+                return master_payload
+            if "GetLabResultPrintDetails" in rel_path and (params or {}).get("LabOrderGUID") == "lab-1":
+                return [{"InvestigationName": "Complete Blood Count (CBC)", "Value": "12.5"}]
+            return []
+
+        with patch.object(bridge, "_hmis_get_json_cached", side_effect=fake_get_cached):
+            text, buttons = bridge.hmis_pp_get_orders_section(patient)
+
+        self.assertIn("🧪 Lab Orders (2):", text)
+        self.assertIn("CRP Quantitative", text)
+        self.assertIn("Complete Blood Count (CBC)", text)
+        self.assertNotIn("12345678-1234", text)
+        self.assertIn("🩻 Radiology Orders (2):", text)
+        self.assertIn("CT Chest Without Contrast", text)
+        self.assertIn("Chest X-Ray PA", text)
+        self.assertIn("🔪 Surgery Orders (1):", text)
+        self.assertIn("Laparoscopic Cholecystectomy", text)
+        self.assertEqual(len(buttons), 4)
+        self.assertEqual([b["kind"] for b in buttons], ["lab", "lab", "rad", "rad"])
+        self.assertEqual(buttons[0]["orderGuid"], "lab-2")  # newest-first
+        self.assertEqual(buttons[2]["orderGuid"], "rad-1")
+
+    def test_pp_financial_overview_and_pi_summary_include_applied_discounts(self) -> None:
+        patient_cash = {"patientGuid": "p1", "episodeGuid": "e-cash", "name": "Cash Patient", "mrn": "1001", "bed": "Bed 316"}
+        patient_ins = {"patientGuid": "p2", "episodeGuid": "e-ins", "name": "Insured Patient", "mrn": "1002", "bed": "Bed 204"}
+
+        def fake_get_cached(rel_path: str, params=None, timeout=30):
+            params = params or {}
+            if "GetPatientInfoBy" in rel_path:
+                return {"FinancialStatusGUID": "Cash" if params.get("episodeGUID") == "e-cash" else "Credit"}
+            if "GetPatientInvoiceHeaderIfExists" in rel_path:
+                if params.get("admissionGUID") == "e-cash":
+                    return {
+                        "PatientInvoiceGUID": "inv-cash",
+                        "FinancialStatusGUID": "Cash",
+                        "InvoiceTotal": 52000,
+                        "InvoiceNetAmount": 48500,
+                        "TotalPayments": 30000,
+                        "CurrentRemaining": 18500,
+                        "TotalContractDiscount": 0,
+                        "InvoiceDetails": [],
+                    }
+                return {
+                    "PatientInvoiceGUID": "inv-ins",
+                    "FinancialStatusGUID": "Credit",
+                    "ContractorName": "Misr Insurance",
+                    "InvoiceTotal": 40000,
+                    "InvoiceNetAmount": 34800,
+                    "TotalContractDiscount": 4200,
+                    "InvoiceDetails": [],
+                }
+            if "GetInvoiceDiscountList" in rel_path:
+                if params.get("PatientInvoiceGUID") == "inv-cash":
+                    return [{"DiscountName": "Director Approval", "DiscountPercentage": 10, "Amount": 3500}]
+                if params.get("PatientInvoiceGUID") == "inv-ins":
+                    return [{"DiscountName": "Special Patient Share Discount", "Amount": 1000}]
+            return []
+
+        with patch.object(bridge, "_hmis_get_json_cached", side_effect=fake_get_cached):
+            cash_txt = bridge.hmis_pp_get_section(patient_cash, "financial")
+            ins_txt = bridge.hmis_pp_get_section(patient_ins, "financial")
+
+        self.assertIn("Payment Type: Cash", cash_txt)
+        self.assertIn("Total Invoice: 48,500.00 EGP", cash_txt)
+        self.assertIn("Applied Discount: 3,500.00 EGP", cash_txt)
+        self.assertIn("Director Approval (10%): 3,500.00 EGP", cash_txt)
+        self.assertIn("Paid: 30,000.00 EGP", cash_txt)
+        self.assertIn("Remaining: 18,500.00 EGP", cash_txt)
+
+        self.assertIn("Payment Type: Contractor", ins_txt)
+        self.assertIn("Contractor: Misr Insurance", ins_txt)
+        self.assertIn("Contract Discount: 4,200.00 EGP", ins_txt)
+        self.assertIn("Applied Discount: 1,000.00 EGP", ins_txt)
+        self.assertIn("Special Patient Share Discount: 1,000.00 EGP", ins_txt)
+        self.assertNotIn("Remaining:", ins_txt)
+
+    def test_pp_latest_note_returns_newest_first(self) -> None:
+        patient = {"patientGuid": "p1", "episodeGuid": "e1", "conditionGuid": "c1", "name": "Note Patient", "mrn": "2001"}
+        master_payload = {
+            "ProgressNotes": [
+                {"ProgressNotesDate": "2026-12-25T08:00:00", "Notes": "Older admission note", "PhysicianName": "Dr. Old"},
+                {"ProgressNotesDate": "2026-12-28T09:15:00", "Notes": "<p>Latest morning round stable</p>", "PhysicianName": "Dr. Mohamed Ali"},
+                {"ProgressNotesDate": "2026-12-26T14:00:00", "Notes": "Middle note", "PhysicianName": "Dr. Mid"},
+            ]
+        }
+        with patch.object(bridge, "_hmis_get_json_cached", return_value=master_payload):
+            latest = bridge.hmis_pp_get_section(patient, "latest_note")
+
+        self.assertIn("Physician Progress Note", latest)
+        self.assertIn("Dr. Mohamed Ali", latest)
+        self.assertIn("Latest morning round stable", latest)
+        self.assertNotIn("Older admission note", latest)
+
+    def test_pp_send_order_html_rad_and_pending_notice(self) -> None:
+        patient = {"patientGuid": "p1", "episodeGuid": "e1", "conditionGuid": "c1", "name": "Rad Patient", "mrn": "3001"}
+        master_payload = {
+            "RadOrders": [
+                {"PatientMIOrderDetailGUID": "rad-1", "MIInvestigationName": "CT Chest", "CreationDatetime": "2026-12-27T14:20:00", "ReportHTML": "<p>Normal CT</p>"},
+                {"PatientMIOrderDetailGUID": "rad-2", "MIInvestigationName": "Chest X-Ray", "CreationDatetime": "2026-12-28T10:00:00", "ReportHTML": ""},
+            ]
+        }
+        sent_docs: list[dict] = []
+        sent_texts: list[str] = []
+
+        def fake_get_cached(rel_path: str, params=None, timeout=30):
+            if "GetMedicalOrdersMaster" in rel_path:
+                return master_payload
+            if "GetPatientInfoBy" in rel_path:
+                return {"FullName": "Rad Patient", "MRN": "3001"}
+            return {}
+
+        with (
+            patch.object(bridge, "_hmis_get_json_cached", side_effect=fake_get_cached),
+            patch.object(bridge, "_hmis_fetch_logo_data_uri", return_value=""),
+            patch.object(bridge, "_hmis_get_tg_token", return_value="tok"),
+            patch.object(bridge, "_hmis_send_telegram_document_direct", side_effect=lambda **kw: (sent_docs.append(kw) or (True, ""))),
+            patch.object(bridge, "_hmis_edit_or_send_telegram_text_direct", side_effect=lambda **kw: (sent_texts.append(kw["text"]) or (True, ""))),
+        ):
+            bridge.hmis_pp_send_order_html(patient, {"kind": "rad", "orderGuid": "rad-1", "label": "1. CT Chest", "date": "2026-12-27"}, "s1", "c1")
+            bridge.hmis_pp_send_order_html(patient, {"kind": "rad", "orderGuid": "rad-2", "label": "2. Chest X-Ray", "date": "2026-12-28"}, "s1", "c1")
+
+        self.assertEqual(len(sent_docs), 1)
+        self.assertIn("Normal CT", sent_docs[0]["html_content"])
+        self.assertEqual(len(sent_texts), 1)
+        self.assertIn("No finalized radiology report yet", sent_texts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

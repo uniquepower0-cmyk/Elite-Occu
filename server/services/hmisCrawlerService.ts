@@ -175,6 +175,7 @@ export interface HmisCrawlerJob {
     | 'nurse_doctor_call_recent'
     | 'pp_patients'
     | 'pp_section'
+    | 'pp_order_html'
     | 'pp_discharge_options'
     | 'pp_discharge_exec'
     | 'pp_note_exec'

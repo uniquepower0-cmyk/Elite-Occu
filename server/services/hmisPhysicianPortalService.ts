@@ -24,9 +24,20 @@ export interface PhysicianLookupOption {
   name: string;
 }
 
+export interface PhysicianOrderButton {
+  kind: 'lab' | 'rad';
+  orderGuid: string;
+  seqId?: string;
+  label: string;
+  date?: string;
+  hasReport?: boolean;
+}
+
 export type PhysicianSectionKey =
   | 'overview'
   | 'vitals'
+  | 'financial'
+  | 'latest_note'
   | 'allergies_dx'
   | 'meds'
   | 'notes'
@@ -36,6 +47,8 @@ export type PhysicianSectionKey =
 export const PHYSICIAN_SECTION_LABELS: Record<PhysicianSectionKey, string> = {
   overview: '📋 Clinical Overview',
   vitals: '💓 Vital Signs',
+  financial: '💰 Financial Overview',
+  latest_note: '📝 Latest Progress Note',
   allergies_dx: '⚠️ Allergies & Dx',
   meds: '💊 Active Meds',
   notes: '📝 Progress Notes',
@@ -155,6 +168,10 @@ export function buildPhysicianPatientHubView(
       { text: '💓 Vitals', callback_data: `cc:pp_sec:${sid}:vitals` },
     ],
     [
+      { text: '💰 Financial Overview', callback_data: `cc:pp_sec:${sid}:financial` },
+      { text: '📝 Latest Note', callback_data: `cc:pp_sec:${sid}:latest_note` },
+    ],
+    [
       { text: '⚠️ Allergies & Dx', callback_data: `cc:pp_sec:${sid}:allergies_dx` },
       { text: '💊 Active Meds', callback_data: `cc:pp_sec:${sid}:meds` },
     ],
@@ -182,24 +199,33 @@ export function buildPhysicianSectionView(
   sessionId: string,
   patient: PhysicianPortalPatient,
   sectionKey: PhysicianSectionKey,
-  bodyText: string
+  bodyText: string,
+  orderButtons?: PhysicianOrderButton[]
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const title = PHYSICIAN_SECTION_LABELS[sectionKey] || sectionKey;
   const isEr = isPhysicianErPatient(patient);
   const locPart = patient.bed ? ` | ${isEr ? 'ER ' : ''}${patient.bed}` : (isEr ? ' | ER' : '');
   const header = `🩺 ${title}\n• ${patient.name || 'Patient'} | MRN: ${patient.mrn || 'N/A'}${locPart}\n`;
   const trimmedBody = (bodyText || 'No records found.').slice(0, 3400);
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+  if (sectionKey === 'orders' && Array.isArray(orderButtons) && orderButtons.length > 0) {
+    orderButtons.slice(0, 30).forEach((btn, idx) => {
+      const icon = btn.kind === 'rad' ? '🩻' : '🧪';
+      const dtShort = btn.date ? ` · ${String(btn.date).slice(5, 10)}` : '';
+      const cleanLbl = String(btn.label || (btn.kind === 'rad' ? 'Radiology' : 'Lab')).trim();
+      const maxLen = Math.max(12, 46 - dtShort.length);
+      const shortLbl = cleanLbl.length > maxLen ? `${cleanLbl.slice(0, maxLen - 1)}…` : cleanLbl;
+      rows.push([{ text: `${icon} ${shortLbl}${dtShort}`, callback_data: `cc:pp_oh:${sessionId}:${idx}` }]);
+    });
+  }
+  rows.push([
+    { text: '🔄 Refresh', callback_data: `cc:pp_sec:${sessionId}:${sectionKey}` },
+    { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sessionId}` },
+  ]);
+  rows.push([{ text: '❌ Close', callback_data: `cc:pp_x:${sessionId}` }]);
   return {
     text: `${header}\n${trimmedBody}`,
-    replyMarkup: {
-      inline_keyboard: [
-        [
-          { text: '🔄 Refresh', callback_data: `cc:pp_sec:${sessionId}:${sectionKey}` },
-          { text: '⬅️ Patient Hub', callback_data: `cc:pp_hub:${sessionId}` },
-        ],
-        [{ text: '❌ Close', callback_data: `cc:pp_x:${sessionId}` }],
-      ],
-    },
+    replyMarkup: { inline_keyboard: rows },
   };
 }
 

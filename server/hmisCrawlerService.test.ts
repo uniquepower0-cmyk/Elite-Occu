@@ -36,6 +36,7 @@ import {
   buildPhysicianDischargeReasonView,
   buildPhysicianNoteConfirmView,
   buildPhysicianPatientHubView,
+  buildPhysicianSectionView,
   buildPhysicianPatientListView,
   sortDischargeReasonsWithPriority,
 } from './services/hmisPhysicianPortalService';
@@ -475,8 +476,28 @@ describe('hmisCrawlerService helpers', () => {
     });
     const activeCbs = hubActive.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
     expect(activeCbs).toContain('cc:pp_do:pp_12345678');
+    expect(activeCbs).toContain('cc:pp_sec:pp_12345678:financial');
+    expect(activeCbs).toContain('cc:pp_sec:pp_12345678:latest_note');
     expect(activeCbs).not.toContain('cc:pp_dc:pp_12345678');
     expect(activeCbs).not.toContain('cc:pp_df:pp_12345678');
+
+    // Verify clickable Lab/Rad HTML order buttons in Orders section view
+    const ordersView = buildPhysicianSectionView(
+      'pp_12345678',
+      ppSession.portalData!.selectedPatient,
+      'orders',
+      '🧪 Lab Orders (1):\n  1. CBC',
+      [
+        { kind: 'lab', orderGuid: 'lab-1', label: '1. Complete Blood Count (CBC)', date: '2026-12-28', hasReport: true },
+        { kind: 'rad', orderGuid: 'rad-1', label: '1. CT Chest Without Contrast', date: '2026-12-27', hasReport: true },
+      ]
+    );
+    const orderCbs = ordersView.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(orderCbs).toContain('cc:pp_oh:pp_12345678:0');
+    expect(orderCbs).toContain('cc:pp_oh:pp_12345678:1');
+    for (const b of ordersView.replyMarkup.inline_keyboard.flat()) {
+      expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+    }
 
     const hubMed = buildPhysicianPatientHubView({
       ...ppSession,

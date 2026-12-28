@@ -11642,6 +11642,498 @@ def _hmis_pp_resolve_condition(patient: dict[str, Any]) -> tuple[str, str, str]:
     return pguid, eguid, cguid
 
 
+_HMIS_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_HMIS_LOGGED_UNKNOWN_ORDER_BUCKETS: set[str] = set()
+
+
+def _hmis_is_uuid_str(val: Any) -> bool:
+    return bool(_HMIS_UUID_RE.match(str(val or "").strip()))
+
+
+def _hmis_pp_extract_order_dt(o: dict[str, Any]) -> Any:
+    for k in (
+        "CreationDatetime",
+        "CreationDateTime",
+        "OrderDate",
+        "OrderDateTime",
+        "CreationDate",
+        "RequestDate",
+        "OperationDate",
+        "Date",
+    ):
+        v = o.get(k)
+        if v not in (None, ""):
+            return v
+    return ""
+
+
+def _hmis_pp_extract_order_status(o: dict[str, Any]) -> str:
+    for k in ("StatusName", "OrderStatusName", "Status", "OrderStatus", "StatusDescription", "RequestStatus", "StatusGUID"):
+        v = str(o.get(k) or "").strip()
+        if v and not _hmis_is_uuid_str(v):
+            return v
+    return ""
+
+
+def _hmis_pp_extract_order_label(o: dict[str, Any], bucket_key: str) -> str:
+    bucket_keys: dict[str, tuple[str, ...]] = {
+        "rad": (
+            "MIInvestigationName",
+            "InvestigationName",
+            "ServiceName",
+            "RadName",
+            "ModalityName",
+            "ProcedureName",
+            "Name",
+            "FLName",
+            "Description",
+            "OrderName",
+            "ItemName",
+            "Notes",
+        ),
+        "lab": (
+            "LabInvestigationName",
+            "InvestigationName",
+            "TestName",
+            "LabTestName",
+            "ProfileName",
+            "PanelName",
+            "ServiceName",
+            "Name",
+            "FLName",
+            "OrderName",
+            "ItemName",
+            "Description",
+            "OrderCode",
+            "Code",
+            "Notes",
+        ),
+        "surgery": (
+            "FLOperationName",
+            "OperationName",
+            "SurgeryName",
+            "ProcedureName",
+            "ServiceName",
+            "SLOperationName",
+            "Name",
+            "FLName",
+            "Title",
+            "Description",
+            "OrderName",
+            "Notes",
+        ),
+        "procedure": (
+            "ProcedureName",
+            "FLOperationName",
+            "OperationName",
+            "ServiceName",
+            "Name",
+            "FLName",
+            "Title",
+            "Description",
+            "OrderName",
+            "Notes",
+        ),
+        "instructions": (
+            "Instruction",
+            "Instructions",
+            "PhysicianInstructions",
+            "Notes",
+            "Note",
+            "Description",
+            "Text",
+            "Name",
+        ),
+    }
+    for k in bucket_keys.get(bucket_key, ()):
+        raw = o.get(k)
+        if raw in (None, ""):
+            continue
+        s = str(raw).strip()
+        if not s or _hmis_is_uuid_str(s):
+            continue
+        if bucket_key == "rad" and k == "MIInvestigationName":
+            inv_nm, _ = _hmis_split_investigation_label(s)
+            if inv_nm:
+                return inv_nm[:90]
+        clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s)).strip()
+        if clean:
+            return clean[:90]
+
+    # Generic case-insensitive fallback over descriptive non-GUID string fields
+    hint_tokens = ("name", "title", "desc", "invest", "operat", "surg", "proc", "test", "service", "order", "instruct", "note", "text", "code")
+    skip_tokens = ("guid", "date", "time", "status", "createdby", "modifiedby", "updatedby", "doctor", "physician", "patient", "mrn", "bed", "floor", "ward")
+    for k, v in o.items():
+        if not isinstance(v, str):
+            continue
+        kl = str(k).lower()
+        if any(st in kl for st in skip_tokens) or kl.endswith("id"):
+            continue
+        if any(ht in kl for ht in hint_tokens):
+            clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", v)).strip()
+            if clean and not _hmis_is_uuid_str(clean):
+                return clean[:90]
+
+    if bucket_key not in _HMIS_LOGGED_UNKNOWN_ORDER_BUCKETS:
+        _HMIS_LOGGED_UNKNOWN_ORDER_BUCKETS.add(bucket_key)
+        log(f"[HMIS Physician Orders] Unmapped {bucket_key} order keys: {sorted(o.keys())[:30]}", level="warning")
+
+    seq = str(o.get("OrderCode") or o.get("Code") or o.get("SeqID") or "").strip()
+    if seq and not _hmis_is_uuid_str(seq):
+        return f"Order #{seq}"
+    return f"{bucket_key.title()} Order"
+
+
+def _hmis_pp_sort_notes_desc(notes: list[Any]) -> list[dict[str, Any]]:
+    valid = [n for n in notes if isinstance(n, dict)]
+
+    def _note_sort_key(n: dict[str, Any]) -> str:
+        for k in ("ProgressNotesDate", "CreationDate", "CreationDatetime", "CreationDateTime", "Date"):
+            v = str(n.get(k) or "").strip()
+            if v:
+                return v
+        return ""
+
+    return sorted(valid, key=_note_sort_key, reverse=True)
+
+
+def _hmis_pp_extract_note_text(n: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k in ("Notes", "Assesment", "Assessment", "Subjective", "Objective", "Progress_Plan", "Plan", "Description"):
+        raw = str(n.get(k) or "").strip()
+        if not raw:
+            continue
+        clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw)).strip()
+        if clean and clean not in parts:
+            parts.append(clean)
+    return " | ".join(parts) if len(parts) > 1 else (parts[0] if parts else "")
+
+
+def _hmis_pp_extract_note_author(n: dict[str, Any]) -> str:
+    for k in ("PhysicianName", "DoctorName", "CreatedByName", "EmployeeName", "NurseName", "UserName", "CreatedBy"):
+        v = str(n.get(k) or "").strip()
+        if v and not _hmis_is_uuid_str(v):
+            return v
+    return ""
+
+
+def _hmis_pi_fetch_applied_discounts(
+    hdr: dict[str, Any],
+    all_lines: list[dict[str, Any]],
+    iguid: str = "",
+) -> dict[str, Any]:
+    """Extracts Contract Discount and Applied/Other Discounts (itemized via GetInvoiceDiscountList)."""
+    line_contract = sum(float(ln.get("ContractDiscount") or 0) for ln in all_lines)
+    line_other = sum(float(ln.get("TotalOtherDiscountValue") or 0) for ln in all_lines)
+    contract_disc = float(hdr.get("TotalContractDiscount") or line_contract)
+    hdr_other = float(
+        hdr.get("TotalOtherDiscountValue")
+        or hdr.get("TotalOtherDiscount")
+        or hdr.get("ExtraDiscount")
+        or hdr.get("PatientDiscount")
+        or hdr.get("TotalPatientDiscount")
+        or 0
+    )
+    invoice_guid = str(iguid or hdr.get("PatientInvoiceGUID") or "").strip()
+    items: list[dict[str, Any]] = []
+    if invoice_guid:
+        try:
+            discs = _hmis_get_json_cached(
+                "BillingModule/api/PatientInvoice/GetInvoiceDiscountList",
+                {"PatientInvoiceGUID": invoice_guid},
+                timeout=25,
+            )
+            if isinstance(discs, list):
+                for d in discs:
+                    if not isinstance(d, dict):
+                        continue
+                    nm = str(
+                        d.get("DiscountName")
+                        or d.get("DiscountReason")
+                        or d.get("Reason")
+                        or d.get("GroupName")
+                        or d.get("DiscountType")
+                        or d.get("Description")
+                        or "Discount"
+                    ).strip()
+                    pct = d.get("DiscountPercentage") if d.get("DiscountPercentage") is not None else d.get("Percentage")
+                    amt = float(d.get("Amount") or d.get("DiscountAmount") or d.get("DiscountValue") or d.get("Value") or 0)
+                    pct_f = 0.0
+                    try:
+                        pct_f = float(pct) if pct not in (None, "") else 0.0
+                    except Exception:
+                        pct_f = 0.0
+                    if amt <= 0 and pct_f <= 0:
+                        continue
+                    lbl = f"{nm} ({pct_f:g}%)" if pct_f > 0 else nm
+                    items.append({"label": lbl, "amount": amt, "percentage": pct_f})
+        except Exception:
+            pass
+
+    items_sum = sum(float(it.get("amount") or 0) for it in items)
+    applied_disc = items_sum if items_sum > 0 else max(hdr_other, line_other)
+    total_disc_hdr = float(hdr.get("TotalDiscount") or 0)
+    if applied_disc <= 0 and total_disc_hdr > contract_disc:
+        applied_disc = max(0.0, total_disc_hdr - contract_disc)
+    return {
+        "contract_disc": contract_disc,
+        "applied_disc": applied_disc,
+        "items": items,
+    }
+
+
+def hmis_pp_get_orders_section(patient: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """Returns (formatted_text, clickable_order_buttons) for Physician Portal Orders section."""
+    pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
+    if not pguid or not eguid:
+        return "Missing patientGuid or episodeGuid for this patient.", []
+
+    master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
+    lines: list[str] = []
+    order_buttons: list[dict[str, Any]] = []
+
+    # 1. Lab Orders (deduplicate by PatientLabOrderGUID, sort newest-first, clickable for HTML)
+    raw_labs = [o for o in (master.get("LabOrders") or []) if isinstance(o, dict)]
+    if raw_labs:
+        raw_labs.sort(key=lambda o: str(_hmis_pp_extract_order_dt(o) or ""), reverse=True)
+        lab_groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        for idx_l, lo in enumerate(raw_labs):
+            lg = str(lo.get("PatientLabOrderGUID") or "").strip() or f"lab_{idx_l}"
+            lbl = _hmis_pp_extract_order_label(lo, "lab")
+            if lg not in lab_groups:
+                lab_groups[lg] = {
+                    "guid": str(lo.get("PatientLabOrderGUID") or "").strip(),
+                    "labels": [lbl] if lbl else [],
+                    "status": _hmis_pp_extract_order_status(lo),
+                    "dt_raw": _hmis_pp_extract_order_dt(lo),
+                    "seqId": str(lo.get("SeqID") or lo.get("OrderCode") or "").strip(),
+                }
+            elif lbl and lbl not in lab_groups[lg]["labels"]:
+                lab_groups[lg]["labels"].append(lbl)
+
+        lab_entries = list(lab_groups.values())
+        lines.append(f"🧪 Lab Orders ({len(lab_entries)}):")
+        for i, entry in enumerate(lab_entries[:12], start=1):
+            lg = entry["guid"]
+            lbl = ", ".join(entry["labels"]) if entry["labels"] else "Lab Order"
+            if lg and (lbl.startswith("Order #") or lbl == "Lab Order") and i <= 6:
+                try:
+                    det = _hmis_get_json_cached(
+                        "LaboratoryModule/api/LabResult/GetLabResultPrintDetails",
+                        {"LabOrderGUID": lg, "LabInvestigationGUID": ""},
+                        timeout=25,
+                    )
+                    if isinstance(det, list) and det:
+                        invs: list[str] = []
+                        for row in det:
+                            if isinstance(row, dict):
+                                inm = str(row.get("InvestigationName") or "").strip()
+                                if inm and inm not in invs:
+                                    invs.append(inm)
+                        if invs:
+                            lbl = ", ".join(invs[:3]) + (f" (+{len(invs) - 3})" if len(invs) > 3 else "")
+                except Exception:
+                    pass
+            lbl = lbl[:90]
+            st = entry["status"]
+            dt_fmt = hmis_format_dt(entry["dt_raw"])
+            dt_iso = hmis_extract_iso_date(entry["dt_raw"])
+            lines.append(f"  {i}. {lbl}" + (f" ({st})" if st else "") + (f" · {dt_fmt}" if dt_fmt else ""))
+            if lg:
+                order_buttons.append({
+                    "kind": "lab",
+                    "orderGuid": lg,
+                    "seqId": entry["seqId"],
+                    "label": f"{i}. {lbl}",
+                    "date": dt_iso,
+                    "hasReport": True,
+                })
+        if len(lab_entries) > 12:
+            lines.append(f"  (+{len(lab_entries) - 12} more lab orders)")
+        lines.append("")
+
+    # 2. Radiology Orders (sort newest-first, clickable for HTML)
+    raw_rads = [o for o in (master.get("RadOrders") or []) if isinstance(o, dict)]
+    if raw_rads:
+        raw_rads.sort(key=lambda o: str(_hmis_pp_extract_order_dt(o) or ""), reverse=True)
+        lines.append(f"🩻 Radiology Orders ({len(raw_rads)}):")
+        for i, ro in enumerate(raw_rads[:12], start=1):
+            rg = str(ro.get("PatientMIOrderDetailGUID") or "").strip()
+            seq = str(ro.get("SeqID") or "").strip()
+            lbl = _hmis_pp_extract_order_label(ro, "rad")
+            has_rep = bool((ro.get("ReportHTML") or "").strip() or (ro.get("Report") or "").strip())
+            st = _hmis_pp_extract_order_status(ro) or ("Reported" if has_rep else "")
+            dt_raw = _hmis_pp_extract_order_dt(ro)
+            dt_fmt = hmis_format_dt(dt_raw)
+            dt_iso = hmis_extract_iso_date(dt_raw)
+            lines.append(f"  {i}. {lbl}" + (f" ({st})" if st else "") + (f" · {dt_fmt}" if dt_fmt else ""))
+            if rg or seq:
+                order_buttons.append({
+                    "kind": "rad",
+                    "orderGuid": rg,
+                    "seqId": seq,
+                    "label": f"{i}. {lbl}",
+                    "date": dt_iso,
+                    "hasReport": has_rep,
+                })
+        if len(raw_rads) > 12:
+            lines.append(f"  (+{len(raw_rads) - 12} more radiology orders)")
+        lines.append("")
+
+    # 3. Surgery, Procedure, Instructions
+    other_buckets = [
+        ("🔪 Surgery Orders", "surgery", master.get("SurgeryOrders")),
+        ("🩺 Procedure Orders", "procedure", master.get("ProcedureOrders")),
+        ("📌 Instructions", "instructions", master.get("Instructions")),
+    ]
+    for title, bkey, items in other_buckets:
+        valid_items = [o for o in (items or []) if isinstance(o, dict)]
+        if not valid_items:
+            continue
+        valid_items.sort(key=lambda o: str(_hmis_pp_extract_order_dt(o) or ""), reverse=True)
+        lines.append(f"{title} ({len(valid_items)}):")
+        for o in valid_items[:8]:
+            nm = _hmis_pp_extract_order_label(o, bkey)
+            st = _hmis_pp_extract_order_status(o)
+            dt_fmt = hmis_format_dt(_hmis_pp_extract_order_dt(o))
+            lines.append(f"  - {nm}" + (f" ({st})" if st else "") + (f" · {dt_fmt}" if dt_fmt else ""))
+        if len(valid_items) > 8:
+            lines.append(f"  (+{len(valid_items) - 8} more)")
+        lines.append("")
+
+    if order_buttons:
+        lines.append("Tap any Lab or Radiology order below to download its HTML report:")
+
+    text = "\n".join(lines).strip() or "No Lab/Rad/Surgery/Procedure orders found (90-day window)."
+    return text, order_buttons[:30]
+
+
+def hmis_pp_send_order_html(patient: dict[str, Any], order: dict[str, Any], session_id: str, chat_id: str) -> None:
+    """Generates and sends a single Lab or Radiology order HTML report to Telegram."""
+    pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
+    pname = str(patient.get("name") or "Patient").strip()
+    mrn = str(patient.get("mrn") or "N/A").strip()
+    kind = str(order.get("kind") or "").strip().lower()
+    order_guid = str(order.get("orderGuid") or "").strip()
+    seq_id = str(order.get("seqId") or "").strip()
+    label = str(order.get("label") or ("Radiology Order" if kind == "rad" else "Lab Order")).strip()
+    order_date = str(order.get("date") or "").strip()
+
+    def _notify_notice(msg: str) -> None:
+        if _hmis_get_tg_token():
+            ok_d, _ = _hmis_edit_or_send_telegram_text_direct(chat_id=chat_id, text=msg, status_msg_id=None)
+            if ok_d:
+                return
+        _hmis_post_callback({"event": "progress", "sessionId": session_id, "chatId": chat_id, "message": msg})
+
+    def _deliver_html(cat_key: str, cat_label: str, doc_label: str, section_html: str) -> None:
+        safe_mrn = re.sub(r"[^A-Za-z0-9_-]", "", mrn) or "MRN"
+        safe_name = re.sub(r"[^A-Za-z0-9]+", "_", pname).strip("_")[:28] or "Patient"
+        safe_lbl = re.sub(r"[^A-Za-z0-9]+", "_", re.sub(r"^\d+\.\s*", "", label)).strip("_")[:28] or cat_key
+        fname = f"HMIS_{safe_mrn}_{safe_name}_{cat_key}_{safe_lbl}.html"
+        combined_html = hmis_combine_category_html(
+            f"{cat_label} — {pname}",
+            cat_label,
+            pname,
+            mrn,
+            [(doc_label, section_html)],
+        )
+        caption = f"📄 {cat_label} — {pname} (MRN: {mrn})\n• {doc_label}"
+        if _hmis_get_tg_token():
+            ok_d, err_d = _hmis_send_telegram_document_direct(
+                chat_id=chat_id,
+                file_name=fname,
+                caption=caption,
+                html_content=combined_html,
+            )
+            if ok_d:
+                return
+            log(f"[HMIS PP Order HTML] Direct TG fallback: {err_d}", level="warning")
+        _hmis_post_callback({
+            "event": "document",
+            "sessionId": session_id,
+            "chatId": chat_id,
+            "fileName": fname,
+            "category": cat_label,
+            "caption": caption,
+            "htmlContent": combined_html,
+        })
+
+    if not pguid or not eguid:
+        _notify_notice("❌ Missing patient/episode ID for this order.")
+        return
+
+    pinfo = _hmis_get_json_cached("MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy", {"pid": pguid, "episodeGUID": eguid}, timeout=30)
+    if isinstance(pinfo, list) and pinfo:
+        pinfo = pinfo[0]
+    if not isinstance(pinfo, dict):
+        pinfo = dict(patient)
+    logo_uri = _hmis_fetch_logo_data_uri()
+
+    if kind == "lab":
+        if not order_guid:
+            _notify_notice(f"ℹ️ Missing Lab Order ID for {label}.")
+            return
+        details = _hmis_get_json_cached(
+            "LaboratoryModule/api/LabResult/GetLabResultPrintDetails",
+            {"LabOrderGUID": order_guid, "LabInvestigationGUID": ""},
+            timeout=45,
+        ) or []
+        valid = [d for d in details if isinstance(d, dict) and str(d.get("Value") or "").strip() != ""] if isinstance(details, list) else []
+        if not valid:
+            dt_s = f" ({order_date})" if order_date else ""
+            _notify_notice(f"ℹ️ No finalized lab results yet for {label}{dt_s}.")
+            return
+        master_info: dict[str, Any] = {"PatientLabOrderGUID": order_guid, "CreationDatetime": order_date}
+        try:
+            m_res = _hmis_get_json_cached("LaboratoryModule/api/LabResult/GetLabResultPrintMaster", {"LabOrderGUID": order_guid}, timeout=30)
+            if isinstance(m_res, list) and m_res and isinstance(m_res[0], dict):
+                master_info.update(m_res[0])
+            elif isinstance(m_res, dict):
+                master_info.update(m_res)
+        except Exception:
+            pass
+        sort_dt = str(master_info.get("CreationDatetime") or order_date or "")
+        day_iso = hmis_extract_iso_date(sort_dt) or order_date or "undated"
+        order_obj = {
+            "day_iso": day_iso,
+            "sort_dt": sort_dt,
+            "pinfo": pinfo,
+            "lab_order_guid": order_guid,
+            "master_info": master_info,
+            "details": valid,
+        }
+        sec_html = _hmis_build_daily_lab_section(logo_uri, pinfo, day_iso, [order_obj])
+        _deliver_html("Lab", "Laboratory Report", f"{day_iso} — {re.sub(r'^\\d+\\.\\s*', '', label)}", sec_html)
+        return
+
+    if kind == "rad":
+        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
+        rad_orders = [o for o in (master.get("RadOrders") or []) if isinstance(o, dict)]
+        matched = None
+        for ro in rad_orders:
+            rg = str(ro.get("PatientMIOrderDetailGUID") or "").strip()
+            rq = str(ro.get("SeqID") or "").strip()
+            if (order_guid and rg == order_guid) or (seq_id and rq == seq_id):
+                matched = ro
+                break
+        if not matched:
+            _notify_notice(f"ℹ️ Radiology order not found in HMIS for {label}.")
+            return
+        raw_rep = (matched.get("ReportHTML") or "").strip() or (matched.get("Report") or "").strip()
+        if not raw_rep:
+            dt_s = f" ({order_date})" if order_date else ""
+            _notify_notice(f"ℹ️ No finalized radiology report yet for {label}{dt_s}.")
+            return
+        inv_name, note = _hmis_split_investigation_label(matched.get("MIInvestigationName") or label)
+        day_iso = hmis_extract_iso_date(matched.get("CreationDatetime")) or order_date or "undated"
+        sec_html = _hmis_build_rad_section(logo_uri, pinfo, matched, inv_name, note, _hmis_clean_rad_html(raw_rep))
+        _deliver_html("Radiology", "Radiology Report", f"{day_iso} — {inv_name}", sec_html)
+        return
+
+    _notify_notice(f"ℹ️ Unsupported order type: {kind or 'unknown'}.")
+
+
 def hmis_pp_get_section(patient: dict[str, Any], section: str) -> str:
     """Fetches a read-only clinical section from MedicalModuleFinal/api/PhysicianPortal/* using verified live schemas."""
     sec = str(section or "overview").strip().lower()
@@ -11764,41 +12256,120 @@ def hmis_pp_get_section(patient: dict[str, Any], section: str) -> str:
         footer = f"\n\n({stopped_count} discontinued/stopped meds omitted)" if stopped_count else ""
         return "\n".join(active_lines) + footer
 
-    if sec == "orders":
-        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
-        buckets = [
-            ("🧪 Lab Orders", master.get("LabOrders")),
-            ("🩻 Radiology Orders", master.get("RadOrders")),
-            ("🔪 Surgery Orders", master.get("SurgeryOrders")),
-            ("🩺 Procedure Orders", master.get("ProcedureOrders")),
-            ("📌 Instructions", master.get("Instructions")),
-        ]
+    if sec == "financial":
+        pinfo = _hmis_get_json_cached("MedicalModuleFinal/api/PhysicianPortal/GetPatientInfoBy", {"pid": pguid, "episodeGUID": eguid}, timeout=30)
+        if isinstance(pinfo, list) and pinfo:
+            pinfo = pinfo[0]
+        if not isinstance(pinfo, dict):
+            pinfo = {}
+        hdr = None
+        try:
+            hdr = _hmis_get_json_cached(
+                "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                {"admissionGUID": eguid},
+                timeout=45,
+            )
+            if isinstance(hdr, list) and hdr:
+                hdr = hdr[0]
+        except Exception:
+            hdr = None
+        hdr_dict = hdr if isinstance(hdr, dict) else {}
+        fin_status = str(hdr_dict.get("FinancialStatusGUID") or pinfo.get("FinancialStatusGUID") or "").strip()
+        contractor_name = str(
+            hdr_dict.get("ContractorName")
+            or pinfo.get("ContractorName")
+            or hdr_dict.get("ContractorType")
+            or ""
+        ).strip()
+        fin_low = fin_status.lower()
+        c_low = contractor_name.lower()
+        is_cash = (
+            fin_low == "cash"
+            or c_low in ("cash", "نقدي", "نقدى", "self pay", "self-pay")
+            or (not contractor_name and fin_low not in ("credit", "contract", "insured"))
+        )
+        has_inv = bool(hdr_dict.get("PatientInvoiceGUID") or hdr_dict.get("InvoiceDetails") or hdr_dict.get("InvoiceNetAmount") is not None)
         lines: list[str] = []
-        for title, items in buckets:
-            if not isinstance(items, list) or not items:
+        if is_cash:
+            lines.append("• Payment Type: Cash")
+            if has_inv:
+                is_er_p = bool(patient.get("isEr")) or _hmis_is_er_case(patient.get("structure"), patient.get("bed"))
+                all_lines, totals = _hmis_pi_extract_lines_and_totals(hdr_dict, inv_kind=("er" if is_er_p else "inpatient"))
+                disc_info = _hmis_pi_fetch_applied_discounts(hdr_dict, all_lines)
+                lines.append(f"• Total Invoice: {hmis_format_money(totals['net'])} EGP")
+                if disc_info["applied_disc"] > 0:
+                    lines.append(f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
+                    for it in disc_info["items"][:6]:
+                        lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
+                else:
+                    lines.append("• Applied Discount: None (0.00 EGP)")
+                lines.append(f"• Paid: {hmis_format_money(totals['paid'])} EGP")
+                lines.append(f"• Remaining: {hmis_format_money(totals['rem'])} EGP")
+            else:
+                lines.append("• Invoice: No invoice opened yet for this episode.")
+        else:
+            lines.append("• Payment Type: Contractor")
+            lines.append(f"• Contractor: {contractor_name or fin_status or 'Insured'}")
+            if has_inv:
+                is_er_p = bool(patient.get("isEr")) or _hmis_is_er_case(patient.get("structure"), patient.get("bed"))
+                all_lines, _totals = _hmis_pi_extract_lines_and_totals(hdr_dict, inv_kind=("er" if is_er_p else "inpatient"))
+                disc_info = _hmis_pi_fetch_applied_discounts(hdr_dict, all_lines)
+                if disc_info["contract_disc"] > 0:
+                    lines.append(f"• Contract Discount: {hmis_format_money(disc_info['contract_disc'])} EGP")
+                if disc_info["applied_disc"] > 0:
+                    lines.append(f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
+                    for it in disc_info["items"][:6]:
+                        lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
+                else:
+                    lines.append("• Applied Discount: None (0.00 EGP)")
+        return "\n".join(lines)
+
+    if sec == "latest_note":
+        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
+        pnotes = master.get("ProgressNotes") if isinstance(master.get("ProgressNotes"), list) else []
+        if not pnotes:
+            pnotes = _hmis_get_json(
+                "MedicalModuleFinal/api/PhysicianPortal/GetProgressNotesForOtherSheetsView",
+                {"to": q_to, "episode": eguid, "conditionGUID": cguid},
+                timeout=30,
+            ) or []
+        for n in _hmis_pp_sort_notes_desc(pnotes):
+            txt = _hmis_pp_extract_note_text(n)
+            if not txt:
                 continue
-            lines.append(f"{title} ({len(items)}):")
-            for o in items[:6]:
-                if not isinstance(o, dict):
-                    continue
-                nm = str(
-                    o.get("InvestigationName")
-                    or o.get("ServiceName")
-                    or o.get("OperationName")
-                    or o.get("SurgeryName")
-                    or o.get("Instruction")
-                    or o.get("OrderName")
-                    or o.get("ItemName")
-                    or o.get("Notes")
-                    or ""
-                ).strip()
-                nm = re.sub(r"<[^>]+>", " ", nm).strip()[:90]
-                st = str(o.get("Status") or o.get("OrderStatus") or o.get("StatusGUID") or "").strip()
-                dt = hmis_format_dt(o.get("OrderDate") or o.get("CreationDate") or o.get("Date"))
-                if nm:
-                    lines.append(f"  - {nm}" + (f" ({st})" if st else "") + (f" · {dt}" if dt else ""))
-            lines.append("")
-        return "\n".join(lines).strip() or "No Lab/Rad/Surgery/Procedure orders found (90-day window)."
+            dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
+            author = _hmis_pp_extract_note_author(n)
+            out = ["🩺 Physician Progress Note"]
+            if dt:
+                out.append(f"• Date: {dt}")
+            if author:
+                out.append(f"• Author: {author}")
+            out.append("")
+            out.append(txt[:2800])
+            return "\n".join(out)
+
+        nnotes = master.get("NursingProgressNotes") if isinstance(master.get("NursingProgressNotes"), list) else []
+        if not nnotes:
+            nnotes = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetNursingProgressNotes", {"admId": eguid}, timeout=30) or []
+        for n in _hmis_pp_sort_notes_desc(nnotes):
+            txt = _hmis_pp_extract_note_text(n)
+            if not txt:
+                continue
+            dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
+            author = _hmis_pp_extract_note_author(n)
+            out = ["🏥 Nursing Progress Note (no physician note recorded)"]
+            if dt:
+                out.append(f"• Date: {dt}")
+            if author:
+                out.append(f"• Author: {author}")
+            out.append("")
+            out.append(txt[:2800])
+            return "\n".join(out)
+        return "No progress notes found for this episode."
+
+    if sec == "orders":
+        text, _btns = hmis_pp_get_orders_section(patient)
+        return text
 
     if sec == "notes":
         master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
@@ -11810,27 +12381,25 @@ def hmis_pp_get_section(patient: dict[str, Any], section: str) -> str:
                 {"to": q_to, "episode": eguid, "conditionGUID": cguid},
                 timeout=30,
             ) or []
-        if isinstance(pnotes, list) and pnotes:
+        sorted_pnotes = _hmis_pp_sort_notes_desc(pnotes)
+        if sorted_pnotes:
             lines.append("🩺 Physician Progress Notes:")
-            for n in pnotes[:8]:
-                if isinstance(n, dict):
-                    dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate"))
-                    txt = str(n.get("Notes") or n.get("Assesment") or n.get("Subjective") or n.get("Progress_Plan") or "").strip()
-                    txt = re.sub(r"<[^>]+>", " ", txt).strip()[:220]
-                    if txt:
-                        lines.append(f"  • {dt}: {txt}")
+            for n in sorted_pnotes[:8]:
+                dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
+                txt = _hmis_pp_extract_note_text(n)[:220]
+                if txt:
+                    lines.append(f"  • {dt}: {txt}")
         nnotes = master.get("NursingProgressNotes") if isinstance(master.get("NursingProgressNotes"), list) else []
         if not nnotes:
             nnotes = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetNursingProgressNotes", {"admId": eguid}, timeout=30) or []
-        if isinstance(nnotes, list) and nnotes:
+        sorted_nnotes = _hmis_pp_sort_notes_desc(nnotes)
+        if sorted_nnotes:
             lines.append("\n🏥 Nursing Progress Notes:")
-            for n in nnotes[:8]:
-                if isinstance(n, dict):
-                    dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate"))
-                    txt = str(n.get("Notes") or n.get("Subjective") or n.get("Objective") or "").strip()
-                    txt = re.sub(r"<[^>]+>", " ", txt).strip()[:220]
-                    if txt:
-                        lines.append(f"  • {dt}: {txt}")
+            for n in sorted_nnotes[:8]:
+                dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
+                txt = _hmis_pp_extract_note_text(n)[:220]
+                if txt:
+                    lines.append(f"  • {dt}: {txt}")
         return "\n".join(lines) or "No progress notes found."
 
     if sec == "attachments":
@@ -12365,13 +12934,17 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
                 lines.append("• Location: ER")
             elif not is_adm_inv:
                 lines.append("• Admission: Out (Not Admitted)")
+            disc_info = _hmis_pi_fetch_applied_discounts(hdr, all_lines, iguid=iguid)
             lines.extend([
                 f"• Status: {status}",
                 f"• Contractor: {contractor}",
                 f"• Line Items: {len(all_lines)}",
                 f"• Gross Total: {hmis_format_money(totals['gross'])} EGP",
-                f"• Discount: {hmis_format_money(totals['disc'])} EGP",
+                f"• Contract Discount: {hmis_format_money(disc_info['contract_disc'])} EGP",
+                f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP",
             ])
+            for it in disc_info["items"][:6]:
+                lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
             if totals["tot_sf"] > 0:
                 lines.append(f"• Service Fees: {hmis_format_money(totals['tot_sf'])} EGP")
             if totals["tot_ms"] > 0:
@@ -12404,13 +12977,31 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
 
     if sec == "discounts":
         lines = ["🏷 Invoice Discounts:"]
-        discs = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceDiscountList", {"PatientInvoiceGUID": iguid}, timeout=30) if iguid else []
-        if isinstance(discs, list) and discs:
-            for d in discs[:12]:
-                if isinstance(d, dict):
-                    nm = str(d.get("DiscountName") or d.get("Reason") or d.get("GroupName") or "Discount").strip()
-                    amt = hmis_format_money(d.get("Amount") or d.get("DiscountAmount") or d.get("Value") or 0)
-                    lines.append(f"  - {nm}: {amt}")
+        resolved_iguid = iguid
+        hdr_disc: dict[str, Any] = {}
+        if not resolved_iguid and eguid:
+            try:
+                hdr_lookup = _hmis_get_json_cached(
+                    "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                    {"admissionGUID": eguid},
+                    timeout=45,
+                )
+                if isinstance(hdr_lookup, list) and hdr_lookup:
+                    hdr_lookup = hdr_lookup[0]
+                if isinstance(hdr_lookup, dict):
+                    hdr_disc = hdr_lookup
+                    resolved_iguid = str(hdr_lookup.get("PatientInvoiceGUID") or "").strip()
+            except Exception:
+                pass
+        disc_info = _hmis_pi_fetch_applied_discounts(hdr_disc, [], iguid=resolved_iguid)
+        if disc_info["contract_disc"] > 0:
+            lines.append(f"• Contract Discount: {hmis_format_money(disc_info['contract_disc'])} EGP")
+        if disc_info["items"]:
+            for it in disc_info["items"][:12]:
+                lines.append(f"  - {it['label']}: {hmis_format_money(it['amount'])} EGP")
+            lines.append(f"• Total Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
+        elif disc_info["applied_disc"] > 0:
+            lines.append(f"• Total Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
         else:
             lines.append("  - None recorded")
         return "\n".join(lines), None
@@ -12818,11 +13409,26 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
         if action == "pp_section":
             patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
             sec = str(payload.get("section") or "overview").strip()
+            order_buttons: Optional[list[dict[str, Any]]] = None
+            if sec == "orders":
+                body_text, order_buttons = hmis_pp_get_orders_section(patient)
+                _hmis_post_callback({
+                    "event": "pp_section",
+                    "sessionId": session_id,
+                    "chatId": chat_id,
+                    "statusMessageId": payload.get("statusMessageId"),
+                    "section": sec,
+                    "bodyText": body_text,
+                    "orderButtons": order_buttons,
+                })
+                return
             body_text = hmis_pp_get_section(patient, sec)
             if _hmis_get_tg_token():
                 sec_labels = {
                     "overview": "📋 Clinical Overview",
                     "vitals": "💓 Vital Signs",
+                    "financial": "💰 Financial Overview",
+                    "latest_note": "📝 Latest Progress Note",
                     "allergies_dx": "⚠️ Allergies & Dx",
                     "meds": "💊 Active Meds",
                     "notes": "📝 Progress Notes",
@@ -12858,6 +13464,12 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 "section": sec,
                 "bodyText": body_text,
             })
+            return
+
+        if action == "pp_order_html":
+            patient = payload.get("patient") if isinstance(payload.get("patient"), dict) else {}
+            order = payload.get("order") if isinstance(payload.get("order"), dict) else {}
+            hmis_pp_send_order_html(patient, order, session_id=session_id, chat_id=chat_id)
             return
 
         if action == "pp_discharge_options":
