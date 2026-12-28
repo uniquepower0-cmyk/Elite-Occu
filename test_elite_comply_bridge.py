@@ -10,7 +10,7 @@ class TestEliteComplyBridge(unittest.TestCase):
     def setUp(self) -> None:
         bridge._ec_session = None
         bridge._ec_enabled = True
-        bridge._ec_schedule_hours = [0, 6, 12, 18]
+        bridge._ec_schedule_hours = [1, 7, 13, 19]
         bridge._ec_retention_days = 45
         bridge._ec_last_seen_run_now_id = 0
         bridge._ec_last_config_updated_at = ""
@@ -41,10 +41,10 @@ class TestEliteComplyBridge(unittest.TestCase):
             mock_sess.assert_not_called()
 
     def test_parse_schedule_hours(self) -> None:
-        self.assertEqual(bridge.parse_elite_comply_schedule_hours("18, 0, 12, 6, 6"), [0, 6, 12, 18])
+        self.assertEqual(bridge.parse_elite_comply_schedule_hours("19, 1, 13, 7, 7"), [1, 7, 13, 19])
         self.assertEqual(bridge.parse_elite_comply_schedule_hours([0, 4, 8, 25, -1, "12"]), [0, 4, 8, 12])
-        self.assertEqual(bridge.parse_elite_comply_schedule_hours("invalid"), [0, 6, 12, 18])
-        self.assertEqual(bridge.parse_elite_comply_schedule_hours([]), [0, 6, 12, 18])
+        self.assertEqual(bridge.parse_elite_comply_schedule_hours("invalid"), [1, 7, 13, 19])
+        self.assertEqual(bridge.parse_elite_comply_schedule_hours([]), [1, 7, 13, 19])
 
     def test_due_slot_matching(self) -> None:
         dt_06 = datetime.datetime(2026, 12, 17, 6, 12, tzinfo=bridge.CAIRO_TZ)
@@ -118,7 +118,7 @@ class TestEliteComplyBridge(unittest.TestCase):
             self.assertEqual(mock_session.post.call_count, 2)
 
     def test_failure_is_isolated_with_backoff(self) -> None:
-        fake_now = datetime.datetime(2026, 12, 17, 12, 0, tzinfo=bridge.CAIRO_TZ)
+        fake_now = datetime.datetime(2026, 12, 17, 13, 0, tzinfo=bridge.CAIRO_TZ)
         with (
             patch.object(bridge, "ELITE_COMPLY_SUPABASE_URL", "https://ec.supabase.co"),
             patch.object(bridge, "ELITE_COMPLY_SUPABASE_KEY", "service-key"),

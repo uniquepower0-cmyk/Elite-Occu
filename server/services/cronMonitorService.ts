@@ -3,6 +3,7 @@ import type { WhatsAppRecipientChannel } from './greenApiService.js';
 
 export type CronJobKey =
   | 'whatsapp_morning'
+  | 'whatsapp_early_discharge'
   | 'whatsapp_night'
   | 'whatsapp_vip_sbar_midnight'
   | 'opd_purge'
@@ -84,7 +85,7 @@ const CACHE_TTL_MS = 30_000;
 export const REPORT_ITEM_LABELS: Record<CronReportItemKey, string> = {
   combined_sheets: "Combined Mohanad's Sheets (All Images)",
   insured_non_cash: 'Insured & Non-Cash Patients',
-  early_discharge_cases: 'Early Discharge Cases Sheet (Tomorrow)',
+  early_discharge_cases: 'Early Discharge Cases Sheet',
   simple_or_list: 'Simple OR List Sheet',
   endoscopy_list: 'Endoscopy List Sheet',
   cathlab_list: 'Cath Lab List Sheet',
@@ -100,6 +101,12 @@ export function buildMorning9amItems(): SelectedReportItem[] {
   ];
 }
 
+export function buildEarlyDischarge215amItems(): SelectedReportItem[] {
+  return [
+    { key: 'early_discharge_cases', dayMode: 'today', targets: ['elite_buzz', 'doctor_call'] },
+  ];
+}
+
 export function buildNight1150pmItems(): SelectedReportItem[] {
   return [
     {
@@ -109,7 +116,6 @@ export function buildNight1150pmItems(): SelectedReportItem[] {
       partTargets: { occupancy: ['deputy', 'doctor_call'] },
     },
     { key: 'insured_non_cash', dayMode: 'today', targets: ['elite_buzz'] },
-    { key: 'early_discharge_cases', dayMode: 'tomorrow', targets: ['elite_buzz', 'doctor_call'] },
     { key: 'simple_or_list', dayMode: 'tomorrow', targets: ['deputy', 'doctor_call'] },
     { key: 'endoscopy_list', dayMode: 'tomorrow', targets: ['deputy'] },
     { key: 'cathlab_list', dayMode: 'tomorrow', targets: ['deputy'] },

@@ -74,6 +74,7 @@ import {
 import {
   CronMonitorHistoryStore,
   buildMorning9amItems,
+  buildEarlyDischarge215amItems,
   buildNight1150pmItems,
   buildMidnight1230amVipSbarItems,
   buildEmptyProcedureWhatsAppNotice,
@@ -25503,7 +25504,7 @@ async function executeScheduledWhatsAppReports(params: {
         });
       } else if (itemKey === 'early_discharge_cases') {
         // Refresh the latest settings/early_discharge_rooms from Supabase so warm instances
-        // always pick up the 11:45 PM Bridge autofill before the 11:50 PM night cron.
+        // always pick up the 2:00 AM Bridge autofill before the 2:15 AM Early Discharge cron.
         if (supabaseAdmin) {
           try {
             const { data: edNode } = await supabaseAdmin
@@ -25629,22 +25630,15 @@ async function executeScheduledWhatsAppReports(params: {
         const dayItems = allItems.filter((c) => c.procedureDate === targetDate);
 
         if (dayItems.length === 0) {
-          const emptyMsg = buildEmptyProcedureWhatsAppNotice(unit, targetDate);
-          batchEntries.push({
-            kind: 'text',
-            itemKey,
-            message: emptyMsg,
-            targetChannels: itemTargets,
-          });
           outcomes.push({
             key: itemKey,
             label: itemLabel,
             dayMode,
             targetDate,
             targets: itemTargets,
-            status: 'sent_empty_notice',
-            sentCount: 1,
-            note: emptyMsg,
+            status: 'skipped',
+            sentCount: 0,
+            note: `No recorded ${unit === 'endoscopy' ? 'Endoscopy' : 'Cath Lab'} cases for ${targetDate} (skipped)`,
           });
         } else {
           const procRes = await sheetGen.generateProcedureListJpeg(unit, dayItems, targetDate, isPatientVip);
@@ -26007,6 +26001,36 @@ async function executeScheduledWhatsAppReports(params: {
   };
 }
 
+// 2:15 AM Cairo Early Discharge WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
+app.all('/api/cron/whatsapp-early-discharge', async (req, res) => {
+  if (!isAuthorizedCronRequest(req)) {
+    return res.status(401).json({ success: false, error: 'Unauthorized cron secret.' });
+  }
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const nodeLabel = resolveDeploymentNodeLabel();
+  if (nodeLabel === 'mirror' && !force) {
+    const primaryUp = await isPrimaryNodeHealthy({ force: true });
+    if (primaryUp) {
+      return res.json({ success: true, skipped: true, reason: 'primary_healthy', node: nodeLabel });
+    }
+  }
+  try {
+    const result = await executeScheduledWhatsAppReports({
+      jobKey: 'whatsapp_early_discharge',
+      label: '2:15 AM Early Discharge WhatsApp Cron',
+      items: buildEarlyDischarge215amItems(),
+      triggerSource: req.headers['x-vercel-cron'] ? 'vercel_cron' : 'cron_job_org',
+      triggeredBy: 'cron',
+      force,
+    });
+    const { statusCode, ...payload } = result;
+    return res.status(statusCode).json(payload);
+  } catch (err: any) {
+    console.error('[CronWhatsApp:whatsapp_early_discharge] Fatal error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Internal error' });
+  }
+});
+
 // 9:00 AM Cairo WhatsApp Cron Endpoint (triggered via cron-job.org on Vercel Hobby)
 app.all('/api/cron/whatsapp-morning', async (req, res) => {
   if (!isAuthorizedCronRequest(req)) {
@@ -26101,6 +26125,14 @@ app.get('/api/cron/monitor', async (req, res) => {
       cronSecretConfigured: Boolean(String(process.env.CRON_SECRET || '').trim()),
       schedules: [
         {
+          jobKey: 'whatsapp_early_discharge',
+          name: 'Early Discharge WhatsApp Cron',
+          scheduleLabel: 'Daily at 2:15 AM Cairo',
+          provider: 'cron-job.org (Hobby-compatible)',
+          endpoint: '/api/cron/whatsapp-early-discharge',
+          lastAutoRunDate: history.lastAutoRunByJob['whatsapp_early_discharge'] || null,
+        },
+        {
           jobKey: 'whatsapp_morning',
           name: 'Morning WhatsApp Bundle',
           scheduleLabel: 'Daily at 9:00 AM Cairo',
@@ -26170,7 +26202,13 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
     let items: SelectedReportItem[] = [];
     let label = 'Manual WhatsApp Trigger';
 
-    if (preset === 'morning_9am') {
+    if (preset === 'early_discharge_215am') {
+      items = buildEarlyDischarge215amItems();
+      if (requestedTargets.length > 0) {
+        items = items.map((it) => ({ ...it, targets: requestedTargets, partTargets: undefined }));
+      }
+      label = 'Manual: 2:15 AM Early Discharge';
+    } else if (preset === 'morning_9am') {
       items = buildMorning9amItems();
       if (requestedTargets.length > 0) {
         items = items.map((it) => ({ ...it, targets: requestedTargets, partTargets: undefined }));

@@ -54,28 +54,28 @@ def test_parse_returns_empty_when_no_tomorrow_cases():
     assert br.parse_powerbi_early_discharge_excel(xlsx, "2026-12-28") == []
 
 
-def test_scheduled_early_discharge_runs_once_at_23_45_to_23_54_cairo():
+def test_scheduled_early_discharge_runs_once_at_02_00_to_02_12_cairo():
     br._early_discharge_last_synced_cairo_date = None
     br._early_discharge_retry_after_ts = 0.0
 
     with patch.object(br, "fetch_powerbi_early_discharge_and_sync", return_value={"ok": True, "beds": ["Bed 406"]}) as mock_sync:
-        # Too early (23:44)
-        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 44)) is False
+        # Too early (01:59)
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 1, 59)) is False
         assert mock_sync.call_count == 0
 
-        # Too late (23:55 — daily reset time)
-        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 55)) is False
+        # Too late (02:13 — past autofill window before 02:15 cron)
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 2, 13)) is False
         assert mock_sync.call_count == 0
 
-        # Exact scheduled window (23:45) -> triggers for tomorrow 2026-12-28
-        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 45)) is True
+        # Exact scheduled window (02:00) -> triggers for same day 2026-12-28
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 2, 0)) is True
         mock_sync.assert_called_once_with(target_date_str="2026-12-28", force=True, dry_run=False)
 
-        # Second call same night (23:46) -> already synced, skips
-        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 27, 23, 46)) is False
+        # Second call same morning (02:02) -> already synced, skips
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 2, 2)) is False
         assert mock_sync.call_count == 1
 
-        # Next night (2026-12-28 23:45) -> triggers for 2026-12-29
-        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 28, 23, 45)) is True
+        # Next morning (2026-12-29 02:00) -> triggers for same day 2026-12-29
+        assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 29, 2, 0)) is True
         assert mock_sync.call_count == 2
         assert mock_sync.call_args.kwargs["target_date_str"] == "2026-12-29"

@@ -176,7 +176,7 @@ ELITE_COMPLY_SUPABASE_KEY: Final[str] = (
 ).strip()
 ELITE_COMPLY_ENABLED_ENV: Final[bool] = os.getenv("ELITE_COMPLY_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 ELITE_COMPLY_BUCKET: Final[str] = os.getenv("ELITE_COMPLY_BUCKET", "occupancy-exports").strip() or "occupancy-exports"
-ELITE_COMPLY_SCHEDULE_HOURS_ENV: Final[str] = os.getenv("ELITE_COMPLY_SCHEDULE_HOURS", "0,6,12,18").strip()
+ELITE_COMPLY_SCHEDULE_HOURS_ENV: Final[str] = os.getenv("ELITE_COMPLY_SCHEDULE_HOURS", "1,7,13,19").strip()
 ELITE_COMPLY_RETENTION_DAYS_ENV: Final[int] = max(1, min(90, int(os.getenv("ELITE_COMPLY_RETENTION_DAYS", "45"))))
 ELITE_COMPLY_POWERBI_EXPORT_URL: Final[str] = (
     os.getenv("ELITE_COMPLY_POWERBI_EXPORT_URL", "").strip() or POWERBI_EXPORT_URL
@@ -8069,7 +8069,7 @@ def run_sync_job(force: bool = False, force_future_or: Optional[bool] = None) ->
 # --- ELITE-COMPLY INDEPENDENT 6-HOUR AUTO-FETCH PIPELINE (SECONDARY SUPABASE) ---
 _ec_session: Optional[requests.Session] = None
 _ec_enabled: bool = True
-_ec_schedule_hours: list[int] = [0, 6, 12, 18]
+_ec_schedule_hours: list[int] = [1, 7, 13, 19]
 _ec_retention_days: int = ELITE_COMPLY_RETENTION_DAYS_ENV
 _ec_last_seen_run_now_id: int = 0
 _ec_last_config_updated_at: str = ""
@@ -8100,7 +8100,7 @@ def is_elite_comply_catchup_due(
 
 def parse_elite_comply_schedule_hours(raw: Any, default: Optional[list[int]] = None) -> list[int]:
     """Parses Cairo wall-clock schedule hours from a CSV string or list of ints into sorted unique 0..23 hours."""
-    fallback = list(default) if default else [0, 6, 12, 18]
+    fallback = list(default) if default else [1, 7, 13, 19]
     values: list[Any] = []
     if isinstance(raw, (list, tuple, set)):
         values = list(raw)

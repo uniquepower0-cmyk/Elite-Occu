@@ -157,9 +157,9 @@ POWERBI_EARLY_DISCHARGE_EXPORT_URL: Final[str] = os.getenv(
 )
 POWERBI_EARLY_DISCHARGE_FALLBACK_MODEL_ID: Final[int] = 1604255185
 EARLY_DISCHARGE_SYNC_ENABLED: Final[bool] = os.getenv("EARLY_DISCHARGE_SYNC_ENABLED", "1").lower() not in ("0", "false", "no")
-EARLY_DISCHARGE_SYNC_HOUR: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_HOUR", "23"))
-EARLY_DISCHARGE_SYNC_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_MINUTE", "45"))
-EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE", "54"))
+EARLY_DISCHARGE_SYNC_HOUR: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_HOUR", "2"))
+EARLY_DISCHARGE_SYNC_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_MINUTE", "0"))
+EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE: Final[int] = int(os.getenv("EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE", "12"))
 POWERBI_USER: Final[str] = os.getenv("POWERBI_USER", "")
 POWERBI_PASS: Final[str] = os.getenv("POWERBI_PASS", "")
 POWERBI_TIMEOUT: Final[int] = int(os.getenv("POWERBI_TIMEOUT", "90"))
@@ -185,7 +185,7 @@ ELITE_COMPLY_SUPABASE_KEY: Final[str] = (
 ).strip()
 ELITE_COMPLY_ENABLED_ENV: Final[bool] = os.getenv("ELITE_COMPLY_ENABLED", "1").strip().lower() not in ("0", "false", "no")
 ELITE_COMPLY_BUCKET: Final[str] = os.getenv("ELITE_COMPLY_BUCKET", "occupancy-exports").strip() or "occupancy-exports"
-ELITE_COMPLY_SCHEDULE_HOURS_ENV: Final[str] = os.getenv("ELITE_COMPLY_SCHEDULE_HOURS", "0,6,12,18").strip()
+ELITE_COMPLY_SCHEDULE_HOURS_ENV: Final[str] = os.getenv("ELITE_COMPLY_SCHEDULE_HOURS", "1,7,13,19").strip()
 ELITE_COMPLY_RETENTION_DAYS_ENV: Final[int] = max(1, min(90, int(os.getenv("ELITE_COMPLY_RETENTION_DAYS", "45"))))
 ELITE_COMPLY_POWERBI_EXPORT_URL: Final[str] = (
     os.getenv("ELITE_COMPLY_POWERBI_EXPORT_URL", "").strip() or POWERBI_EXPORT_URL
@@ -8078,7 +8078,7 @@ def run_sync_job(force: bool = False, force_future_or: Optional[bool] = None) ->
 # --- ELITE-COMPLY INDEPENDENT 6-HOUR AUTO-FETCH PIPELINE (SECONDARY SUPABASE) ---
 _ec_session: Optional[requests.Session] = None
 _ec_enabled: bool = True
-_ec_schedule_hours: list[int] = [0, 6, 12, 18]
+_ec_schedule_hours: list[int] = [1, 7, 13, 19]
 _ec_retention_days: int = ELITE_COMPLY_RETENTION_DAYS_ENV
 _ec_last_seen_run_now_id: int = 0
 _ec_last_config_updated_at: str = ""
@@ -8109,7 +8109,7 @@ def is_elite_comply_catchup_due(
 
 def parse_elite_comply_schedule_hours(raw: Any, default: Optional[list[int]] = None) -> list[int]:
     """Parses Cairo wall-clock schedule hours from a CSV string or list of ints into sorted unique 0..23 hours."""
-    fallback = list(default) if default else [0, 6, 12, 18]
+    fallback = list(default) if default else [1, 7, 13, 19]
     values: list[Any] = []
     if isinstance(raw, (list, tuple, set)):
         values = list(raw)
@@ -8725,7 +8725,7 @@ def fetch_powerbi_early_discharge_and_sync(
 
 
 def maybe_run_scheduled_early_discharge_sync(now_cairo: Optional[datetime.datetime] = None) -> bool:
-    """Runs once daily at 23:45–23:54 Cairo (before the 23:50 night cron and 23:55 daily reset)."""
+    """Runs once daily at 02:00–02:12 Cairo for the same day (before the 02:15 AM Early Discharge cron)."""
     global _early_discharge_last_synced_cairo_date, _early_discharge_retry_after_ts
     if not EARLY_DISCHARGE_SYNC_ENABLED:
         return False
@@ -8740,12 +8740,11 @@ def maybe_run_scheduled_early_discharge_sync(now_cairo: Optional[datetime.dateti
     if not (EARLY_DISCHARGE_SYNC_MINUTE <= current.minute <= EARLY_DISCHARGE_SYNC_WINDOW_END_MINUTE):
         return False
 
-    tomorrow_iso = (current.date() + datetime.timedelta(days=1)).isoformat()
     log(
         f"[Early Discharge] Triggering scheduled {EARLY_DISCHARGE_SYNC_HOUR:02d}:"
-        f"{EARLY_DISCHARGE_SYNC_MINUTE:02d} Cairo sync for tomorrow ({tomorrow_iso})..."
+        f"{EARLY_DISCHARGE_SYNC_MINUTE:02d} Cairo sync for today ({today_iso})..."
     )
-    result = fetch_powerbi_early_discharge_and_sync(target_date_str=tomorrow_iso, force=True, dry_run=False)
+    result = fetch_powerbi_early_discharge_and_sync(target_date_str=today_iso, force=True, dry_run=False)
     if result.get("ok"):
         _early_discharge_last_synced_cairo_date = today_iso
         _early_discharge_retry_after_ts = 0.0

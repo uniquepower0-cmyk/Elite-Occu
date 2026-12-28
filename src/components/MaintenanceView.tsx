@@ -652,7 +652,7 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
     <input type="text" value={envUrl} onChange={(e) => setEnvUrl(e.target.value)} placeholder="https://<ref>.supabase.co" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
     <input type="password" value={envKey} onChange={(e) => setEnvKey(e.target.value)} placeholder="Service role key" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
-    <input type="text" value={envHours} onChange={(e) => setEnvHours(e.target.value)} placeholder="Cairo hours (0,6,12,18)" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
+    <input type="text" value={envHours} onChange={(e) => setEnvHours(e.target.value)} placeholder="Cairo hours (1,7,13,19)" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
     <input type="password" value={envTgToken} onChange={(e) => setEnvTgToken(e.target.value)} placeholder="TELEGRAM_BOT_TOKEN (optional)" autoComplete="off" className="px-3 py-2 text-[13px] rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#0B1B16] text-slate-900 dark:text-[#EAF3F0]" />
    </div>
    <div className="flex flex-wrap gap-2.5">
