@@ -179,6 +179,8 @@ import { SyncSupervisor } from './server/syncSupervisor.js';
 import {
   notifyPowerBiVipDischarges,
   notifyPowerBiVipAdmissions,
+  notifyHmisVipErAdmissions,
+  notifyHmisVipErDischarges,
   buildVipDischargeKey,
   buildVipEventDedupKey,
   extractIsoDatePart,
@@ -1054,8 +1056,12 @@ let manuallyDischargedNames: string[] = [];
 let restoredHmisOverrides: RestoredHmisOverride[] = [];
 let vipDischargeNotified: string[] = [];
 let vipAdmissionNotified: string[] = [];
+let vipErAdmissionNotified: string[] = [];
+let vipErDischargeNotified: string[] = [];
 let vipDischargeNotifiedAt: Record<string, number> = {};
 let vipAdmissionNotifiedAt: Record<string, number> = {};
+let vipErAdmissionNotifiedAt: Record<string, number> = {};
+let vipErDischargeNotifiedAt: Record<string, number> = {};
 let orTransferNotifiedAt: Record<string, number> = {};
 let orRecentSightings: Record<string, any> = {};
 let orTransferAutomationPaused: boolean = false;
@@ -3605,8 +3611,12 @@ async function executeLoadData(force = false) {
         restoredHmisOverrides = Array.isArray(parsed.restoredHmisOverrides) ? parsed.restoredHmisOverrides : [];
         vipDischargeNotifiedAt = pruneRollingDedupMap(parsed.vipDischargeNotifiedAt, parsed.vipDischargeNotified);
         vipAdmissionNotifiedAt = pruneRollingDedupMap(parsed.vipAdmissionNotifiedAt, parsed.vipAdmissionNotified);
+        vipErAdmissionNotifiedAt = pruneRollingDedupMap(parsed.vipErAdmissionNotifiedAt, parsed.vipErAdmissionNotified);
+        vipErDischargeNotifiedAt = pruneRollingDedupMap(parsed.vipErDischargeNotifiedAt, parsed.vipErDischargeNotified);
         vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
         vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+        vipErAdmissionNotified = Object.keys(vipErAdmissionNotifiedAt);
+        vipErDischargeNotified = Object.keys(vipErDischargeNotifiedAt);
         orTransferNotifiedAt = pruneRollingDedupMap(parsed.orTransferNotifiedAt, undefined, Date.now(), ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
         if (parsed.orRecentSightings && typeof parsed.orRecentSightings === 'object') orRecentSightings = parsed.orRecentSightings;
         if (typeof parsed.orTransferAutomationPaused === 'boolean') orTransferAutomationPaused = parsed.orTransferAutomationPaused;
@@ -3848,6 +3858,14 @@ async function executeLoadData(force = false) {
         if (Array.isArray(meta.vipAdmissionNotified) || (meta.vipAdmissionNotifiedAt && typeof meta.vipAdmissionNotifiedAt === 'object')) {
           vipAdmissionNotifiedAt = pruneRollingDedupMap(meta.vipAdmissionNotifiedAt, meta.vipAdmissionNotified);
           vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+        }
+        if (Array.isArray(meta.vipErAdmissionNotified) || (meta.vipErAdmissionNotifiedAt && typeof meta.vipErAdmissionNotifiedAt === 'object')) {
+          vipErAdmissionNotifiedAt = pruneRollingDedupMap(meta.vipErAdmissionNotifiedAt, meta.vipErAdmissionNotified);
+          vipErAdmissionNotified = Object.keys(vipErAdmissionNotifiedAt);
+        }
+        if (Array.isArray(meta.vipErDischargeNotified) || (meta.vipErDischargeNotifiedAt && typeof meta.vipErDischargeNotifiedAt === 'object')) {
+          vipErDischargeNotifiedAt = pruneRollingDedupMap(meta.vipErDischargeNotifiedAt, meta.vipErDischargeNotified);
+          vipErDischargeNotified = Object.keys(vipErDischargeNotifiedAt);
         }
         // Legacy fallback only: dedicated state/or_transfer_monitor is authoritative once hydrated
         if (!orTransferMonitorHydrated) {
@@ -4840,8 +4858,12 @@ async function saveData() {
       restoredHmisOverrides: restoredHmisOverrides,
       vipDischargeNotified: vipDischargeNotified,
       vipAdmissionNotified: vipAdmissionNotified,
+      vipErAdmissionNotified: vipErAdmissionNotified,
+      vipErDischargeNotified: vipErDischargeNotified,
       vipDischargeNotifiedAt: vipDischargeNotifiedAt,
       vipAdmissionNotifiedAt: vipAdmissionNotifiedAt,
+      vipErAdmissionNotifiedAt: vipErAdmissionNotifiedAt,
+      vipErDischargeNotifiedAt: vipErDischargeNotifiedAt,
       orTransferNotifiedAt: orTransferNotifiedAt,
       orRecentSightings: orRecentSightings,
       orTransferAutomationPaused: orTransferAutomationPaused,
@@ -5003,8 +5025,12 @@ async function saveData() {
         !arePayloadsEqual(cachedMetaData.restoredHmisOverrides, restoredHmisOverrides || []) ||
         !arePayloadsEqual(cachedMetaData.vipDischargeNotified, vipDischargeNotified || []) ||
         !arePayloadsEqual(cachedMetaData.vipAdmissionNotified, vipAdmissionNotified || []) ||
+        !arePayloadsEqual(cachedMetaData.vipErAdmissionNotified, vipErAdmissionNotified || []) ||
+        !arePayloadsEqual(cachedMetaData.vipErDischargeNotified, vipErDischargeNotified || []) ||
         !arePayloadsEqual(cachedMetaData.vipDischargeNotifiedAt, vipDischargeNotifiedAt || {}) ||
         !arePayloadsEqual(cachedMetaData.vipAdmissionNotifiedAt, vipAdmissionNotifiedAt || {}) ||
+        !arePayloadsEqual(cachedMetaData.vipErAdmissionNotifiedAt, vipErAdmissionNotifiedAt || {}) ||
+        !arePayloadsEqual(cachedMetaData.vipErDischargeNotifiedAt, vipErDischargeNotifiedAt || {}) ||
         !arePayloadsEqual(cachedMetaData.orTransferNotifiedAt, orTransferNotifiedAt || {}) ||
         Boolean(cachedMetaData.orTransferAutomationPaused) !== Boolean(orTransferAutomationPaused) ||
         !arePayloadsEqual(cachedMetaData.orToRoomTransfers, cumulativeOrToRoomTransfers || []) ||
@@ -5033,8 +5059,12 @@ async function saveData() {
             restoredHmisOverrides: restoredHmisOverrides || [],
             vipDischargeNotified: vipDischargeNotified || [],
             vipAdmissionNotified: vipAdmissionNotified || [],
+            vipErAdmissionNotified: vipErAdmissionNotified || [],
+            vipErDischargeNotified: vipErDischargeNotified || [],
             vipDischargeNotifiedAt: vipDischargeNotifiedAt || {},
             vipAdmissionNotifiedAt: vipAdmissionNotifiedAt || {},
+            vipErAdmissionNotifiedAt: vipErAdmissionNotifiedAt || {},
+            vipErDischargeNotifiedAt: vipErDischargeNotifiedAt || {},
             orTransferNotifiedAt: orTransferNotifiedAt || {},
             orRecentSightings: orRecentSightings || {},
             orTransferAutomationPaused: Boolean(orTransferAutomationPaused),
@@ -10927,17 +10957,34 @@ async function releaseAtomicRtdbLock(lockPath: string): Promise<void> {
 
 // ─── App-Owned VIP WhatsApp Reconciliation, OPD 9:59 PM Auto-Purge & Procedures 11:59 PM Rollover ───
 
-function createSupabaseVipClaimHooks(field: 'vipDischargeNotified' | 'vipAdmissionNotified') {
-  const tsField = field === 'vipDischargeNotified' ? 'vipDischargeNotifiedAt' : 'vipAdmissionNotifiedAt';
-  const getLocalMap = () => (field === 'vipDischargeNotified' ? vipDischargeNotifiedAt : vipAdmissionNotifiedAt);
+type VipClaimField =
+  | 'vipDischargeNotified'
+  | 'vipAdmissionNotified'
+  | 'vipErAdmissionNotified'
+  | 'vipErDischargeNotified';
+
+function createSupabaseVipClaimHooks(field: VipClaimField) {
+  const tsField = `${field}At` as const;
+  const getLocalMap = () => {
+    if (field === 'vipDischargeNotified') return vipDischargeNotifiedAt;
+    if (field === 'vipAdmissionNotified') return vipAdmissionNotifiedAt;
+    if (field === 'vipErAdmissionNotified') return vipErAdmissionNotifiedAt;
+    return vipErDischargeNotifiedAt;
+  };
   const setLocalState = (nextMap: Record<string, number>) => {
     const nextKeys = Object.keys(nextMap);
     if (field === 'vipDischargeNotified') {
       vipDischargeNotifiedAt = nextMap;
       vipDischargeNotified = nextKeys;
-    } else {
+    } else if (field === 'vipAdmissionNotified') {
       vipAdmissionNotifiedAt = nextMap;
       vipAdmissionNotified = nextKeys;
+    } else if (field === 'vipErAdmissionNotified') {
+      vipErAdmissionNotifiedAt = nextMap;
+      vipErAdmissionNotified = nextKeys;
+    } else {
+      vipErDischargeNotifiedAt = nextMap;
+      vipErDischargeNotified = nextKeys;
     }
   };
   const lockPathFor = (key: string) => `locks/vip_alert/${field}/${key}`;
@@ -11954,8 +12001,12 @@ async function performDailyRollover(closingDate: string): Promise<boolean> {
     restoredHmisOverrides = [];
     vipDischargeNotifiedAt = pruneRollingDedupMap(vipDischargeNotifiedAt, vipDischargeNotified, rolloverNowMs);
     vipAdmissionNotifiedAt = pruneRollingDedupMap(vipAdmissionNotifiedAt, vipAdmissionNotified, rolloverNowMs);
+    vipErAdmissionNotifiedAt = pruneRollingDedupMap(vipErAdmissionNotifiedAt, vipErAdmissionNotified, rolloverNowMs);
+    vipErDischargeNotifiedAt = pruneRollingDedupMap(vipErDischargeNotifiedAt, vipErDischargeNotified, rolloverNowMs);
     vipDischargeNotified = Object.keys(vipDischargeNotifiedAt);
     vipAdmissionNotified = Object.keys(vipAdmissionNotifiedAt);
+    vipErAdmissionNotified = Object.keys(vipErAdmissionNotifiedAt);
+    vipErDischargeNotified = Object.keys(vipErDischargeNotifiedAt);
     orTransferNotifiedAt = pruneRollingDedupMap(orTransferNotifiedAt, undefined, rolloverNowMs, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     cumulativeOrToRoomTransfers = [];
     cumulativeDialysis = [];
@@ -12403,8 +12454,12 @@ app.post('/api/reset', async (req, res) => {
     restoredHmisOverrides = [];
     vipDischargeNotified = [];
     vipAdmissionNotified = [];
+    vipErAdmissionNotified = [];
+    vipErDischargeNotified = [];
     vipDischargeNotifiedAt = {};
     vipAdmissionNotifiedAt = {};
+    vipErAdmissionNotifiedAt = {};
+    vipErDischargeNotifiedAt = {};
     orTransferNotifiedAt = {};
     orRecentSightings = {};
     cumulativeOrToRoomTransfers = [];
@@ -20565,8 +20620,21 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
 
     const discharges = Array.isArray(req.body?.discharges) ? req.body.discharges : [];
     const admissions = Array.isArray(req.body?.admissions) ? req.body.admissions : [];
-    if (discharges.length === 0 && admissions.length === 0) {
-      return res.json({ success: true, sentDischarges: 0, sentAdmissions: 0 });
+    const erAdmissions = Array.isArray(req.body?.erAdmissions) ? req.body.erAdmissions : [];
+    const erDischarges = Array.isArray(req.body?.erDischarges) ? req.body.erDischarges : [];
+    if (
+      discharges.length === 0 &&
+      admissions.length === 0 &&
+      erAdmissions.length === 0 &&
+      erDischarges.length === 0
+    ) {
+      return res.json({
+        success: true,
+        sentDischarges: 0,
+        sentAdmissions: 0,
+        sentErAdmissions: 0,
+        sentErDischarges: 0,
+      });
     }
 
     // 1. Refresh VIP list only if updated_at changed (40B index-only check on warm instances)
@@ -20606,11 +20674,17 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
     const nowMs = Date.now();
     const prevDiscMap = pruneRollingDedupMap(metaData.vipDischargeNotifiedAt, metaData.vipDischargeNotified, nowMs);
     const prevAdmMap = pruneRollingDedupMap(metaData.vipAdmissionNotifiedAt, metaData.vipAdmissionNotified, nowMs);
+    const prevErAdmMap = pruneRollingDedupMap(metaData.vipErAdmissionNotifiedAt, metaData.vipErAdmissionNotified, nowMs);
+    const prevErDiscMap = pruneRollingDedupMap(metaData.vipErDischargeNotifiedAt, metaData.vipErDischargeNotified, nowMs);
     const prevDiscNotified: string[] = Object.keys(prevDiscMap);
     const prevAdmNotified: string[] = Object.keys(prevAdmMap);
+    const prevErAdmNotified: string[] = Object.keys(prevErAdmMap);
+    const prevErDiscNotified: string[] = Object.keys(prevErDiscMap);
 
     const discHooks = createSupabaseVipClaimHooks('vipDischargeNotified');
     const admHooks = createSupabaseVipClaimHooks('vipAdmissionNotified');
+    const erAdmHooks = createSupabaseVipClaimHooks('vipErAdmissionNotified');
+    const erDiscHooks = createSupabaseVipClaimHooks('vipErDischargeNotified');
 
     const cairoToday = getCairoDateTime().dateStr;
     const todayDischargedKeys = Object.entries(prevDiscMap)
@@ -20652,27 +20726,65 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
         })
       : { notifiedKeys: prevAdmNotified, sentCount: 0, suppressedCount: 0 };
 
+    const erAdmRes = erAdmissions.length > 0
+      ? await notifyHmisVipErAdmissions({
+          admissions: erAdmissions,
+          isVipFn: isPatientVip,
+          notifiedKeys: prevErAdmNotified,
+          paused,
+          cairoToday,
+          claimKeyFn: erAdmHooks.claimKeyFn,
+          releaseKeyFn: erAdmHooks.releaseKeyFn,
+        })
+      : { notifiedKeys: prevErAdmNotified, sentCount: 0, suppressedCount: 0 };
+
+    const erDiscRes = erDischarges.length > 0
+      ? await notifyHmisVipErDischarges({
+          discharges: erDischarges,
+          isVipFn: isPatientVip,
+          notifiedKeys: prevErDiscNotified,
+          paused,
+          cairoToday,
+          claimKeyFn: erDiscHooks.claimKeyFn,
+          releaseKeyFn: erDiscHooks.releaseKeyFn,
+        })
+      : { notifiedKeys: prevErDiscNotified, sentCount: 0, suppressedCount: 0 };
+
     const nextDiscMap = pruneRollingDedupMap(prevDiscMap, discRes.notifiedKeys, nowMs);
     const nextAdmMap = pruneRollingDedupMap(prevAdmMap, admRes.notifiedKeys, nowMs);
+    const nextErAdmMap = pruneRollingDedupMap(prevErAdmMap, erAdmRes.notifiedKeys, nowMs);
+    const nextErDiscMap = pruneRollingDedupMap(prevErDiscMap, erDiscRes.notifiedKeys, nowMs);
     const discChanged = !arePayloadsEqual(prevDiscNotified, Object.keys(nextDiscMap));
     const admChanged = !arePayloadsEqual(prevAdmNotified, Object.keys(nextAdmMap));
+    const erAdmChanged = !arePayloadsEqual(prevErAdmNotified, Object.keys(nextErAdmMap));
+    const erDiscChanged = !arePayloadsEqual(prevErDiscNotified, Object.keys(nextErDiscMap));
 
     let metadataUpdatedAt: string | null = null;
-    if (discChanged || admChanged) {
+    if (discChanged || admChanged || erAdmChanged || erDiscChanged) {
       const nowIso = new Date().toISOString();
       const nextDiscKeys = Object.keys(nextDiscMap);
       const nextAdmKeys = Object.keys(nextAdmMap);
+      const nextErAdmKeys = Object.keys(nextErAdmMap);
+      const nextErDiscKeys = Object.keys(nextErDiscMap);
       const updatedMeta = {
         ...metaData,
         vipDischargeNotified: nextDiscKeys,
         vipAdmissionNotified: nextAdmKeys,
+        vipErAdmissionNotified: nextErAdmKeys,
+        vipErDischargeNotified: nextErDiscKeys,
         vipDischargeNotifiedAt: nextDiscMap,
         vipAdmissionNotifiedAt: nextAdmMap,
+        vipErAdmissionNotifiedAt: nextErAdmMap,
+        vipErDischargeNotifiedAt: nextErDiscMap,
       };
       vipDischargeNotified = nextDiscKeys;
       vipAdmissionNotified = nextAdmKeys;
+      vipErAdmissionNotified = nextErAdmKeys;
+      vipErDischargeNotified = nextErDiscKeys;
       vipDischargeNotifiedAt = nextDiscMap;
       vipAdmissionNotifiedAt = nextAdmMap;
+      vipErAdmissionNotifiedAt = nextErAdmMap;
+      vipErDischargeNotifiedAt = nextErDiscMap;
       const { data: upData } = await supabaseAdmin
         .from('rtdb_nodes')
         .upsert({ path: 'state/metadata', data: updatedMeta, updated_at: nowIso })
@@ -20689,8 +20801,12 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
       paused,
       sentDischarges: discRes.sentCount,
       sentAdmissions: admRes.sentCount,
+      sentErAdmissions: erAdmRes.sentCount,
+      sentErDischarges: erDiscRes.sentCount,
       suppressedDischarges: discRes.suppressedCount,
       suppressedAdmissions: admRes.suppressedCount,
+      suppressedErAdmissions: erAdmRes.suppressedCount,
+      suppressedErDischarges: erDiscRes.suppressedCount,
       metadataUpdatedAt,
     });
   } catch (err: any) {

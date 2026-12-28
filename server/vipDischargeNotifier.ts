@@ -27,6 +27,59 @@ export interface VipAdmissionCandidate {
   admissionDate?: string | null;
 }
 
+export interface VipErAdmissionCandidate {
+  name?: string | null;
+  room?: string | null;
+  bed?: string | null;
+  mrn?: string | null;
+  episodeGuid?: string | null;
+  physician?: string | null;
+  contractor?: string | null;
+  date?: string | null;
+  admissionDate?: string | null;
+}
+
+export interface VipErDischargeCandidate {
+  name?: string | null;
+  room?: string | null;
+  bed?: string | null;
+  mrn?: string | null;
+  episodeGuid?: string | null;
+  contractor?: string | null;
+  source?: string | null;
+  dischargeDate?: string | null;
+  admissionDate?: string | null;
+  date?: string | null;
+}
+
+export interface NotifyVipErAdmissionsParams {
+  admissions: VipErAdmissionCandidate[];
+  isVipFn: (name: string) => boolean;
+  notifiedKeys: string[];
+  paused: boolean;
+  dryRun?: boolean;
+  targetGroups?: string[];
+  cairoTime?: string;
+  cairoToday?: string;
+  sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (key: string) => Promise<boolean>;
+  releaseKeyFn?: (key: string) => Promise<void>;
+}
+
+export interface NotifyVipErDischargesParams {
+  discharges: VipErDischargeCandidate[];
+  isVipFn: (name: string) => boolean;
+  notifiedKeys: string[];
+  paused: boolean;
+  dryRun?: boolean;
+  targetGroups?: string[];
+  cairoTime?: string;
+  cairoToday?: string;
+  sendFn?: (message: string, groupIds: string[]) => Promise<void>;
+  claimKeyFn?: (key: string) => Promise<boolean>;
+  releaseKeyFn?: (key: string) => Promise<void>;
+}
+
 export interface NotifyVipDischargesParams {
   discharges: VipDischargeCandidate[];
   isVipFn: (name: string) => boolean;
@@ -265,6 +318,81 @@ export function formatVipAdmissionMessage(params: {
   ].join('\n');
 }
 
+function normalizeOptionalContractorForErVipAlert(contractor?: string | null): string {
+  const raw = String(contractor || '').trim();
+  if (!raw || raw === '-' || raw === '—' || raw.toLowerCase() === 'null' || raw.toLowerCase() === 'undefined') {
+    return '';
+  }
+  const stripped = raw.replace(/^\d+\s*[-–—]\s*/, '').trim();
+  const cleaned = cleanContractorForDisplay(stripped);
+  return cleaned || '';
+}
+
+/**
+ * Formats the VIP Patient in ER (Admitted) WhatsApp notification.
+ * Room is always `ER`, and Contractor is omitted unless HMIS provides a real non-empty value.
+ */
+export function formatVipErAdmissionMessage(params: {
+  patientName: string;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const physician = normalizePhysicianForVipAlert(params.physician);
+  const contractor = normalizeOptionalContractorForErVipAlert(params.contractor);
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  const lines = [
+    '🚨👑 *VIP Patient in ER (Admitted)*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Name:* ${name}`,
+    '• *Room:* ER',
+    `• *Physician:* ${physician}`,
+  ];
+  if (contractor) {
+    lines.push(`• *Contractor:* ${contractor}`);
+  }
+  lines.push(
+    '• *Status:* ER Visit Active 🚑',
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Formats the VIP Patient Discharged from ER WhatsApp notification.
+ * Room is always `ER`, and Contractor is omitted unless HMIS provides a real non-empty value.
+ */
+export function formatVipErDischargeMessage(params: {
+  patientName: string;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const contractor = normalizeOptionalContractorForErVipAlert(params.contractor);
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  const lines = [
+    '🚨👑 *VIP Patient Discharged from ER*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Name:* ${name}`,
+    '• *Room:* ER',
+  ];
+  if (contractor) {
+    lines.push(`• *Contractor:* ${contractor}`);
+  }
+  lines.push(
+    '• *Status:* Discharged from ER ✅',
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  );
+  return lines.join('\n');
+}
+
 export const ROLLING_VIP_DEDUP_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (prevents 24h re-alerts for multi-day VIP stays)
 export const RECENT_VIP_DISCHARGE_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 hours (blocks cross-midnight replays unless a newer admission occurred)
 
@@ -444,6 +572,26 @@ export function buildVipEventDedupKey(
 }
 
 /**
+ * Builds an episode-scoped deduplication key for ER VIP events.
+ * Prefers HMIS `episodeGuid` (`er_ep:<guid>`) so cross-midnight ER stays and
+ * `FinancialDischarge` -> bed-vacated transitions collapse into a single alert,
+ * while genuine repeat ER visits with a new `episodeGuid` fire normally.
+ */
+export function buildVipErEventDedupKey(
+  patient: { episodeGuid?: string | null; mrn?: string | null; name?: string | null },
+  scopeDate?: string | null,
+): string {
+  const rawEp = String(patient?.episodeGuid || '').trim().toLowerCase();
+  if (rawEp && rawEp !== 'null' && rawEp !== 'undefined') {
+    return `er_ep:${rawEp}`;
+  }
+  const baseKey = buildVipDischargeKey(patient);
+  if (!baseKey) return '';
+  const isoDate = extractIsoDatePart(scopeDate);
+  return isoDate ? `er:${baseKey}@${isoDate}` : `er:${baseKey}`;
+}
+
+/**
  * Merges a legacy string[] key list with a timestamp map (`Record<string, number>`)
  * and prunes any entry older than `ttlMs` (default 24h).
  * Legacy keys without a timestamp receive `nowMs` so existing notified patients
@@ -580,6 +728,7 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
   claimKeyFn?: (key: string) => Promise<boolean>;
   releaseKeyFn?: (key: string) => Promise<void>;
   shouldSkipItem?: (item: T) => boolean;
+  skipExcludedRoomCheck?: boolean;
   getKey?: (item: T) => string;
   formatMessage: (item: T) => string;
   label: string;
@@ -607,7 +756,11 @@ async function processVipAlertBatch<T extends { name?: string | null; room?: str
     const bed = String(p.bed || room).trim();
     if (!name) continue;
 
-    if (isExcludedFromVipAlertsRoom(bed) || isExcludedFromVipAlertsRoom(room)) continue;
+    if (params.skipExcludedRoomCheck) {
+      if (isCompanionBed(bed) || isCompanionBed(room)) continue;
+    } else if (isExcludedFromVipAlertsRoom(bed) || isExcludedFromVipAlertsRoom(room)) {
+      continue;
+    }
 
     if (!params.isVipFn(name)) continue;
 
@@ -789,6 +942,75 @@ export async function notifyPowerBiVipAdmissions(
         patientName: String(p.name || '').trim(),
         roomNumber: String(p.room || '').trim() || '—',
         physician: p.physician,
+        contractor: p.contractor,
+        cairoTime: params.cairoTime,
+      }),
+  });
+}
+
+/**
+ * Detects newly admitted VIP ER episodes from HMIS and sends ER-specific WhatsApp alerts.
+ * Uses episode-scoped keys (`er_ep:<episodeGuid>`) and never blocks inpatient alerts.
+ */
+export async function notifyHmisVipErAdmissions(
+  params: NotifyVipErAdmissionsParams
+): Promise<NotifyVipEventsResult> {
+  const todayIso = extractIsoDatePart(params.cairoToday);
+
+  return processVipAlertBatch({
+    items: params.admissions || [],
+    isVipFn: params.isVipFn,
+    notifiedKeys: params.notifiedKeys,
+    paused: params.paused,
+    dryRun: params.dryRun,
+    targetGroups: params.targetGroups,
+    sendFn: params.sendFn,
+    claimKeyFn: params.claimKeyFn,
+    releaseKeyFn: params.releaseKeyFn,
+    skipExcludedRoomCheck: true,
+    label: 'er_admission',
+    getKey: (p) => {
+      const admDate = extractIsoDatePart(p.admissionDate || p.date) || todayIso;
+      return buildVipErEventDedupKey(p, admDate);
+    },
+    formatMessage: (p) =>
+      formatVipErAdmissionMessage({
+        patientName: String(p.name || '').trim(),
+        physician: p.physician,
+        contractor: p.contractor,
+        cairoTime: params.cairoTime,
+      }),
+  });
+}
+
+/**
+ * Detects discharged VIP ER episodes (`FinancialDischarge` or bed vacated) from HMIS
+ * and sends ER-specific WhatsApp alerts deduplicated by `EpisodeGUID`.
+ */
+export async function notifyHmisVipErDischarges(
+  params: NotifyVipErDischargesParams
+): Promise<NotifyVipEventsResult> {
+  const todayIso = extractIsoDatePart(params.cairoToday);
+
+  return processVipAlertBatch({
+    items: params.discharges || [],
+    isVipFn: params.isVipFn,
+    notifiedKeys: params.notifiedKeys,
+    paused: params.paused,
+    dryRun: params.dryRun,
+    targetGroups: params.targetGroups,
+    sendFn: params.sendFn,
+    claimKeyFn: params.claimKeyFn,
+    releaseKeyFn: params.releaseKeyFn,
+    skipExcludedRoomCheck: true,
+    label: 'er_discharge',
+    getKey: (p) => {
+      const discDate = extractIsoDatePart(p.dischargeDate || p.date) || todayIso;
+      return buildVipErEventDedupKey(p, discDate);
+    },
+    formatMessage: (p) =>
+      formatVipErDischargeMessage({
+        patientName: String(p.name || '').trim(),
         contractor: p.contractor,
         cairoTime: params.cairoTime,
       }),

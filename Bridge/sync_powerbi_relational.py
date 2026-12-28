@@ -449,12 +449,14 @@ def collect_hmis_option_a_vip_candidates(
 def dispatch_vip_sync_events_to_vercel(
     discharges: list[dict[str, Any]],
     admissions: list[dict[str, Any]],
+    er_admissions: Optional[list[dict[str, Any]]] = None,
+    er_discharges: Optional[list[dict[str, Any]]] = None,
     post_fn: Optional[Any] = None,
     get_fn: Optional[Any] = None,
 ) -> bool:
-    """Sends newly detected Power BI/HMIS discharges & admissions to exactly ONE healthy app node (Primary -> Mirror failover)."""
+    """Sends newly detected Power BI/HMIS discharges & admissions (including ER VIP episodes) to exactly ONE healthy app node."""
     global _last_synced_meta_updated_at
-    if not discharges and not admissions:
+    if not discharges and not admissions and not er_admissions and not er_discharges:
         return True
     secret = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY") or SUPABASE_KEY or "").strip()
     if not secret:
@@ -462,7 +464,7 @@ def dispatch_vip_sync_events_to_vercel(
         return False
 
     candidate_urls = get_vip_sync_events_urls()
-    payload = {
+    payload: dict[str, Any] = {
         "discharges": [
             {
                 "name": str(d.get("name") or ""),
@@ -486,8 +488,40 @@ def dispatch_vip_sync_events_to_vercel(
             for a in (admissions or [])
             if isinstance(a, dict) and a.get("name")
         ],
+        "erAdmissions": [
+            {
+                "name": str(a.get("name") or ""),
+                "room": "ER",
+                "mrn": str(a.get("mrn") or ""),
+                "episodeGuid": str(a.get("episodeGuid") or ""),
+                "physician": str(a.get("physician") or ""),
+                "contractor": str(a.get("contractor") or ""),
+                "admissionDate": str(a.get("admissionDate") or a.get("date") or ""),
+            }
+            for a in (er_admissions or [])
+            if isinstance(a, dict) and a.get("name")
+        ],
+        "erDischarges": [
+            {
+                "name": str(d.get("name") or ""),
+                "room": "ER",
+                "mrn": str(d.get("mrn") or ""),
+                "episodeGuid": str(d.get("episodeGuid") or ""),
+                "contractor": str(d.get("contractor") or ""),
+                "admissionDate": str(d.get("admissionDate") or ""),
+                "dischargeDate": str(d.get("dischargeDate") or ""),
+                "source": d.get("source"),
+            }
+            for d in (er_discharges or [])
+            if isinstance(d, dict) and d.get("name")
+        ],
     }
-    if not payload["discharges"] and not payload["admissions"]:
+    if (
+        not payload["discharges"]
+        and not payload["admissions"]
+        and not payload["erAdmissions"]
+        and not payload["erDischarges"]
+    ):
         return True
 
     raw_body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -525,6 +559,8 @@ def dispatch_vip_sync_events_to_vercel(
                 if isinstance(body, dict):
                     sent_d = int(body.get("sentDischarges", 0))
                     sent_a = int(body.get("sentAdmissions", 0))
+                    sent_er_a = int(body.get("sentErAdmissions", 0))
+                    sent_er_d = int(body.get("sentErDischarges", 0))
                     sup_d = int(body.get("suppressedDischarges", 0))
                     sup_a = int(body.get("suppressedAdmissions", 0))
                     paused = bool(body.get("paused", False))
@@ -532,9 +568,9 @@ def dispatch_vip_sync_events_to_vercel(
                     if meta_ts:
                         _last_synced_meta_updated_at = meta_ts
                     log(
-                        f"[VIP Sync -> {node_label}] Dispatched {len(payload['admissions'])} admission(s) & "
-                        f"{len(payload['discharges'])} discharge(s) to {url} "
-                        f"-> sent={sent_a}/{sent_d}, suppressed={sup_a}/{sup_d}, paused={paused}"
+                        f"[VIP Sync -> {node_label}] Dispatched inp={len(payload['admissions'])}/{len(payload['discharges'])}, "
+                        f"er={len(payload['erAdmissions'])}/{len(payload['erDischarges'])} to {url} "
+                        f"-> sent={sent_a}/{sent_d} (er {sent_er_a}/{sent_er_d}), suppressed={sup_a}/{sup_d}, paused={paused}"
                     )
                 return True
             log(
@@ -579,6 +615,7 @@ OR_TRANSFER_WATCHER_STATE_FILE: Final[str] = os.getenv(
 )
 _in_memory_or_sightings: dict[str, dict[str, Any]] = {}
 _in_memory_inpatient_rooms: dict[str, dict[str, Any]] = {}
+_in_memory_er_beds: dict[str, dict[str, Any]] = {}
 _in_memory_or_watcher_sent_at: dict[str, int] = {}
 _in_memory_vip_cases_text: str = ""
 _or_watcher_state_loaded: bool = False
@@ -773,12 +810,16 @@ def detect_fast_vip_admissions_and_discharges(
     prev_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
     or_map = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
 
-    # Pre-collect HMIS pending discharges so a patient being discharged in this tick
+    # Pre-collect non-ER HMIS pending discharges so an inpatient being discharged in this tick
     # is never simultaneously emitted as a "New VIP Patient Admitted".
     hmis_pending_keys: set[str] = set()
     hmis_pending_names: list[str] = []
     for hc in hmis_pending_cases or []:
         if not isinstance(hc, dict):
+            continue
+        hc_bed = str(hc.get("bed") or hc.get("room") or "").strip()
+        hc_struct = str(hc.get("structure") or "").strip()
+        if RE_ER_ROOM.search(f"{hc_bed} - {hc_struct}"):
             continue
         hn = str(hc.get("name") or "").strip()
         hm = clean_mrn_str(str(hc.get("mrn") or ""))
@@ -886,7 +927,7 @@ def detect_fast_vip_admissions_and_discharges(
                             "source": "powerbi_fast_watcher",
                         })
 
-    # 3. VIP Discharges from HMIS Pending Financial Discharges (immediate, independent of snapshot ratio)
+    # 3. VIP Discharges from HMIS Pending Financial Discharges (immediate, non-ER only)
     for hc in hmis_pending_cases or []:
         if not isinstance(hc, dict):
             continue
@@ -896,7 +937,13 @@ def detect_fast_vip_admissions_and_discharges(
             h_mrn = ""
         if not h_name or not is_local_vip_candidate(h_name, vip_cases_text):
             continue
-        h_room = clean_room_str(str(hc.get("room") or ""))
+        h_raw_bed = str(hc.get("bed") or hc.get("room") or "").strip()
+        h_struct = str(hc.get("structure") or "").strip()
+        # Strictly exclude ER cases from the inpatient VIP discharge pipeline;
+        # ER VIP episodes are dispatched separately via detect_fast_vip_er_admissions_and_discharges().
+        if RE_ER_ROOM.search(f"{h_raw_bed} - {h_struct}"):
+            continue
+        h_room = clean_room_str(h_raw_bed)
         h_contractor = str(hc.get("contractor") or "").strip()
         h_adm_date = str(hc.get("admission_date") or "").strip()
 
@@ -941,6 +988,149 @@ def detect_fast_vip_admissions_and_discharges(
             })
 
     return admissions, discharges
+
+
+def _build_local_vip_er_dedup_key(
+    kind: str,
+    episode_guid: str = "",
+    mrn: str = "",
+    name: str = "",
+    date_str: str = "",
+) -> str:
+    """Episode-scoped local dedup key for ER VIP alerts (7-day rolling TTL)."""
+    ep = str(episode_guid or "").strip().lower()
+    if ep and ep not in ("null", "undefined"):
+        return f"er_{kind}:ep:{ep}"
+    clean_m = clean_mrn_str(str(mrn or ""))
+    if clean_m.startswith("UNKNOWN-"):
+        clean_m = ""
+    norm_n = normalize_arabic_name(str(name or ""))
+    ident = f"mrn:{clean_m}" if clean_m else (f"name:{norm_n}" if norm_n else "")
+    if not ident:
+        return ""
+    d_part = str(date_str or "").strip()
+    return f"er_{kind}:{ident}@{d_part}" if d_part else f"er_{kind}:{ident}"
+
+
+def detect_fast_vip_er_admissions_and_discharges(
+    er_beds: list[dict[str, Any]],
+    prev_er_beds: Any,
+    vip_cases_text: str,
+    now_ms: Optional[int] = None,
+    cairo_date_str: Optional[str] = None,
+    hmis_snapshot_healthy: bool = True,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Detects VIP ER admissions and discharges (FinancialDischarge or bed vacated only) from HMIS Nurse Portal."""
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    today_cairo = str(cairo_date_str or "").strip()
+    if not today_cairo:
+        today_cairo = datetime.datetime.fromtimestamp(
+            cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+        ).strftime("%Y-%m-%d")
+
+    prev_map = _prune_or_sightings(prev_er_beds, now_ms=cur_ms, ttl_ms=ttl_ms)
+    curr_map: dict[str, dict[str, Any]] = {}
+    er_admissions: list[dict[str, Any]] = []
+    er_discharges: list[dict[str, Any]] = []
+    seen_disc_keys: set[str] = set()
+
+    for b in er_beds or []:
+        if not isinstance(b, dict):
+            continue
+        bed_name = str(b.get("bed") or "").strip()
+        if is_companion_bed(bed_name):
+            continue
+        name = str(b.get("name") or b.get("name_en") or "").strip()
+        if not name:
+            continue
+        ep_guid = str(b.get("episodeGuid") or "").strip()
+        mrn = clean_mrn_str(str(b.get("mrn") or ""))
+        if mrn.startswith("UNKNOWN-"):
+            mrn = ""
+        status = str(b.get("admissionStatus") or "").strip()
+        physician = str(b.get("physician") or "").strip()
+        contractor = str(b.get("contractor") or "").strip()
+        adm_date = str(b.get("admission_date") or b.get("admissionDate") or "").strip()
+
+        ep_key = f"ep:{ep_guid.lower()}" if ep_guid else (f"mrn:{mrn}" if mrn else f"name:{normalize_arabic_name(name)}")
+        if not ep_key or ep_key == "name:":
+            continue
+
+        entry = {
+            "episodeGuid": ep_guid,
+            "mrn": mrn,
+            "name": name,
+            "room": "ER",
+            "bed": bed_name,
+            "physician": physician,
+            "contractor": contractor,
+            "admissionDate": adm_date,
+            "admissionStatus": status,
+            "seenAt": cur_ms,
+        }
+        curr_map[ep_key] = entry
+
+        if not vip_cases_text or not vip_cases_text.strip() or not is_local_vip_candidate(name, vip_cases_text):
+            continue
+
+        if status == HMIS_PENDING_STATUS:
+            dk = _build_local_vip_er_dedup_key("disc", ep_guid, mrn, name, today_cairo)
+            if dk and dk not in seen_disc_keys:
+                seen_disc_keys.add(dk)
+                er_discharges.append({
+                    "name": name,
+                    "room": "ER",
+                    "mrn": mrn,
+                    "episodeGuid": ep_guid,
+                    "contractor": contractor,
+                    "admissionDate": adm_date,
+                    "dischargeDate": today_cairo,
+                    "source": "hmis_er_financial_discharge",
+                })
+            curr_map.pop(ep_key, None)
+            continue
+
+        if prev_map and ep_key not in prev_map and status != "MedicalDischarge":
+            er_admissions.append({
+                "name": name,
+                "room": "ER",
+                "mrn": mrn,
+                "episodeGuid": ep_guid,
+                "physician": physician,
+                "contractor": contractor,
+                "admissionDate": adm_date or today_cairo,
+            })
+
+    if prev_map and hmis_snapshot_healthy and vip_cases_text and vip_cases_text.strip():
+        for pk, pv in prev_map.items():
+            p_name = str(pv.get("name") or "").strip()
+            if not p_name or not is_local_vip_candidate(p_name, vip_cases_text):
+                continue
+            p_ep = str(pv.get("episodeGuid") or "").strip()
+            p_mrn = clean_mrn_str(str(pv.get("mrn") or ""))
+            if p_mrn.startswith("UNKNOWN-"):
+                p_mrn = ""
+            still_present = pk in curr_map or (
+                p_ep and any(str(cv.get("episodeGuid") or "").strip().lower() == p_ep.lower() for cv in curr_map.values())
+            )
+            if still_present:
+                continue
+            dk = _build_local_vip_er_dedup_key("disc", p_ep, p_mrn, p_name, today_cairo)
+            if dk and dk not in seen_disc_keys:
+                seen_disc_keys.add(dk)
+                er_discharges.append({
+                    "name": p_name,
+                    "room": "ER",
+                    "mrn": p_mrn,
+                    "episodeGuid": p_ep,
+                    "contractor": str(pv.get("contractor") or "").strip(),
+                    "admissionDate": str(pv.get("admissionDate") or "").strip(),
+                    "dischargeDate": today_cairo,
+                    "source": "hmis_er_bed_vacated",
+                })
+
+    return er_admissions, er_discharges, curr_map
 
 
 def prune_rolling_dedup_map(
@@ -1340,7 +1530,7 @@ def _prune_watcher_sent_map(raw_map: Any, now_ms: int) -> dict[str, int]:
             continue
         if key.startswith("vip_disc_recent:"):
             cutoff = recent_disc_cutoff
-        elif key.startswith(("vip_adm:", "vip_disc:")):
+        elif key.startswith(("vip_adm:", "vip_disc:", "er_adm:", "er_disc:")):
             cutoff = vip_cutoff
         else:
             cutoff = or_cutoff
@@ -1365,6 +1555,7 @@ def load_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
         now_ms = int(time.time() * 1000)
         _in_memory_or_sightings.update(_prune_or_sightings(raw.get("orSightings"), now_ms=now_ms))
         _in_memory_inpatient_rooms.update(_prune_or_sightings(raw.get("inpatientRooms"), now_ms=now_ms))
+        _in_memory_er_beds.update(_prune_or_sightings(raw.get("erBeds"), now_ms=now_ms))
         _in_memory_or_watcher_sent_at.update(_prune_watcher_sent_map(raw.get("sentAt"), now_ms=now_ms))
         if isinstance(raw.get("vipCasesText"), str) and raw.get("vipCasesText").strip() and not _in_memory_vip_cases_text:
             _in_memory_vip_cases_text = raw["vipCasesText"]
@@ -1381,6 +1572,7 @@ def save_local_or_watcher_state(state_file: str = OR_TRANSFER_WATCHER_STATE_FILE
         payload = {
             "orSightings": _prune_or_sightings(_in_memory_or_sightings, now_ms=now_ms),
             "inpatientRooms": _prune_or_sightings(_in_memory_inpatient_rooms, now_ms=now_ms),
+            "erBeds": _prune_or_sightings(_in_memory_er_beds, now_ms=now_ms),
             "sentAt": _prune_watcher_sent_map(_in_memory_or_watcher_sent_at, now_ms=now_ms),
             "vipCasesText": _in_memory_vip_cases_text,
             "updatedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1480,6 +1672,7 @@ def run_fast_or_transfer_watcher(
     fetch_df_fn: Optional[Any] = None,
     dispatch_fn: Optional[Any] = None,
     fetch_hmis_pending_fn: Optional[Any] = None,
+    fetch_hmis_er_beds_fn: Optional[Any] = None,
     dispatch_vip_fn: Optional[Any] = None,
     now_ms: Optional[int] = None,
     state_file: str = OR_TRANSFER_WATCHER_STATE_FILE,
@@ -1553,21 +1746,33 @@ def run_fast_or_transfer_watcher(
         if _in_memory_vip_cases_text.strip():
             room_to_or = [t for t in room_to_or if is_local_vip_candidate(str(t.get("name") or ""), _in_memory_vip_cases_text)]
 
-        # VIP Admissions & Discharges (Power BI drops + HMIS Pending Financial Discharges)
+        # VIP Admissions & Discharges (Inpatient Power BI + non-ER HMIS pending, AND separate ER HMIS episodes)
         vip_admissions: list[dict[str, Any]] = []
         vip_discharges: list[dict[str, Any]] = []
+        vip_er_admissions: list[dict[str, Any]] = []
+        vip_er_discharges: list[dict[str, Any]] = []
+        updated_er_beds: dict[str, dict[str, Any]] = dict(_in_memory_er_beds)
         if _in_memory_vip_cases_text.strip():
             hmis_pending: list[dict[str, str]] = []
-            if fetch_hmis_pending_fn is not None:
-                try:
-                    hmis_pending = fetch_hmis_pending_fn() or []
-                except Exception as hmis_err:
-                    log(f"[OR Transfer Watcher] Non-fatal HMIS pending fetch error: {hmis_err}", level="warning")
+            hmis_er_beds: list[dict[str, Any]] = []
+            hmis_er_healthy = False
+            if fetch_hmis_pending_fn is not None or fetch_hmis_er_beds_fn is not None:
+                if fetch_hmis_pending_fn is not None:
+                    try:
+                        hmis_pending = fetch_hmis_pending_fn() or []
+                    except Exception as hmis_err:
+                        log(f"[OR Transfer Watcher] Non-fatal HMIS pending fetch error: {hmis_err}", level="warning")
+                if fetch_hmis_er_beds_fn is not None:
+                    try:
+                        hmis_er_beds = fetch_hmis_er_beds_fn() or []
+                        hmis_er_healthy = True
+                    except Exception as er_err:
+                        log(f"[OR Transfer Watcher] Non-fatal HMIS ER beds fetch error: {er_err}", level="warning")
             elif HMIS_PENDING_ENABLED and fetch_df_fn is None:
                 try:
-                    hmis_pending = fetch_hmis_pending_discharges()
+                    hmis_er_beds, hmis_pending, hmis_er_healthy = fetch_hmis_nurse_beds_and_pending()
                 except Exception as hmis_err:
-                    log(f"[OR Transfer Watcher] Non-fatal HMIS pending fetch error: {hmis_err}", level="warning")
+                    log(f"[OR Transfer Watcher] Non-fatal HMIS nurse beds fetch error: {hmis_err}", level="warning")
 
             vip_admissions, vip_discharges = detect_fast_vip_admissions_and_discharges(
                 records=records,
@@ -1577,6 +1782,15 @@ def run_fast_or_transfer_watcher(
                 hmis_pending_cases=hmis_pending,
                 now_ms=cur_ms,
             )
+
+            if hmis_er_healthy:
+                vip_er_admissions, vip_er_discharges, updated_er_beds = detect_fast_vip_er_admissions_and_discharges(
+                    er_beds=hmis_er_beds,
+                    prev_er_beds=_in_memory_er_beds,
+                    vip_cases_text=_in_memory_vip_cases_text,
+                    now_ms=cur_ms,
+                    hmis_snapshot_healthy=hmis_er_healthy,
+                )
 
         # Evict confirmed Power BI drop discharges from updated_inpatient so discharged VIPs
         # do not remain in _in_memory_inpatient_rooms for 24h and re-trigger across midnight.
@@ -1593,6 +1807,8 @@ def run_fast_or_transfer_watcher(
         _in_memory_or_sightings.update(updated_sightings)
         _in_memory_inpatient_rooms.clear()
         _in_memory_inpatient_rooms.update(updated_inpatient)
+        _in_memory_er_beds.clear()
+        _in_memory_er_beds.update(updated_er_beds)
 
         pruned_sent = _prune_watcher_sent_map(_in_memory_or_watcher_sent_at, now_ms=cur_ms)
         _in_memory_or_watcher_sent_at.clear()
@@ -1637,13 +1853,33 @@ def run_fast_or_transfer_watcher(
             )
         ]
 
-        if fresh_vip_adm or fresh_vip_disc:
+        fresh_vip_er_adm = [
+            a for a in vip_er_admissions
+            if _build_local_vip_er_dedup_key("adm", str(a.get("episodeGuid") or ""), str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("admissionDate") or today_cairo_watcher))
+            and _build_local_vip_er_dedup_key("adm", str(a.get("episodeGuid") or ""), str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("admissionDate") or today_cairo_watcher)) not in _in_memory_or_watcher_sent_at
+        ]
+        fresh_vip_er_disc = [
+            d for d in vip_er_discharges
+            if _build_local_vip_er_dedup_key("disc", str(d.get("episodeGuid") or ""), str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
+            and _build_local_vip_er_dedup_key("disc", str(d.get("episodeGuid") or ""), str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher)) not in _in_memory_or_watcher_sent_at
+        ]
+
+        if fresh_vip_adm or fresh_vip_disc or fresh_vip_er_adm or fresh_vip_er_disc:
             log(
-                f"[OR Transfer Watcher] Detected {len(fresh_vip_adm)} VIP admission(s) and {len(fresh_vip_disc)} VIP discharge(s) "
+                f"[OR Transfer Watcher] Detected inp={len(fresh_vip_adm)}/{len(fresh_vip_disc)}, "
+                f"er={len(fresh_vip_er_adm)}/{len(fresh_vip_er_disc)} VIP event(s) "
                 "on 3-min local poll; dispatching to Vercel..."
             )
             vip_sender = dispatch_vip_fn or dispatch_vip_sync_events_to_vercel
-            vip_ok = vip_sender(discharges=fresh_vip_disc, admissions=fresh_vip_adm)
+            if fresh_vip_er_adm or fresh_vip_er_disc:
+                vip_ok = vip_sender(
+                    discharges=fresh_vip_disc,
+                    admissions=fresh_vip_adm,
+                    er_admissions=fresh_vip_er_adm,
+                    er_discharges=fresh_vip_er_disc,
+                )
+            else:
+                vip_ok = vip_sender(discharges=fresh_vip_disc, admissions=fresh_vip_adm)
             if vip_ok:
                 for a in fresh_vip_adm:
                     dk = _build_local_vip_dedup_key("adm", str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("date") or today_cairo_watcher))
@@ -1656,6 +1892,14 @@ def run_fast_or_transfer_watcher(
                     base_d = _build_local_vip_dedup_key("disc", str(d.get("mrn") or ""), str(d.get("name") or ""))
                     if base_d:
                         _in_memory_or_watcher_sent_at[f"vip_disc_recent:{base_d[len('vip_disc:'):]}"] = cur_ms
+                for a in fresh_vip_er_adm:
+                    dk = _build_local_vip_er_dedup_key("adm", str(a.get("episodeGuid") or ""), str(a.get("mrn") or ""), str(a.get("name") or ""), str(a.get("admissionDate") or today_cairo_watcher))
+                    if dk:
+                        _in_memory_or_watcher_sent_at[dk] = cur_ms
+                for d in fresh_vip_er_disc:
+                    dk = _build_local_vip_er_dedup_key("disc", str(d.get("episodeGuid") or ""), str(d.get("mrn") or ""), str(d.get("name") or ""), str(d.get("dischargeDate") or today_cairo_watcher))
+                    if dk:
+                        _in_memory_or_watcher_sent_at[dk] = cur_ms
 
         save_local_or_watcher_state(state_file=state_file)
         return fresh
@@ -2915,11 +3159,11 @@ HMIS_PENDING_DRY_RUN: Final[bool] = os.getenv("HMIS_PENDING_DRY_RUN", "1").lower
 HMIS_PENDING_ENABLED: Final[bool] = os.getenv("HMIS_PENDING_ENABLED", "1").lower() not in ("0", "false", "no")
 
 
-def fetch_hmis_pending_discharges() -> list[dict[str, str]]:
-    """Reads the Nurse Portal 'Pending Discharge' list from the HMIS (read-only). Never raises."""
+def fetch_hmis_nurse_beds_and_pending() -> tuple[list[dict[str, Any]], list[dict[str, str]], bool]:
+    """Reads HMIS Nurse Portal beds once (read-only) returning (er_beds, pending_discharges, healthy). Never raises."""
     if not HMIS_USER or not HMIS_PASS:
-        log("[HMIS Pending] ELITE_USER/ELITE_PASS not set; skipping pending-discharge import.")
-        return []
+        log("[HMIS Nurse] ELITE_USER/ELITE_PASS not set; skipping nurse-portal import.")
+        return [], [], False
     try:
         tok = requests.post(
             f"{HMIS_BASE_URL}/Elite/api/Token",
@@ -2942,31 +3186,78 @@ def fetch_hmis_pending_discharges() -> list[dict[str, str]]:
         res.raise_for_status()
         beds = res.json()
     except Exception as e:
-        log(f"[HMIS Pending] Failed to fetch pending discharges (continuing without): {e}", level="warning")
-        return []
+        log(f"[HMIS Nurse] Failed to fetch nurse beds (continuing without): {e}", level="warning")
+        return [], [], False
 
-    out: list[dict[str, str]] = []
-    for b in beds if isinstance(beds, list) else []:
-        if not isinstance(b, dict) or b.get("AdmissionStatus") != HMIS_PENDING_STATUS:
+    if not isinstance(beds, list):
+        return [], [], False
+
+    phys_map: dict[str, str] = {}
+    try:
+        phys_list = _hmis_get_json_cached("NursingModule/api/Inpatient/GetPhysicians", timeout=25)
+        for p in phys_list if isinstance(phys_list, list) else []:
+            if isinstance(p, dict):
+                pid = str(p.get("ID") or p.get("PhysicianGUID") or "").strip().lower()
+                pname = str(p.get("Name") or p.get("EnglishFullName") or "").strip()
+                if pid and pname:
+                    phys_map[pid] = pname
+    except Exception:
+        pass
+
+    er_beds: list[dict[str, Any]] = []
+    pending_out: list[dict[str, str]] = []
+    for b in beds:
+        if not isinstance(b, dict):
             continue
         bed_name = str(b.get("BedName_EN") or "").strip()
-        p_name_ar = str(b.get("EnglishFullName") or b.get("ArabicFullName") or "").strip()
-        p_mrn = clean_mrn_str(b.get("PatientBarcode") or b.get("PatientID") or "")
         if b.get("IsForCompanion") is True or b.get("CompanionGUID") or is_companion_bed(bed_name):
-            log(f"[HMIS Pending] Skipped companion bed: {p_name_ar or bed_name} ({bed_name})")
             continue
-        out.append({
-            "mrn": p_mrn,
-            # NOTE: the HMIS stores the Arabic name in "EnglishFullName" and the English one in "ArabicFullName".
-            "name": p_name_ar,
-            "name_en": str(b.get("ArabicFullName") or "").strip(),
-            "bed": bed_name,
-            # Portal label is "<bed> - <structure>", e.g. "Observation 1 - ER"; the ER part lives in the structure name.
-            "structure": str(b.get("FloorStructureName_EN") or "").strip(),
-            "admission_date": str(b.get("AdmissionDate") or "").strip(),
-        })
-    log(f"[HMIS Pending] {len(out)} case(s) currently in Nurse Portal 'Pending Discharge'.")
-    return out
+        structure = str(b.get("FloorStructureName_EN") or "").strip()
+        status = str(b.get("AdmissionStatus") or "").strip()
+        p_name_ar = str(b.get("EnglishFullName") or b.get("ArabicFullName") or "").strip()
+        p_name_en = str(b.get("ArabicFullName") or "").strip()
+        p_mrn = clean_mrn_str(b.get("PatientBarcode") or b.get("PatientID") or "")
+        adm_date = str(b.get("AdmissionDate") or "").strip()
+
+        if status == HMIS_PENDING_STATUS:
+            pending_out.append({
+                "mrn": p_mrn,
+                "name": p_name_ar,
+                "name_en": p_name_en,
+                "bed": bed_name,
+                "structure": structure,
+                "admission_date": adm_date,
+            })
+
+        is_er = bool(RE_ER_ROOM.search(f"{bed_name} - {structure}")) or _hmis_is_er_case(
+            structure, bed_name, b.get("VisitTypeGUID") or b.get("EpisodeTypeGUID") or ""
+        )
+        ep_guid = str(b.get("EpisodeGUID") or b.get("PatientAdmissionGUID") or "").strip()
+        if is_er and (p_name_ar or p_name_en):
+            adm_phys_id = str(b.get("AdmittingPhysicianGUID") or "").strip().lower()
+            adm_phys = phys_map.get(adm_phys_id) or str(b.get("AdmittingPhysicianName") or b.get("PhysicianName") or "").strip()
+            er_beds.append({
+                "episodeGuid": ep_guid,
+                "mrn": p_mrn,
+                "name": p_name_ar,
+                "name_en": p_name_en,
+                "bed": bed_name,
+                "structure": structure,
+                "admissionStatus": status,
+                "physician": adm_phys,
+                "contractor": str(b.get("ContractorName") or b.get("CompanyName") or "").strip(),
+                "admission_date": adm_date,
+            })
+
+    healthy = len(beds) >= 10
+    log(f"[HMIS Nurse] {len(pending_out)} pending discharge(s), {len(er_beds)} active ER bed(s) (total={len(beds)}, healthy={healthy}).")
+    return er_beds, pending_out, healthy
+
+
+def fetch_hmis_pending_discharges() -> list[dict[str, str]]:
+    """Reads the Nurse Portal 'Pending Discharge' list from the HMIS (read-only). Never raises."""
+    _er_beds, pending_out, _healthy = fetch_hmis_nurse_beds_and_pending()
+    return pending_out
 
 
 def build_raw_row_from_record(rec: Optional[NormalizedPatientRecord]) -> Optional[list[Any]]:

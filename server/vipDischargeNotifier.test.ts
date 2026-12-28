@@ -1,11 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   buildVipDischargeKey,
+  buildVipErEventDedupKey,
   formatVipDischargeMessage,
   formatVipAdmissionMessage,
+  formatVipErAdmissionMessage,
+  formatVipErDischargeMessage,
   normalizeContractorForVipAlert,
   notifyPowerBiVipDischarges,
   notifyPowerBiVipAdmissions,
+  notifyHmisVipErAdmissions,
+  notifyHmisVipErDischarges,
   signVipSyncEventPayload,
   verifyVipSyncEventRequest,
   shouldNodeRunBackgroundVipAutomation,
@@ -610,5 +615,191 @@ describe('Rolling 7-day VIP deduplication across daily rollover & non-inpatient 
     });
     expect(discRes.sentCount).toBe(1);
     expect(sendFn).toHaveBeenCalledTimes(1);
+  });
+
+  describe('ER VIP admission & discharge alerts', () => {
+    it('formats ER admission and discharge messages with Room: ER and omits Contractor when unavailable', () => {
+      const adm = formatVipErAdmissionMessage({
+        patientName: 'ساره طه السيد عبداللطيف',
+        physician: 'Ahmed Hassan',
+        contractor: '',
+        cairoTime: '2026-12-28 00:45',
+      });
+      expect(adm).toBe(
+        [
+          '🚨👑 *VIP Patient in ER (Admitted)*',
+          '━━━━━━━━━━━━━━━━━━━━',
+          '• *Name:* ساره طه السيد عبداللطيف',
+          '• *Room:* ER',
+          '• *Physician:* Dr. Ahmed Hassan',
+          '• *Status:* ER Visit Active 🚑',
+          '• *Time:* 2026-12-28 00:45',
+          '━━━━━━━━━━━━━━━━━━━━',
+          '_Elite Hospital Occupancy Manager_',
+        ].join('\n'),
+      );
+      expect(adm).not.toContain('Contractor');
+
+      const disc = formatVipErDischargeMessage({
+        patientName: 'ساره طه السيد عبداللطيف',
+        contractor: null,
+        cairoTime: '2026-12-28 01:33',
+      });
+      expect(disc).toBe(
+        [
+          '🚨👑 *VIP Patient Discharged from ER*',
+          '━━━━━━━━━━━━━━━━━━━━',
+          '• *Name:* ساره طه السيد عبداللطيف',
+          '• *Room:* ER',
+          '• *Status:* Discharged from ER ✅',
+          '• *Time:* 2026-12-28 01:33',
+          '━━━━━━━━━━━━━━━━━━━━',
+          '_Elite Hospital Occupancy Manager_',
+        ].join('\n'),
+      );
+      expect(disc).not.toContain('Contractor');
+    });
+
+    it('includes Contractor line on ER messages when HMIS supplies a non-empty value', () => {
+      const disc = formatVipErDischargeMessage({
+        patientName: 'ساره طه السيد عبداللطيف',
+        contractor: '001 - شركة Allianz',
+        cairoTime: '2026-12-28 01:33',
+      });
+      expect(disc).toContain('• *Contractor:* Allianz');
+    });
+
+    it('builds episode-scoped ER dedup keys preferring EpisodeGUID', () => {
+      expect(
+        buildVipErEventDedupKey(
+          { episodeGuid: '760E8C4D-01D1-43C3-AA22-E22B9BC1FAAF', mrn: '279015', name: 'ساره طه' },
+          '2026-12-28',
+        ),
+      ).toBe('er_ep:760e8c4d-01d1-43c3-aa22-e22b9bc1faaf');
+
+      expect(
+        buildVipErEventDedupKey({ mrn: '279015', name: 'ساره طه' }, '2026-12-28'),
+      ).toBe('er:mrn:279015@2026-12-28');
+    });
+
+    it('deduplicates FinancialDischarge + bed vacated sharing the same EpisodeGUID across midnight', async () => {
+      const sendFn = vi.fn().mockResolvedValue(undefined);
+      const isVipFn = () => true;
+
+      const first = await notifyHmisVipErDischarges({
+        discharges: [
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-123',
+            room: 'ER',
+            dischargeDate: '2026-12-27',
+            source: 'hmis_er_financial_discharge',
+          },
+        ],
+        isVipFn,
+        notifiedKeys: [],
+        paused: false,
+        cairoToday: '2026-12-27',
+        targetGroups: ['deputy@g.us'],
+        sendFn,
+      });
+      expect(first.sentCount).toBe(1);
+      expect(first.notifiedKeys).toEqual(['er_ep:ep-er-123']);
+
+      // Same episode vacates bed after midnight -> must NOT send again
+      const second = await notifyHmisVipErDischarges({
+        discharges: [
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-123',
+            room: 'ER',
+            dischargeDate: '2026-12-28',
+            source: 'hmis_er_bed_vacated',
+          },
+        ],
+        isVipFn,
+        notifiedKeys: first.notifiedKeys,
+        paused: false,
+        cairoToday: '2026-12-28',
+        targetGroups: ['deputy@g.us'],
+        sendFn,
+      });
+      expect(second.sentCount).toBe(0);
+      expect(sendFn).toHaveBeenCalledTimes(1);
+
+      // New ER visit with a new EpisodeGUID -> MUST fire
+      const third = await notifyHmisVipErDischarges({
+        discharges: [
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-456',
+            room: 'ER',
+            dischargeDate: '2026-12-28',
+            source: 'hmis_er_financial_discharge',
+          },
+        ],
+        isVipFn,
+        notifiedKeys: second.notifiedKeys,
+        paused: false,
+        cairoToday: '2026-12-28',
+        targetGroups: ['deputy@g.us'],
+        sendFn,
+      });
+      expect(third.sentCount).toBe(1);
+      expect(sendFn).toHaveBeenCalledTimes(2);
+    });
+
+    it('sends ER admission and skips companion beds while respecting atomic claims', async () => {
+      const sendFn = vi.fn().mockResolvedValue(undefined);
+      const claimed = new Set<string>();
+      const claimKeyFn = vi.fn(async (key: string) => {
+        if (claimed.has(key)) return false;
+        claimed.add(key);
+        return true;
+      });
+
+      const res = await notifyHmisVipErAdmissions({
+        admissions: [
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-789',
+            room: 'ER',
+            physician: 'Ahmed Hassan',
+            admissionDate: '2026-12-28',
+          },
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-789',
+            room: 'ER',
+            physician: 'Ahmed Hassan',
+            admissionDate: '2026-12-28',
+          },
+          {
+            name: 'ساره طه السيد عبداللطيف',
+            mrn: '279015',
+            episodeGuid: 'ep-er-comp',
+            room: 'Companion - ER',
+            physician: 'Ahmed Hassan',
+            admissionDate: '2026-12-28',
+          },
+        ],
+        isVipFn: () => true,
+        notifiedKeys: [],
+        paused: false,
+        cairoToday: '2026-12-28',
+        targetGroups: ['deputy@g.us'],
+        sendFn,
+        claimKeyFn,
+      });
+      expect(res.sentCount).toBe(1);
+      expect(sendFn).toHaveBeenCalledTimes(1);
+      expect(sendFn.mock.calls[0][0]).toContain('🚨👑 *VIP Patient in ER (Admitted)*');
+      expect(sendFn.mock.calls[0][0]).toContain('• *Room:* ER');
+    });
   });
 });
