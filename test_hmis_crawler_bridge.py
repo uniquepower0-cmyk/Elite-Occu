@@ -594,12 +594,13 @@ class TestHmisCrawlerBridge(unittest.TestCase):
 
     def test_pp_financial_overview_and_pi_summary_include_applied_discounts(self) -> None:
         patient_cash = {"patientGuid": "p1", "episodeGuid": "e-cash", "name": "Cash Patient", "mrn": "1001", "bed": "Bed 316"}
+        patient_cash_ins = {"patientGuid": "p3", "episodeGuid": "e-cash-ins", "name": "Smouha Patient", "mrn": "0000027204", "bed": "ICU VIP 5"}
         patient_ins = {"patientGuid": "p2", "episodeGuid": "e-ins", "name": "Insured Patient", "mrn": "1002", "bed": "Bed 204"}
 
         def fake_get_cached(rel_path: str, params=None, timeout=30):
             params = params or {}
             if "GetPatientInfoBy" in rel_path:
-                return {"FinancialStatusGUID": "Cash" if params.get("episodeGUID") == "e-cash" else "Credit"}
+                return {"FinancialStatusGUID": "Cash" if params.get("episodeGUID") == "e-cash" else "Insured"}
             if "GetPatientInvoiceHeaderIfExists" in rel_path:
                 if params.get("admissionGUID") == "e-cash":
                     return {
@@ -612,12 +613,27 @@ class TestHmisCrawlerBridge(unittest.TestCase):
                         "TotalContractDiscount": 0,
                         "InvoiceDetails": [],
                     }
+                if params.get("admissionGUID") == "e-cash-ins":
+                    return {
+                        "PatientInvoiceGUID": "inv-cash-ins",
+                        "ContractorType": "Cash Insured",
+                        "ContractorName": "( Smouha Club 106 ) خصم نادي سموحة كاش",
+                        "InvoiceTotal": 949741.02,
+                        "InvoiceNetAmount": 816395.15,
+                        "CompanyShare": 0.0,
+                        "PatientShare": 816395.15,
+                        "TotalPayments": 837525.0,
+                        "CurrentRemaining": -21129.85,
+                        "InvoiceDetails": [{"ContractDiscount": 222139.80}],
+                    }
                 return {
                     "PatientInvoiceGUID": "inv-ins",
+                    "ContractorType": "Insurance",
                     "FinancialStatusGUID": "Credit",
                     "ContractorName": "Misr Insurance",
                     "InvoiceTotal": 40000,
-                    "InvoiceNetAmount": 34800,
+                    "InvoiceNetAmount": 0.0,
+                    "CompanyShare": 34800.0,
                     "TotalContractDiscount": 4200,
                     "InvoiceDetails": [],
                 }
@@ -630,38 +646,77 @@ class TestHmisCrawlerBridge(unittest.TestCase):
 
         with patch.object(bridge, "_hmis_get_json_cached", side_effect=fake_get_cached):
             cash_txt = bridge.hmis_pp_get_section(patient_cash, "financial")
+            cash_ins_txt = bridge.hmis_pp_get_section(patient_cash_ins, "financial")
             ins_txt = bridge.hmis_pp_get_section(patient_ins, "financial")
 
         self.assertIn("Payment Type: Cash", cash_txt)
         self.assertIn("Total Invoice: 48,500.00 EGP", cash_txt)
-        self.assertIn("Applied Discount: 3,500.00 EGP", cash_txt)
+        self.assertIn("Total Discount: 3,500.00 EGP", cash_txt)
         self.assertIn("Director Approval (10%): 3,500.00 EGP", cash_txt)
         self.assertIn("Paid: 30,000.00 EGP", cash_txt)
         self.assertIn("Remaining: 18,500.00 EGP", cash_txt)
 
-        self.assertIn("Payment Type: Contractor", ins_txt)
+        self.assertIn("Payment Type: Cash (Cash Insured)", cash_ins_txt)
+        self.assertIn("Contractor: ( Smouha Club 106 ) خصم نادي سموحة كاش", cash_ins_txt)
+        self.assertIn("Total Invoice: 816,395.15 EGP", cash_ins_txt)
+        self.assertIn("Total Discount: 222,139.80 EGP", cash_ins_txt)
+        self.assertIn("Contract Discount: 222,139.80 EGP", cash_ins_txt)
+        self.assertIn("Paid: 837,525.00 EGP", cash_ins_txt)
+        self.assertIn("Remaining: -21,129.85 EGP (Credit)", cash_ins_txt)
+
+        self.assertIn("Payment Type: Contractor (Insurance)", ins_txt)
         self.assertIn("Contractor: Misr Insurance", ins_txt)
+        self.assertIn("Total Discount: 5,200.00 EGP", ins_txt)
         self.assertIn("Contract Discount: 4,200.00 EGP", ins_txt)
-        self.assertIn("Applied Discount: 1,000.00 EGP", ins_txt)
         self.assertIn("Special Patient Share Discount: 1,000.00 EGP", ins_txt)
         self.assertNotIn("Remaining:", ins_txt)
 
-    def test_pp_latest_note_returns_newest_first(self) -> None:
+    def test_pp_latest_note_and_all_notes_fetch_doctors_only_no_nursing(self) -> None:
+        import json as _json
         patient = {"patientGuid": "p1", "episodeGuid": "e1", "conditionGuid": "c1", "name": "Note Patient", "mrn": "2001"}
-        master_payload = {
-            "ProgressNotes": [
-                {"ProgressNotesDate": "2026-12-25T08:00:00", "Notes": "Older admission note", "PhysicianName": "Dr. Old"},
-                {"ProgressNotesDate": "2026-12-28T09:15:00", "Notes": "<p>Latest morning round stable</p>", "PhysicianName": "Dr. Mohamed Ali"},
-                {"ProgressNotesDate": "2026-12-26T14:00:00", "Notes": "Middle note", "PhysicianName": "Dr. Mid"},
-            ]
+        sheets_payload = [
+            {"ID": "sh-old", "Title": "Final_ProgressNotes", "CreationDate": "2026-12-26T08:00:00", "EnglishFullName": "Dr. Old", "PositionCategoryGUID": "Physician", "IsRemoved": False},
+            {"ID": "sh-icu-dup", "Title": "ICU_ProgressNotes", "CreationDate": "2026-12-28T01:40:00", "EnglishFullName": "Dr. Mohamed Ali", "PositionCategoryGUID": "Physician", "IsRemoved": False},
+            {"ID": "sh-new", "Title": "Final_ProgressNotes", "CreationDate": "2026-12-28T01:41:00", "EnglishFullName": "Dr. Mohamed Ali", "PositionCategoryGUID": "Physician", "IsRemoved": False},
+            {"ID": "sh-nurse", "Title": "NursingProgressNotes", "CreationDate": "2026-12-28T09:00:00", "EnglishFullName": "Nurse One", "PositionCategoryGUID": "Nurse", "IsRemoved": False},
+        ]
+        sheet_bodies = {
+            "sh-old": {"SheetJson": _json.dumps({"NewEvents": "Older doctor note"})},
+            "sh-icu-dup": {"SheetJson": _json.dumps({"NewEvents": "Latest morning round stable"})},
+            "sh-new": {"SheetJson": _json.dumps({"NewEvents": "Latest morning round stable", "FinalDiagnosisName": "Pneumonia"})},
         }
-        with patch.object(bridge, "_hmis_get_json_cached", return_value=master_payload):
-            latest = bridge.hmis_pp_get_section(patient, "latest_note")
+        master_payload = {
+            "ProgressNotes": [],
+            "NursingProgressNotes": [
+                {"ProgressNotesDate": "2026-12-28T11:00:00", "Assesment": "Vital signs checked by nurse", "IsByNurse": True},
+            ],
+        }
 
-        self.assertIn("Physician Progress Note", latest)
+        def fake_get_cached(rel_path: str, params=None, timeout=30):
+            params = params or {}
+            if "GetClinicalSheets" in rel_path:
+                return sheets_payload
+            if "GetSheetByID" in rel_path:
+                return sheet_bodies.get(params.get("sheetid"), {})
+            if "GetMedicalOrdersMaster" in rel_path:
+                return master_payload
+            return []
+
+        with patch.object(bridge, "_hmis_get_json_cached", side_effect=fake_get_cached):
+            latest = bridge.hmis_pp_get_section(patient, "latest_note")
+            all_notes = bridge.hmis_pp_get_section(patient, "notes")
+
+        self.assertIn("Doctor Progress Note (Final_ProgressNotes)", latest)
         self.assertIn("Dr. Mohamed Ali", latest)
+        self.assertIn("Pneumonia", latest)
         self.assertIn("Latest morning round stable", latest)
-        self.assertNotIn("Older admission note", latest)
+        self.assertNotIn("Older doctor note", latest)
+        self.assertNotIn("Vital signs checked by nurse", latest)
+
+        self.assertIn("Doctors Progress Notes (2 unique):", all_notes)
+        self.assertIn("Latest morning round stable", all_notes)
+        self.assertIn("Older doctor note", all_notes)
+        self.assertNotIn("Vital signs checked by nurse", all_notes)
 
     def test_pp_send_order_html_rad_and_pending_notice(self) -> None:
         patient = {"patientGuid": "p1", "episodeGuid": "e1", "conditionGuid": "c1", "name": "Rad Patient", "mrn": "3001"}

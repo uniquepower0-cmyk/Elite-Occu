@@ -11976,6 +11976,199 @@ def _hmis_pi_fetch_applied_discounts(
     }
 
 
+def _hmis_pi_format_discount_lines(disc_info: dict[str, Any]) -> list[str]:
+    """Formats unified Total Discount + Contract/Applied breakdown for Cash & Contracted invoices."""
+    contract_disc = float(disc_info.get("contract_disc") or 0)
+    applied_disc = float(disc_info.get("applied_disc") or 0)
+    items = disc_info.get("items") if isinstance(disc_info.get("items"), list) else []
+    total_disc = contract_disc + applied_disc
+    if total_disc <= 0:
+        return ["• Total Discount: 0.00 EGP"]
+    out = [f"• Total Discount: {hmis_format_money(total_disc)} EGP"]
+    if contract_disc > 0:
+        out.append(f"  ↳ Contract Discount: {hmis_format_money(contract_disc)} EGP")
+    if items:
+        for it in items[:6]:
+            out.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
+    elif applied_disc > 0:
+        out.append(f"  ↳ Applied Discount: {hmis_format_money(applied_disc)} EGP")
+    return out
+
+
+def _hmis_pp_parse_sheet_note(full_sheet: Any) -> tuple[str, str]:
+    """Extracts (note_text, final_diagnosis) from a GetSheetByID JSON clinical sheet."""
+    if not isinstance(full_sheet, dict):
+        return "", ""
+    parsed: dict[str, Any] = {}
+    raw_json = full_sheet.get("SheetJson") or full_sheet.get("Json") or full_sheet.get("Data")
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            obj = json.loads(raw_json)
+            if isinstance(obj, dict):
+                parsed = obj
+        except Exception:
+            pass
+    elif isinstance(raw_json, dict):
+        parsed = raw_json
+
+    dx = str(parsed.get("FinalDiagnosisName") or parsed.get("DiagnosisName") or "").strip()
+    parts: list[str] = []
+    for k in (
+        "NewEvents",
+        "Notes",
+        "ProgressNote",
+        "ProgressNotes",
+        "Assesment",
+        "Assessment",
+        "Subjective",
+        "Objective",
+        "Progress_Plan",
+        "Plan",
+        "ClinicalCourse",
+        "Summary",
+        "Description",
+    ):
+        raw = parsed.get(k)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        # Preserve newlines for readability while stripping HTML tags
+        clean = re.sub(r"<br\s*/?>", "\n", raw, flags=re.I)
+        clean = re.sub(r"</p\s*>", "\n", clean, flags=re.I)
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        clean = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in clean.splitlines())
+        clean = re.sub(r"\n{3,}", "\n\n", clean).strip()
+        if clean and clean not in parts:
+            parts.append(clean)
+    return ("\n\n".join(parts), dx)
+
+
+def _hmis_pp_fetch_doctor_notes(
+    pguid: str,
+    eguid: str,
+    cguid: str,
+    latest_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Fetches doctors' progress notes ONLY (Final_ProgressNotes / ICU_ProgressNotes sheets + non-nurse ProgressNotes)."""
+    now_c = get_cairo_now()
+    q_from = (now_c - datetime.timedelta(days=90)).strftime("%Y-%m-%d")
+    q_to = (now_c + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+    sheets = _hmis_get_json_cached(
+        "MedicalModuleFinal/api/PhysicianPortal/GetClinicalSheets",
+        {"from": q_from, "to": q_to, "episode": eguid, "conditionGUID": cguid},
+        timeout=30,
+    ) or []
+    doc_sheets: list[dict[str, Any]] = []
+    if isinstance(sheets, list):
+        for s in sheets:
+            if not isinstance(s, dict) or s.get("IsRemoved"):
+                continue
+            title = str(s.get("Title") or "").strip()
+            t_norm = title.lower().replace("_", "").replace(" ", "")
+            if "progressnote" not in t_norm:
+                continue
+            pos = str(s.get("PositionCategoryGUID") or "").strip().lower()
+            if "nurs" in pos or "nurs" in t_norm:
+                continue
+            if s.get("ID"):
+                doc_sheets.append(s)
+
+    doc_sheets.sort(
+        key=lambda s: (
+            str(s.get("CreationDate") or s.get("DateOnly") or ""),
+            1 if str(s.get("Title") or "").lower() == "final_progressnotes" else 0,
+        ),
+        reverse=True,
+    )
+
+    notes_out: list[dict[str, Any]] = []
+
+    if latest_only:
+        for s in doc_sheets[:6]:
+            try:
+                full = _hmis_get_json_cached(
+                    "ClinicalSheets/api/JsonClinicalSheets/GetSheetByID",
+                    {"sheetid": s["ID"]},
+                    timeout=25,
+                )
+                txt, dx = _hmis_pp_parse_sheet_note(full)
+                if txt:
+                    notes_out.append({
+                        "date": str(s.get("CreationDate") or s.get("DateOnly") or ""),
+                        "author": str(s.get("EnglishFullName") or "").strip(),
+                        "title": str(s.get("Title") or "Doctor Progress Note").strip(),
+                        "diagnosis": dx,
+                        "text": txt,
+                    })
+                    break
+            except Exception:
+                continue
+    elif doc_sheets:
+        target_sheets = doc_sheets[:40]
+
+        def _load_one(sh: dict[str, Any]) -> Optional[dict[str, Any]]:
+            try:
+                full = _hmis_get_json_cached(
+                    "ClinicalSheets/api/JsonClinicalSheets/GetSheetByID",
+                    {"sheetid": sh["ID"]},
+                    timeout=25,
+                )
+                txt, dx = _hmis_pp_parse_sheet_note(full)
+                if not txt:
+                    return None
+                return {
+                    "date": str(sh.get("CreationDate") or sh.get("DateOnly") or ""),
+                    "author": str(sh.get("EnglishFullName") or "").strip(),
+                    "title": str(sh.get("Title") or "Doctor Progress Note").strip(),
+                    "diagnosis": dx,
+                    "text": txt,
+                }
+            except Exception:
+                return None
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(target_sheets))) as pool:
+            for item in pool.map(_load_one, target_sheets):
+                if item:
+                    notes_out.append(item)
+
+    # Also merge any non-nurse physician notes from GetMedicalOrdersMaster.ProgressNotes (e.g., SaveProgressNotes)
+    if not latest_only or not notes_out:
+        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
+        raw_pnotes = master.get("ProgressNotes") if isinstance(master.get("ProgressNotes"), list) else []
+        for n in _hmis_pp_sort_notes_desc(raw_pnotes):
+            if n.get("IsByNurse"):
+                continue
+            txt = _hmis_pp_extract_note_text(n)
+            if not txt:
+                continue
+            notes_out.append({
+                "date": str(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime") or ""),
+                "author": _hmis_pp_extract_note_author(n),
+                "title": "ProgressNote",
+                "diagnosis": "",
+                "text": txt,
+            })
+
+    # Sort newest-first & deduplicate identical normalized text (preferring Final_ProgressNotes)
+    notes_out.sort(
+        key=lambda x: (
+            str(x.get("date") or ""),
+            1 if str(x.get("title") or "").lower() == "final_progressnotes" else 0,
+        ),
+        reverse=True,
+    )
+    deduped: list[dict[str, Any]] = []
+    seen_sigs: set[str] = set()
+    for n in notes_out:
+        sig = re.sub(r"\s+", " ", str(n.get("text") or "")).strip().lower()
+        if not sig or sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        deduped.append(n)
+    return deduped[:1] if latest_only else deduped
+
+
 def hmis_pp_get_orders_section(patient: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     """Returns (formatted_text, clickable_order_buttons) for Physician Portal Orders section."""
     pguid, eguid, cguid = _hmis_pp_resolve_condition(patient)
@@ -12369,132 +12562,107 @@ def hmis_pp_get_section(patient: dict[str, Any], section: str) -> str:
             hdr = None
         hdr_dict = hdr if isinstance(hdr, dict) else {}
         fin_status = str(hdr_dict.get("FinancialStatusGUID") or pinfo.get("FinancialStatusGUID") or "").strip()
+        ct_raw = str(hdr_dict.get("ContractorType") or "").strip()
+        ct_low = ct_raw.lower()
         contractor_name = str(
             hdr_dict.get("ContractorName")
             or pinfo.get("ContractorName")
-            or hdr_dict.get("ContractorType")
+            or ct_raw
             or ""
         ).strip()
         fin_low = fin_status.lower()
         c_low = contractor_name.lower()
-        is_cash = (
+        comp_share = float(hdr_dict.get("CompanyShareAfterDiscount") or hdr_dict.get("CompanyShare") or 0)
+
+        is_cash_insured = (
+            ("cash" in ct_low)
+            or (bool(contractor_name) and any(k in c_low for k in ("كاش", "cash")) and comp_share <= 0)
+        )
+        is_pure_cash = (not is_cash_insured) and (
             fin_low == "cash"
             or c_low in ("cash", "نقدي", "نقدى", "self pay", "self-pay")
-            or (not contractor_name and fin_low not in ("credit", "contract", "insured"))
+            or (not contractor_name and comp_share <= 0 and fin_low not in ("credit", "contract", "insured"))
         )
+        show_cash_totals = is_pure_cash or is_cash_insured
         has_inv = bool(hdr_dict.get("PatientInvoiceGUID") or hdr_dict.get("InvoiceDetails") or hdr_dict.get("InvoiceNetAmount") is not None)
         lines: list[str] = []
-        if is_cash:
-            lines.append("• Payment Type: Cash")
+        if show_cash_totals:
+            if is_cash_insured:
+                lines.append("• Payment Type: Cash (Cash Insured)")
+                if contractor_name:
+                    lines.append(f"• Contractor: {contractor_name}")
+            else:
+                lines.append("• Payment Type: Cash")
             if has_inv:
                 is_er_p = bool(patient.get("isEr")) or _hmis_is_er_case(patient.get("structure"), patient.get("bed"))
                 all_lines, totals = _hmis_pi_extract_lines_and_totals(hdr_dict, inv_kind=("er" if is_er_p else "inpatient"))
                 disc_info = _hmis_pi_fetch_applied_discounts(hdr_dict, all_lines)
                 lines.append(f"• Total Invoice: {hmis_format_money(totals['net'])} EGP")
-                if disc_info["applied_disc"] > 0:
-                    lines.append(f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
-                    for it in disc_info["items"][:6]:
-                        lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
-                else:
-                    lines.append("• Applied Discount: None (0.00 EGP)")
+                lines.extend(_hmis_pi_format_discount_lines(disc_info))
                 lines.append(f"• Paid: {hmis_format_money(totals['paid'])} EGP")
-                lines.append(f"• Remaining: {hmis_format_money(totals['rem'])} EGP")
+                rem_suffix = " (Credit)" if totals["rem"] < 0 else ""
+                lines.append(f"• Remaining: {hmis_format_money(totals['rem'])} EGP{rem_suffix}")
             else:
                 lines.append("• Invoice: No invoice opened yet for this episode.")
         else:
-            lines.append("• Payment Type: Contractor")
+            lines.append(f"• Payment Type: Contractor" + (f" ({ct_raw})" if ct_raw else ""))
             lines.append(f"• Contractor: {contractor_name or fin_status or 'Insured'}")
             if has_inv:
                 is_er_p = bool(patient.get("isEr")) or _hmis_is_er_case(patient.get("structure"), patient.get("bed"))
                 all_lines, _totals = _hmis_pi_extract_lines_and_totals(hdr_dict, inv_kind=("er" if is_er_p else "inpatient"))
                 disc_info = _hmis_pi_fetch_applied_discounts(hdr_dict, all_lines)
-                if disc_info["contract_disc"] > 0:
-                    lines.append(f"• Contract Discount: {hmis_format_money(disc_info['contract_disc'])} EGP")
-                if disc_info["applied_disc"] > 0:
-                    lines.append(f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP")
-                    for it in disc_info["items"][:6]:
-                        lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
-                else:
-                    lines.append("• Applied Discount: None (0.00 EGP)")
+                lines.extend(_hmis_pi_format_discount_lines(disc_info))
         return "\n".join(lines)
 
     if sec == "latest_note":
-        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
-        pnotes = master.get("ProgressNotes") if isinstance(master.get("ProgressNotes"), list) else []
-        if not pnotes:
-            pnotes = _hmis_get_json(
-                "MedicalModuleFinal/api/PhysicianPortal/GetProgressNotesForOtherSheetsView",
-                {"to": q_to, "episode": eguid, "conditionGUID": cguid},
-                timeout=30,
-            ) or []
-        for n in _hmis_pp_sort_notes_desc(pnotes):
-            txt = _hmis_pp_extract_note_text(n)
-            if not txt:
-                continue
-            dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
-            author = _hmis_pp_extract_note_author(n)
-            out = ["🩺 Physician Progress Note"]
-            if dt:
-                out.append(f"• Date: {dt}")
-            if author:
-                out.append(f"• Author: {author}")
-            out.append("")
-            out.append(txt[:2800])
-            return "\n".join(out)
-
-        nnotes = master.get("NursingProgressNotes") if isinstance(master.get("NursingProgressNotes"), list) else []
-        if not nnotes:
-            nnotes = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetNursingProgressNotes", {"admId": eguid}, timeout=30) or []
-        for n in _hmis_pp_sort_notes_desc(nnotes):
-            txt = _hmis_pp_extract_note_text(n)
-            if not txt:
-                continue
-            dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
-            author = _hmis_pp_extract_note_author(n)
-            out = ["🏥 Nursing Progress Note (no physician note recorded)"]
-            if dt:
-                out.append(f"• Date: {dt}")
-            if author:
-                out.append(f"• Author: {author}")
-            out.append("")
-            out.append(txt[:2800])
-            return "\n".join(out)
-        return "No progress notes found for this episode."
+        doc_notes = _hmis_pp_fetch_doctor_notes(pguid, eguid, cguid, latest_only=True)
+        if not doc_notes:
+            return "No physician progress notes found for this episode."
+        n = doc_notes[0]
+        dt = hmis_format_dt(n.get("date"))
+        author = str(n.get("author") or "").strip()
+        title = str(n.get("title") or "Doctor Progress Note").strip()
+        dx = str(n.get("diagnosis") or "").strip()
+        out = [f"🩺 Doctor Progress Note ({title})"]
+        if dt:
+            out.append(f"• Date: {dt}")
+        if author:
+            out.append(f"• Doctor: {author}")
+        if dx:
+            out.append(f"• Diagnosis: {dx}")
+        out.append("")
+        out.append(str(n.get("text") or "")[:2800])
+        return "\n".join(out)
 
     if sec == "orders":
         text, _btns = hmis_pp_get_orders_section(patient)
         return text
 
     if sec == "notes":
-        master = _hmis_pp_get_orders_master(pguid, eguid, cguid)
-        lines = []
-        pnotes = master.get("ProgressNotes") if isinstance(master.get("ProgressNotes"), list) else []
-        if not pnotes:
-            pnotes = _hmis_get_json(
-                "MedicalModuleFinal/api/PhysicianPortal/GetProgressNotesForOtherSheetsView",
-                {"to": q_to, "episode": eguid, "conditionGUID": cguid},
-                timeout=30,
-            ) or []
-        sorted_pnotes = _hmis_pp_sort_notes_desc(pnotes)
-        if sorted_pnotes:
-            lines.append("🩺 Physician Progress Notes:")
-            for n in sorted_pnotes[:8]:
-                dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
-                txt = _hmis_pp_extract_note_text(n)[:220]
-                if txt:
-                    lines.append(f"  • {dt}: {txt}")
-        nnotes = master.get("NursingProgressNotes") if isinstance(master.get("NursingProgressNotes"), list) else []
-        if not nnotes:
-            nnotes = _hmis_get_json("MedicalModuleFinal/api/PhysicianPortal/GetNursingProgressNotes", {"admId": eguid}, timeout=30) or []
-        sorted_nnotes = _hmis_pp_sort_notes_desc(nnotes)
-        if sorted_nnotes:
-            lines.append("\n🏥 Nursing Progress Notes:")
-            for n in sorted_nnotes[:8]:
-                dt = hmis_format_dt(n.get("ProgressNotesDate") or n.get("CreationDate") or n.get("CreationDatetime"))
-                txt = _hmis_pp_extract_note_text(n)[:220]
-                if txt:
-                    lines.append(f"  • {dt}: {txt}")
-        return "\n".join(lines) or "No progress notes found."
+        doc_notes = _hmis_pp_fetch_doctor_notes(pguid, eguid, cguid, latest_only=False)
+        if not doc_notes:
+            return "No physician progress notes found for this episode."
+        lines = [f"🩺 Doctors Progress Notes ({len(doc_notes)} unique):"]
+        char_budget = 3250
+        used = len(lines[0])
+        shown = 0
+        for idx, n in enumerate(doc_notes, start=1):
+            dt = hmis_format_dt(n.get("date"))
+            author = str(n.get("author") or "").strip()
+            hdr_line = f"\n{idx}. {dt}" + (f" — Dr. {author}" if author else "")
+            snippet = re.sub(r"\s+", " ", str(n.get("text") or "")).strip()
+            max_snip = 320 if len(doc_notes) <= 6 else 220
+            if len(snippet) > max_snip:
+                snippet = snippet[: max_snip - 1].rstrip() + "…"
+            block = f"{hdr_line}\n   {snippet}"
+            if used + len(block) > char_budget and shown > 0:
+                remaining = len(doc_notes) - shown
+                lines.append(f"\n(+{remaining} older doctor note{'s' if remaining != 1 else ''} omitted to fit message limit)")
+                break
+            lines.append(block)
+            used += len(block)
+            shown += 1
+        return "\n".join(lines)
 
     if sec == "attachments":
         atts = _hmis_get_json(
@@ -13034,11 +13202,8 @@ def hmis_pi_get_section(inv: dict[str, Any], section: str) -> tuple[str, Optiona
                 f"• Contractor: {contractor}",
                 f"• Line Items: {len(all_lines)}",
                 f"• Gross Total: {hmis_format_money(totals['gross'])} EGP",
-                f"• Contract Discount: {hmis_format_money(disc_info['contract_disc'])} EGP",
-                f"• Applied Discount: {hmis_format_money(disc_info['applied_disc'])} EGP",
+                *_hmis_pi_format_discount_lines(disc_info),
             ])
-            for it in disc_info["items"][:6]:
-                lines.append(f"  ↳ {it['label']}: {hmis_format_money(it['amount'])} EGP")
             if totals["tot_sf"] > 0:
                 lines.append(f"• Service Fees: {hmis_format_money(totals['tot_sf'])} EGP")
             if totals["tot_ms"] > 0:
