@@ -1221,6 +1221,160 @@ def is_tracked_procedure_unit_bed(bed_str: str) -> bool:
     return bool(classify_procedure_unit(bed_str))
 
 
+def is_sicu_bed(bed_str: str) -> bool:
+    """Returns True if a bed belongs to Surgical ICU (SICU)."""
+    if not bed_str:
+        return False
+    return bool(re.search(r"\bsicu\b", str(bed_str).strip().lower()))
+
+
+def classify_icu_escalation_unit(bed_str: str) -> str:
+    """Classifies destination bed for Room/SICU -> ICU escalation alerts.
+
+    Allowed: 'VIP ICU', 'GICU', 'VIP CCU', 'CCU', 'NICU', 'PICU'.
+    Returns '' for SICU, companions, procedure units, and ordinary ward rooms.
+    """
+    raw = str(bed_str or "").strip()
+    if not raw or is_companion_bed(raw) or is_tracked_procedure_unit_bed(raw):
+        return ""
+    if is_sicu_bed(raw):
+        return ""
+    low = raw.lower()
+    has_vip = bool(re.search(r"\bvip\b", low))
+    if re.search(r"\bnicu\b", low) or "حضانة" in low or "حضانه" in low:
+        return "NICU"
+    if re.search(r"\bpicu\b", low):
+        return "PICU"
+    if re.search(r"\bccu\b", low):
+        return "VIP CCU" if has_vip else "CCU"
+    if re.search(r"\bgicu\b", low) or re.search(r"\bicu\b", low) or "عناية" in low or "عنايه" in low:
+        return "VIP ICU" if has_vip else "GICU"
+    return ""
+
+
+def is_eligible_room_to_icu_source(from_room: str, to_unit: str) -> bool:
+    """Validates source bed for Room/SICU -> ICU escalation."""
+    raw = str(from_room or "").strip()
+    if not raw or not to_unit:
+        return False
+    if is_companion_bed(raw) or is_tracked_procedure_unit_bed(raw):
+        return False
+    low = raw.lower()
+    if (
+        RE_ER_ROOM.search(raw)
+        or low.startswith(("er ", "er-"))
+        or "emergency" in low
+        or "طوارئ" in low
+        or "dialysis" in low
+        or "diyalsis" in low
+        or "323" in low
+        or "daycase" in low
+        or "day case" in low
+        or "homecare" in low
+        or "home care" in low
+        or "wellbaby" in low
+        or "well baby" in low
+        or "well-baby" in low
+    ):
+        return False
+    if is_sicu_bed(raw):
+        return to_unit in ("VIP ICU", "GICU", "VIP CCU", "CCU")
+    if classify_icu_escalation_unit(raw):
+        return False
+    return True
+
+
+def detect_room_to_icu_transfers(
+    records: list[Any],
+    prev_inpatient_rooms: Any,
+    prev_sightings: Any,
+    now_ms: Optional[int] = None,
+    ttl_ms: int = ROLLING_DEDUP_TTL_MS,
+) -> list[dict[str, Any]]:
+    """Immediate (first 3-min poll) detector for Ordinary Room / SICU -> ICU/CCU/NICU/PICU escalations."""
+    cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    prev_inp = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
+    if not prev_inp:
+        return []
+    or_map = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
+    or_names = [str(v.get("name") or "").strip() for v in or_map.values() if str(v.get("name") or "").strip()]
+
+    curr_beds_by_key: dict[str, set[str]] = {}
+    curr_proc_keys: set[str] = set()
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name or is_companion_bed(bed):
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if not p_key or p_key == "name:":
+            continue
+        if is_tracked_procedure_unit_bed(bed):
+            curr_proc_keys.add(p_key)
+        curr_beds_by_key.setdefault(p_key, set()).add(normalize_room(bed).lower())
+
+    transfers: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for rec in records or []:
+        bed = clean_room_str(getattr(rec, "bed", "") or "")
+        name = str(getattr(rec, "name", "") or "").strip()
+        if not bed or not name or is_companion_bed(bed):
+            continue
+        to_unit = classify_icu_escalation_unit(bed)
+        if not to_unit:
+            continue
+        clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
+        if clean_m.startswith("UNKNOWN-"):
+            clean_m = ""
+        norm_n = normalize_arabic_name(name)
+        p_key = f"mrn:{clean_m}" if clean_m else f"name:{norm_n}"
+        if not p_key or p_key == "name:" or p_key in seen_keys:
+            continue
+
+        if p_key in curr_proc_keys or p_key in or_map or any(is_name_match(name, on) for on in or_names):
+            continue
+
+        prev_info = prev_inp.get(p_key)
+        if prev_info is None and name:
+            for pv in prev_inp.values():
+                pv_m = clean_mrn_str(str(pv.get("mrn") or ""))
+                if pv_m.startswith("UNKNOWN-"):
+                    pv_m = ""
+                if clean_m and pv_m and clean_m != pv_m:
+                    continue
+                if is_name_match(name, str(pv.get("name") or "")):
+                    prev_info = pv
+                    break
+        if not isinstance(prev_info, dict):
+            continue
+
+        prev_room = clean_room_str(str(prev_info.get("room") or ""))
+        if not is_eligible_room_to_icu_source(prev_room, to_unit):
+            continue
+
+        norm_prev = normalize_room(prev_room).lower()
+        if norm_prev and norm_prev in curr_beds_by_key.get(p_key, set()):
+            continue
+
+        seen_keys.add(p_key)
+        transfers.append({
+            "name": name,
+            "mrn": clean_m or str(getattr(rec, "mrn", "") or ""),
+            "fromRoom": prev_room,
+            "toRoom": bed,
+            "roomType": "ICU",
+            "direction": "room_to_icu",
+            "physician": str(getattr(rec, "physician", "") or prev_info.get("physician") or "").strip(),
+            "contractor": str(getattr(rec, "contractor", "") or prev_info.get("contractor") or "").strip(),
+        })
+
+    return transfers
+
+
 def classify_or_destination_room(room_str: str) -> str:
     """Classifies an inpatient room as 'ICU' or 'Ordinary Room'."""
     r = str(room_str or "").strip().lower()
@@ -1441,6 +1595,8 @@ def _build_local_or_transfer_dedup_key(t: dict[str, Any]) -> str:
         return ""
     if direction == "room_to_or":
         return f"to_or:{ident}->or:{to_room}"
+    if direction == "room_to_icu":
+        return f"room_to_icu:{ident}->icu:{to_room}"
     proc_unit = str(t.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(str(t.get("fromRoom") or ""))
     unit_prefix = "cath_lab:" if proc_unit == "CATH_LAB" else ("endoscopy:" if proc_unit == "ENDOSCOPY" else "")
     return f"{unit_prefix}{ident}->room:{to_room}"
@@ -1799,6 +1955,14 @@ def run_fast_or_transfer_watcher(
         if _in_memory_vip_cases_text.strip():
             room_to_or = [t for t in room_to_or if is_local_vip_candidate(str(t.get("name") or ""), _in_memory_vip_cases_text)]
 
+        # Immediate (first 3-min poll) Ordinary Room / SICU -> ICU/CCU/NICU/PICU escalations
+        room_to_icu = detect_room_to_icu_transfers(
+            records=records,
+            prev_inpatient_rooms=prev_inpatient_snapshot,
+            prev_sightings=prev_or_snapshot,
+            now_ms=cur_ms,
+        )
+
         # VIP Admissions & Discharges (Inpatient Power BI + non-ER HMIS pending, AND separate ER HMIS episodes)
         vip_admissions: list[dict[str, Any]] = []
         vip_discharges: list[dict[str, Any]] = []
@@ -1867,7 +2031,7 @@ def run_fast_or_transfer_watcher(
         _in_memory_or_watcher_sent_at.clear()
         _in_memory_or_watcher_sent_at.update(pruned_sent)
 
-        candidates = room_to_or + or_to_room
+        candidates = room_to_or + or_to_room + room_to_icu
         fresh = [
             t for t in candidates
             if _build_local_or_transfer_dedup_key(t)

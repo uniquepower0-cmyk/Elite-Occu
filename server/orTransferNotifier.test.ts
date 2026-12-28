@@ -5,16 +5,23 @@ import {
   buildOrTransferEtagPart,
   classifyOrDestinationRoom,
   classifyProcedureUnit,
+  classifyIcuEscalationUnit,
   detectOrToRoomTransfersFromRows,
   detectRoomToOrTransfersFromRows,
   formatOrTransferMessage,
+  formatRoomToIcuMessage,
   formatVipOrToRoomMessage,
+  formatVipRoomToIcuMessage,
   formatVipToOrMessage,
   getOrTransferTargetGroups,
+  getRoomToIcuTargetGroups,
   getVipOrTransferTargetGroups,
+  getVipRoomToIcuTargetGroups,
   isCathLabBed,
+  isEligibleRoomToIcuSource,
   isEndoscopyBed,
   isOrOrRecoveryBed,
+  isSicuBed,
   isOrTransferWhatsappDryRun,
   isOrTransferWhatsappEnabled,
   mergeOrToRoomTransferLogs,
@@ -849,6 +856,138 @@ describe('OR to Room Transfer Notifier', () => {
       expect(sendFn.mock.calls[0][0]).toContain('🩺 *Endoscopy to Room Transfer Notification*');
       expect(sendFn.mock.calls[1][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
       expect(sendFn.mock.calls[1][0]).toContain('👑 *VIP Patient Returned from Endoscopy*');
+    });
+  });
+
+  describe('Room / SICU to ICU / CCU / NICU / PICU escalation alerts', () => {
+    it('classifies VIP ICU, GICU, VIP CCU, CCU, NICU, PICU while excluding SICU', () => {
+      expect(classifyIcuEscalationUnit('ICU VIP 2')).toBe('VIP ICU');
+      expect(classifyIcuEscalationUnit('ICU Bed 5')).toBe('GICU');
+      expect(classifyIcuEscalationUnit('VIP CCU')).toBe('VIP CCU');
+      expect(classifyIcuEscalationUnit('CCU Bed 2')).toBe('CCU');
+      expect(classifyIcuEscalationUnit('NICU Bed 1')).toBe('NICU');
+      expect(classifyIcuEscalationUnit('PICU Bed 3')).toBe('PICU');
+      expect(classifyIcuEscalationUnit('SICU Bed 2')).toBeNull();
+      expect(isSicuBed('SICU Bed 2')).toBe(true);
+      expect(classifyIcuEscalationUnit('Room 414')).toBeNull();
+    });
+
+    it('validates eligible sources: Ordinary Room -> all 6 units, SICU -> ICU/CCU only, excludes ER/OR/lateral ICU', () => {
+      expect(isEligibleRoomToIcuSource('Room 414', 'VIP ICU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('Room 414', 'NICU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('Room 414', 'PICU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('SICU Bed 2', 'GICU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('SICU Bed 2', 'VIP CCU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('SICU Bed 2', 'CCU')).toBe(true);
+      expect(isEligibleRoomToIcuSource('SICU Bed 2', 'NICU')).toBe(false);
+      expect(isEligibleRoomToIcuSource('ER Bed 1', 'GICU')).toBe(false);
+      expect(isEligibleRoomToIcuSource('OR-2', 'VIP ICU')).toBe(false);
+      expect(isEligibleRoomToIcuSource('Cath Lab Operation Theatre', 'CCU')).toBe(false);
+      expect(isEligibleRoomToIcuSource('ICU Bed 3', 'VIP ICU')).toBe(false);
+      expect(isEligibleRoomToIcuSource('CCU Bed 1', 'VIP CCU')).toBe(false);
+    });
+
+    it('routes non-VIP to Elite Buzz + Doctor Call and VIP to ALL 3 groups with ONLY the VIP message', async () => {
+      const sendFn = vi.fn().mockResolvedValue(undefined);
+      const res = await notifyOrToRoomTransfers({
+        transfers: [
+          // 1. Non-VIP Ordinary Room -> CCU -> Elite Buzz + Doctor Call (standard Room to ICU)
+          {
+            name: 'أحمد عادي',
+            mrn: '281001',
+            fromRoom: 'Room 414',
+            toRoom: 'CCU Bed 2',
+            direction: 'room_to_icu',
+            physician: 'Sherif Zidan',
+            contractor: 'Allianz',
+          },
+          // 2. Non-VIP SICU -> GICU -> Elite Buzz + Doctor Call (SICU to ICU header)
+          {
+            name: 'خالد جراحي',
+            mrn: '281002',
+            fromRoom: 'SICU Bed 2',
+            toRoom: 'ICU Bed 5',
+            direction: 'room_to_icu',
+            physician: 'Tarek Ali',
+            contractor: 'Cash',
+          },
+          // 3. VIP Ordinary Room -> VIP ICU -> ALL 3 groups receive ONLY VIP message (1 call!)
+          {
+            name: 'ساره طه VIP',
+            mrn: '281003',
+            fromRoom: 'Room 405',
+            toRoom: 'ICU VIP 2',
+            direction: 'room_to_icu',
+            physician: 'Sherif Zidan',
+            contractor: 'Allianz',
+          },
+          // 4. Excluded: Room -> SICU (must NOT send)
+          {
+            name: 'مريض سيكيو',
+            mrn: '281004',
+            fromRoom: 'Room 301',
+            toRoom: 'SICU Bed 1',
+            direction: 'room_to_icu',
+          },
+          // 5. Excluded: ER -> GICU (must NOT send)
+          {
+            name: 'مريض طوارئ',
+            mrn: '281005',
+            fromRoom: 'ER Bed 1',
+            toRoom: 'ICU Bed 4',
+            direction: 'room_to_icu',
+          },
+        ],
+        notifiedKeys: [],
+        enabled: true,
+        paused: false,
+        roomToIcuTargetGroups: ['elite_buzz@g.us', 'doctor_call@g.us'],
+        vipRoomToIcuTargetGroups: ['elite_buzz@g.us', 'doctor_call@g.us', 'deputy@g.us'],
+        isVipFn: (n) => n.includes('VIP'),
+        cairoTime: '2026-12-28 17:45',
+        sendFn,
+      });
+
+      expect(res.sentCount).toBe(3);
+      expect(sendFn).toHaveBeenCalledTimes(3);
+
+      // Call 1: Non-VIP Room -> CCU
+      expect(sendFn.mock.calls[0][1]).toEqual(['elite_buzz@g.us', 'doctor_call@g.us']);
+      expect(sendFn.mock.calls[0][0]).toContain('🚨 *Room to ICU Transfer Notification*');
+      expect(sendFn.mock.calls[0][0]).toContain('• *To:* CCU Bed 2 (CCU 🚨)');
+
+      // Call 2: Non-VIP SICU -> GICU
+      expect(sendFn.mock.calls[1][1]).toEqual(['elite_buzz@g.us', 'doctor_call@g.us']);
+      expect(sendFn.mock.calls[1][0]).toContain('🚨 *SICU to ICU Transfer Notification*');
+      expect(sendFn.mock.calls[1][0]).toContain('• *From:* SICU Bed 2');
+      expect(sendFn.mock.calls[1][0]).toContain('• *To:* ICU Bed 5 (GICU 🚨)');
+
+      // Call 3: VIP Room -> VIP ICU -> ALL 3 groups receive the VIP message only
+      expect(sendFn.mock.calls[2][1]).toEqual(['elite_buzz@g.us', 'doctor_call@g.us', 'deputy@g.us']);
+      expect(sendFn.mock.calls[2][0]).toContain('🚨👑 *VIP Patient Transferred to ICU*');
+      expect(sendFn.mock.calls[2][0]).toContain('• *Status:* Escalated to VIP ICU 🚨');
+
+      // Re-sending same batch -> 0 duplicates
+      const replay = await notifyOrToRoomTransfers({
+        transfers: [
+          {
+            name: 'ساره طه VIP',
+            mrn: '281003',
+            fromRoom: 'Room 405',
+            toRoom: 'ICU VIP 2',
+            direction: 'room_to_icu',
+          },
+        ],
+        notifiedKeys: res.notifiedKeys,
+        enabled: true,
+        paused: false,
+        roomToIcuTargetGroups: ['elite_buzz@g.us', 'doctor_call@g.us'],
+        vipRoomToIcuTargetGroups: ['elite_buzz@g.us', 'doctor_call@g.us', 'deputy@g.us'],
+        isVipFn: () => true,
+        sendFn,
+      });
+      expect(replay.sentCount).toBe(0);
+      expect(sendFn).toHaveBeenCalledTimes(3);
     });
   });
 });

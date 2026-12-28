@@ -22,8 +22,9 @@ export const OR_TRANSFER_BURST_DEDUP_TTL_MS = 10 * 60 * 1000; // 10 minutes (sho
 export const DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
-export type OrTransferDirection = 'or_to_room' | 'room_to_or';
+export type OrTransferDirection = 'or_to_room' | 'room_to_or' | 'room_to_icu';
 export type ProcedureUnit = 'OR' | 'CATH_LAB' | 'ENDOSCOPY';
+export type IcuEscalationUnit = 'VIP ICU' | 'GICU' | 'VIP CCU' | 'CCU' | 'NICU' | 'PICU';
 
 export interface OrTransferCandidate {
   name?: string | null;
@@ -76,6 +77,8 @@ export interface NotifyOrTransfersParams {
   dryRun?: boolean;
   targetGroups?: string[];
   vipTargetGroups?: string[];
+  roomToIcuTargetGroups?: string[];
+  vipRoomToIcuTargetGroups?: string[];
   isVipFn?: (name: string) => boolean;
   cairoTime?: string;
   sendFn?: (message: string, groupIds: string[]) => Promise<void>;
@@ -170,6 +173,76 @@ export function resolveProcedureUnit(candidate: {
 }
 
 /**
+ * Returns true if a bed belongs to Surgical ICU (SICU).
+ */
+export function isSicuBed(bed?: string | null): boolean {
+  const low = String(bed || '').trim().toLowerCase();
+  return Boolean(low && /\bsicu\b/.test(low));
+}
+
+/**
+ * Classifies a destination bed for Room/SICU -> ICU escalation alerts.
+ * Allowed destinations: VIP ICU, GICU, VIP CCU, CCU, NICU, PICU.
+ * Explicitly returns null for SICU, companion beds, procedure units, and ordinary ward rooms.
+ */
+export function classifyIcuEscalationUnit(bed?: string | null): IcuEscalationUnit | null {
+  const raw = String(bed || '').trim();
+  if (!raw || isCompanionBed(raw) || isTrackedProcedureUnitBed(raw)) return null;
+  if (isSicuBed(raw)) return null;
+  const low = raw.toLowerCase();
+  const hasVip = /\bvip\b/.test(low);
+  if (/\bnicu\b/.test(low) || low.includes('حضانة') || low.includes('حضانه')) return 'NICU';
+  if (/\bpicu\b/.test(low)) return 'PICU';
+  if (/\bccu\b/.test(low)) return hasVip ? 'VIP CCU' : 'CCU';
+  if (/\bgicu\b/.test(low) || /\bicu\b/.test(low) || low.includes('عناية') || low.includes('عنايه')) {
+    return hasVip ? 'VIP ICU' : 'GICU';
+  }
+  return null;
+}
+
+/**
+ * Validates whether a `fromRoom` is an eligible source for Room/SICU -> ICU escalation:
+ * - Ordinary inpatient ward room -> any eligible ICU/CCU/NICU/PICU unit.
+ * - SICU -> VIP ICU, GICU, VIP CCU, or Regular CCU only.
+ * - Excludes ER, direct admissions, OR/Recovery/Cath Lab/Endoscopy, companions, dialysis 323,
+ *   day case, home care, well baby, and non-SICU critical-care -> critical-care moves.
+ */
+export function isEligibleRoomToIcuSource(
+  fromRoom?: string | null,
+  toUnit?: IcuEscalationUnit | null,
+): boolean {
+  const raw = String(fromRoom || '').trim();
+  if (!raw || !toUnit) return false;
+  if (isCompanionBed(raw) || isTrackedProcedureUnitBed(raw)) return false;
+  const low = raw.toLowerCase();
+  if (
+    /\ber\b/.test(low) ||
+    low.startsWith('er ') ||
+    low.startsWith('er-') ||
+    low.includes('emergency') ||
+    low.includes('طوارئ') ||
+    low.includes('dialysis') ||
+    low.includes('diyalsis') ||
+    low.includes('323') ||
+    low.includes('daycase') ||
+    low.includes('day case') ||
+    low.includes('homecare') ||
+    low.includes('home care') ||
+    low.includes('wellbaby') ||
+    low.includes('well baby') ||
+    low.includes('well-baby')
+  ) {
+    return false;
+  }
+  if (isSicuBed(raw)) {
+    return toUnit === 'VIP ICU' || toUnit === 'GICU' || toUnit === 'VIP CCU' || toUnit === 'CCU';
+  }
+  // Reject non-SICU critical-care -> critical-care lateral moves
+  if (classifyIcuEscalationUnit(raw) !== null) return false;
+  return true;
+}
+
+/**
  * Classifies an inpatient destination room as either ICU (ICU, VIP ICU, SICU, CCU, VIP CCU, PICU, NICU)
  * or Ordinary Room, matching src/logic/occupancy.ts.
  */
@@ -241,22 +314,28 @@ export function buildOrTransferDedupKeys(candidate: {
   if (!normRoom) return [];
 
   const isRoomToOr = candidate.direction === 'room_to_or';
-  const unit = isRoomToOr ? 'OR' : resolveProcedureUnit(candidate);
+  const isRoomToIcu = candidate.direction === 'room_to_icu';
+  const unit = isRoomToOr || isRoomToIcu ? 'OR' : resolveProcedureUnit(candidate);
   const unitPrefix = unit === 'CATH_LAB' ? 'cath_lab:' : unit === 'ENDOSCOPY' ? 'endoscopy:' : '';
-  const prefix = isRoomToOr ? 'to_or:' : unitPrefix;
-  const targetLabel = isRoomToOr ? 'or' : 'room';
+  const prefix = isRoomToOr ? 'to_or:' : isRoomToIcu ? 'room_to_icu:' : unitPrefix;
+  const targetLabel = isRoomToOr ? 'or' : isRoomToIcu ? 'icu' : 'room';
 
   const keys: string[] = [];
-  const dirTag: OrTransferDirection = isRoomToOr ? 'room_to_or' : 'or_to_room';
+  const dirTag: OrTransferDirection = isRoomToOr
+    ? 'room_to_or'
+    : isRoomToIcu
+      ? 'room_to_icu'
+      : 'or_to_room';
+  const burstPrefix = isRoomToIcu ? 'room_to_icu:' : unitPrefix;
   const mrnDigits = cleanMrnDigits(candidate.mrn);
   if (mrnDigits) {
     keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
-    keys.push(`burst:${unitPrefix}mrn:${mrnDigits}->${dirTag}`);
+    keys.push(`burst:${burstPrefix}mrn:${mrnDigits}->${dirTag}`);
   }
   const normName = normalizeNameForOrKey(candidate.name);
   if (normName) {
     keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
-    keys.push(`burst:${unitPrefix}name:${normName}->${dirTag}`);
+    keys.push(`burst:${burstPrefix}name:${normName}->${dirTag}`);
   }
   if (keys.length === 0) {
     const fallback = buildVipDischargeKey({ mrn: candidate.mrn, name: candidate.name });
@@ -305,6 +384,34 @@ export function getVipOrTransferTargetGroups(
     return override.split(',').map((g) => g.trim()).filter(Boolean);
   }
   return resolveRecipientChatIds(['deputy', 'elite_buzz'], env);
+}
+
+/**
+ * Resolves target WhatsApp groups for non-VIP Room/SICU -> ICU escalation alerts
+ * (Elite Buzz + Doctor Call).
+ */
+export function getRoomToIcuTargetGroups(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const override = (env.GREEN_API_ROOM_TO_ICU_GROUP_IDS || '').trim();
+  if (override) {
+    return override.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  return resolveRecipientChatIds(['elite_buzz', 'doctor_call'], env);
+}
+
+/**
+ * Resolves target WhatsApp groups for VIP Room/SICU -> ICU escalation alerts
+ * (ALL 3: Elite Buzz + Doctor Call + Deputy receive the VIP message).
+ */
+export function getVipRoomToIcuTargetGroups(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  const override = (env.GREEN_API_VIP_ROOM_TO_ICU_GROUP_IDS || '').trim();
+  if (override) {
+    return override.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  return resolveRecipientChatIds(['elite_buzz', 'doctor_call', 'deputy'], env);
 }
 
 /**
@@ -483,6 +590,86 @@ export function formatVipOrToRoomMessage(params: {
     `• *Physician:* ${physician}`,
     `• *Contractor:* ${contractor}`,
     `• *Status:* ${statusLine}`,
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+/**
+ * Formats the non-VIP Room / SICU -> ICU / CCU / NICU / PICU escalation WhatsApp message
+ * (sent to Elite Buzz + Doctor Call).
+ */
+export function formatRoomToIcuMessage(params: {
+  patientName: string;
+  mrn?: string | null;
+  fromRoom: string;
+  toRoom: string;
+  icuUnit?: IcuEscalationUnit | null;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const mrn = normalizeMrnForAlert(params.mrn);
+  const fromRoom = String(params.fromRoom || '').trim() || '—';
+  const toRoom = String(params.toRoom || '').trim() || '—';
+  const unit = params.icuUnit || classifyIcuEscalationUnit(toRoom) || 'GICU';
+  const header = isSicuBed(fromRoom)
+    ? '🚨 *SICU to ICU Transfer Notification*'
+    : '🚨 *Room to ICU Transfer Notification*';
+  const physician = normalizePhysicianForAlert(params.physician);
+  const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  return [
+    header,
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Patient:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom} (${unit} 🚨)`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    `• *Time:* ${timeStr}`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '_Elite Hospital Occupancy Manager_',
+  ].join('\n');
+}
+
+/**
+ * Formats the VIP Room / SICU -> ICU / CCU / NICU / PICU escalation WhatsApp message
+ * (sent to ALL 3 groups: Elite Buzz + Doctor Call + Deputy).
+ */
+export function formatVipRoomToIcuMessage(params: {
+  patientName: string;
+  mrn?: string | null;
+  fromRoom: string;
+  toRoom: string;
+  icuUnit?: IcuEscalationUnit | null;
+  physician?: string | null;
+  contractor?: string | null;
+  cairoTime?: string;
+}): string {
+  const name = String(params.patientName || '').trim() || 'Unknown';
+  const mrn = normalizeMrnForAlert(params.mrn);
+  const fromRoom = String(params.fromRoom || '').trim() || '—';
+  const toRoom = String(params.toRoom || '').trim() || '—';
+  const unit = params.icuUnit || classifyIcuEscalationUnit(toRoom) || 'GICU';
+  const physician = normalizePhysicianForAlert(params.physician);
+  const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
+  const timeStr = params.cairoTime || formatCairoDischargeTime();
+
+  return [
+    '🚨👑 *VIP Patient Transferred to ICU*',
+    '━━━━━━━━━━━━━━━━━━━━',
+    `• *Name:* ${name}`,
+    `• *MRN:* ${mrn}`,
+    `• *From:* ${fromRoom}`,
+    `• *To:* ${toRoom} (${unit} 🚨)`,
+    `• *Physician:* ${physician}`,
+    `• *Contractor:* ${contractor}`,
+    `• *Status:* Escalated to ${unit} 🚨`,
     `• *Time:* ${timeStr}`,
     '━━━━━━━━━━━━━━━━━━━━',
     '_Elite Hospital Occupancy Manager_',
@@ -1002,6 +1189,8 @@ export async function notifyOrToRoomTransfers(
   const isDryRun = params.dryRun ?? isOrTransferWhatsappDryRun();
   const targetGroups = params.targetGroups ?? getOrTransferTargetGroups();
   const vipTargetGroups = params.vipTargetGroups ?? getVipOrTransferTargetGroups();
+  const roomToIcuTargetGroups = params.roomToIcuTargetGroups ?? getRoomToIcuTargetGroups();
+  const vipRoomToIcuTargetGroups = params.vipRoomToIcuTargetGroups ?? getVipRoomToIcuTargetGroups();
 
   let sentCount = 0;
   let suppressedCount = 0;
@@ -1027,8 +1216,103 @@ export async function notifyOrToRoomTransfers(
     const toRoom = String(t.toRoom || '').trim();
     if (!name || !toRoom) continue;
 
-    const direction: OrTransferDirection = t.direction === 'room_to_or' ? 'room_to_or' : 'or_to_room';
+    const direction: OrTransferDirection =
+      t.direction === 'room_to_or'
+        ? 'room_to_or'
+        : t.direction === 'room_to_icu'
+          ? 'room_to_icu'
+          : 'or_to_room';
     const isVip = Boolean(params.isVipFn && params.isVipFn(name));
+
+    if (direction === 'room_to_icu') {
+      const fromRoom = String(t.fromRoom || '').trim();
+      const icuUnit = classifyIcuEscalationUnit(toRoom);
+      if (!icuUnit) continue;
+      if (!isEligibleRoomToIcuSource(fromRoom, icuUnit)) continue;
+
+      const keys = buildOrTransferDedupKeys({ ...t, direction: 'room_to_icu' });
+      if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;
+
+      if (!enabled || paused) {
+        const reason = paused ? 'UI pause toggle' : 'OR_TRANSFER_WHATSAPP_ENABLED';
+        console.log(`[Room->ICU WhatsApp] Paused/disabled (${reason}); suppressing alert for ${name} (${fromRoom} -> ${toRoom})`);
+        addKeys(keys);
+        suppressedCount++;
+        processedTransfers.push({ ...t, roomType: 'ICU', status: 'paused' });
+        continue;
+      }
+
+      const message = isVip
+        ? formatVipRoomToIcuMessage({
+            patientName: name,
+            mrn: t.mrn,
+            fromRoom,
+            toRoom,
+            icuUnit,
+            physician: t.physician,
+            contractor: t.contractor,
+            cairoTime: params.cairoTime,
+          })
+        : formatRoomToIcuMessage({
+            patientName: name,
+            mrn: t.mrn,
+            fromRoom,
+            toRoom,
+            icuUnit,
+            physician: t.physician,
+            contractor: t.contractor,
+            cairoTime: params.cairoTime,
+          });
+
+      const recipients = isVip ? vipRoomToIcuTargetGroups : roomToIcuTargetGroups;
+
+      if (isDryRun) {
+        console.log(`[Room->ICU WhatsApp][DRY-RUN] Would send:\n${message}`);
+        addKeys(keys);
+        sentCount++;
+        processedTransfers.push({ ...t, roomType: 'ICU', status: 'dry_run' });
+        continue;
+      }
+
+      if (recipients.length === 0) {
+        console.warn(`[Room->ICU WhatsApp] No target group IDs configured; skipping send for ${name}.`);
+        continue;
+      }
+
+      let claimed = false;
+      if (params.claimKeyFn) {
+        try {
+          claimed = await params.claimKeyFn(keys);
+        } catch (claimErr: any) {
+          console.warn(`[Room->ICU WhatsApp] Claim check warning for ${name}:`, claimErr?.message || claimErr);
+          continue;
+        }
+        if (!claimed) {
+          addKeys(keys);
+          continue;
+        }
+      }
+
+      try {
+        const ok = await dispatchMessage(message, recipients);
+        if (!ok) {
+          if (claimed && params.releaseKeyFn) {
+            try { await params.releaseKeyFn(keys); } catch (_) {}
+          }
+          continue;
+        }
+        addKeys(keys);
+        sentCount++;
+        processedTransfers.push({ ...t, roomType: 'ICU', status: 'sent' });
+        await sleep(300);
+      } catch (err: any) {
+        console.error(`[Room->ICU WhatsApp] Non-fatal error sending alert for ${name}:`, err?.message || err);
+        if (claimed && params.releaseKeyFn) {
+          try { await params.releaseKeyFn(keys); } catch (_) {}
+        }
+      }
+      continue;
+    }
 
     if (direction === 'room_to_or') {
       // Room -> OR alerts are VIP-only (sent to Deputy + Elite Buzz Group)
