@@ -4,6 +4,7 @@ import {
   buildOrTransferDedupKeys,
   buildOrTransferEtagPart,
   classifyOrDestinationRoom,
+  classifyProcedureUnit,
   detectOrToRoomTransfersFromRows,
   detectRoomToOrTransfersFromRows,
   formatOrTransferMessage,
@@ -11,6 +12,9 @@ import {
   formatVipToOrMessage,
   getOrTransferTargetGroups,
   getVipOrTransferTargetGroups,
+  isCathLabBed,
+  isEndoscopyBed,
+  isOrOrRecoveryBed,
   isOrTransferWhatsappDryRun,
   isOrTransferWhatsappEnabled,
   mergeOrToRoomTransferLogs,
@@ -671,5 +675,180 @@ describe('OR to Room Transfer Notifier', () => {
     const after11m = pruneRollingDedupMap(mapAtT0, undefined, t0 + OR_TRANSFER_BURST_DEDUP_TTL_MS + 60_000, ROLLING_OR_TRANSFER_DEDUP_TTL_MS);
     expect(Object.keys(after11m).some((k) => k.startsWith('burst:'))).toBe(false);
     expect(Object.keys(after11m)).toContain('mrn:276481->room:icu 5');
+  });
+
+  describe('Cath Lab to Room & Endoscopy to Room transfers', () => {
+    it('classifies Cath Lab and Endoscopy beds separately from OR', () => {
+      expect(isCathLabBed('Cath Lab Operation Theatre')).toBe(true);
+      expect(isCathLabBed('Cath Lab Operation Theatre 2')).toBe(true);
+      expect(isEndoscopyBed('Endoscopy Operation Theatre')).toBe(true);
+      expect(isOrOrRecoveryBed('Cath Lab Operation Theatre')).toBe(false);
+      expect(isOrOrRecoveryBed('Endoscopy Operation Theatre')).toBe(false);
+      expect(classifyProcedureUnit('Cath Lab Operation Theatre')).toBe('CATH_LAB');
+      expect(classifyProcedureUnit('Endoscopy Operation Theatre')).toBe('ENDOSCOPY');
+      expect(classifyProcedureUnit('OR-2')).toBe('OR');
+      expect(classifyProcedureUnit('414')).toBeNull();
+    });
+
+    it('formats Cath Lab and Endoscopy standard & VIP return messages accurately', () => {
+      const cathStd = formatOrTransferMessage({
+        patientName: 'محمد أحمد علي حسن',
+        mrn: '281096',
+        fromRoom: 'Cath Lab Operation Theatre',
+        toRoom: 'CCU Bed 2',
+        physician: 'Sherif Zidan',
+        contractor: 'Allianz',
+        cairoTime: '2026-12-28 14:30',
+      });
+      expect(cathStd).toContain('🫀 *Cath Lab to Room Transfer Notification*');
+      expect(cathStd).toContain('• *From:* Cath Lab Operation Theatre');
+      expect(cathStd).toContain('• *To:* CCU Bed 2 (ICU 🚨)');
+
+      const endoStd = formatOrTransferMessage({
+        patientName: 'فاطمة محمود إبراهيم',
+        mrn: '281104',
+        fromRoom: 'Endoscopy Operation Theatre',
+        toRoom: '414',
+        physician: 'Khaled Mansour',
+        contractor: '',
+        cairoTime: '2026-12-28 14:30',
+      });
+      expect(endoStd).toContain('🩺 *Endoscopy to Room Transfer Notification*');
+      expect(endoStd).toContain('• *From:* Endoscopy Operation Theatre');
+      expect(endoStd).toContain('• *To:* 414 (Ordinary Room 🛏️)');
+
+      const cathVip = formatVipOrToRoomMessage({
+        patientName: 'محمد أحمد علي حسن',
+        mrn: '281096',
+        fromRoom: 'Cath Lab Operation Theatre',
+        toRoom: 'CCU Bed 2',
+        physician: 'Sherif Zidan',
+        contractor: 'Allianz',
+        cairoTime: '2026-12-28 14:30',
+      });
+      expect(cathVip).toContain('👑 *VIP Patient Returned from Cath Lab*');
+      expect(cathVip).toContain('• *Status:* Transferred to ICU 🚨');
+
+      const endoVip = formatVipOrToRoomMessage({
+        patientName: 'فاطمة محمود إبراهيم',
+        mrn: '281104',
+        fromRoom: 'Endoscopy Operation Theatre',
+        toRoom: '414',
+        physician: 'Khaled Mansour',
+        contractor: '',
+        cairoTime: '2026-12-28 14:30',
+      });
+      expect(endoVip).toContain('👑 *VIP Patient Returned from Endoscopy*');
+      expect(endoVip).toContain('• *Status:* Transferred to Room ✅');
+    });
+
+    it('detects Cath Lab -> Recovery -> CCU preserving Cath Lab unit and uses unit-scoped dedup keys', () => {
+      const t0 = 1_798_450_000_000;
+      const step1 = detectOrToRoomTransfersFromRows(
+        [{ bed: 'Cath Lab Operation Theatre', name: 'أحمد حسن', mrn: '281096', physician: 'Dr. Sherif', contractor: 'Allianz' }],
+        {},
+        t0,
+        ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+        [],
+        { minMissingPolls: 2 },
+      );
+      expect(step1.transfers).toHaveLength(0);
+
+      // Moves to Recovery -> still tracked, original Cath Lab room & unit preserved
+      const step2 = detectOrToRoomTransfersFromRows(
+        [{ bed: 'Recovery 1', name: 'أحمد حسن', mrn: '281096', physician: 'Dr. Sherif', contractor: 'Allianz' }],
+        step1.updatedSightings,
+        t0 + 180_000,
+        ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+        [],
+        { minMissingPolls: 2 },
+      );
+      expect(step2.transfers).toHaveLength(0);
+      expect(step2.updatedSightings['mrn:281096']?.orRoom).toBe('CATH LAB OPERATION THEATRE');
+      expect(step2.updatedSightings['mrn:281096']?.procedureUnit).toBe('CATH_LAB');
+
+      // Appears in CCU Bed 2: poll 1 waits for minMissingPolls=2, poll 2 emits transfer
+      const step3 = detectOrToRoomTransfersFromRows(
+        [{ bed: 'CCU Bed 2', name: 'أحمد حسن', mrn: '281096', physician: 'Dr. Sherif', contractor: 'Allianz' }],
+        step2.updatedSightings,
+        t0 + 360_000,
+        ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+        [],
+        { minMissingPolls: 2 },
+      );
+      expect(step3.transfers).toHaveLength(0);
+
+      const step4 = detectOrToRoomTransfersFromRows(
+        [{ bed: 'CCU Bed 2', name: 'أحمد حسن', mrn: '281096', physician: 'Dr. Sherif', contractor: 'Allianz' }],
+        step3.updatedSightings,
+        t0 + 540_000,
+        ROLLING_OR_TRANSFER_DEDUP_TTL_MS,
+        [],
+        { minMissingPolls: 2 },
+      );
+      expect(step4.transfers).toHaveLength(1);
+      expect(step4.transfers[0]).toMatchObject({
+        fromRoom: 'CATH LAB OPERATION THEATRE',
+        toRoom: 'CCU 2',
+        roomType: 'ICU',
+        procedureUnit: 'CATH_LAB',
+      });
+
+      const cathKeys = buildOrTransferDedupKeys({
+        mrn: '281096',
+        name: 'أحمد حسن',
+        fromRoom: 'Cath Lab Operation Theatre',
+        toRoom: 'CCU Bed 2',
+        procedureUnit: 'CATH_LAB',
+      });
+      const orKeys = buildOrTransferDedupKeys({
+        mrn: '281096',
+        name: 'أحمد حسن',
+        fromRoom: 'OR-1',
+        toRoom: 'CCU Bed 2',
+      });
+      expect(cathKeys[0]).toBe('cath_lab:mrn:281096->room:ccu 2');
+      expect(cathKeys.some((k) => orKeys.includes(k))).toBe(false);
+    });
+
+    it('sends standard Doctor Call + VIP return (Deputy + Elite Buzz) for VIP Endoscopy return and never sends VIP Moved to Endoscopy', async () => {
+      const sendFn = vi.fn().mockResolvedValue(undefined);
+      const res = await notifyOrToRoomTransfers({
+        transfers: [
+          {
+            name: 'فاطمة محمود إبراهيم',
+            mrn: '281104',
+            fromRoom: '414',
+            toRoom: 'Endoscopy Operation Theatre',
+            direction: 'room_to_or',
+          },
+          {
+            name: 'فاطمة محمود إبراهيم',
+            mrn: '281104',
+            fromRoom: 'Endoscopy Operation Theatre',
+            toRoom: '414',
+            procedureUnit: 'ENDOSCOPY',
+            physician: 'Khaled Mansour',
+            contractor: 'Cash',
+          },
+        ],
+        notifiedKeys: [],
+        enabled: true,
+        paused: false,
+        targetGroups: ['doctor_call@g.us'],
+        vipTargetGroups: ['deputy@g.us', 'elite_buzz@g.us'],
+        isVipFn: () => true,
+        cairoTime: '2026-12-28 14:30',
+        sendFn,
+      });
+
+      // Only the return should send (1 Doctor Call + 1 VIP Deputy/Elite Buzz = 2 calls; room_to_or ignored for Endoscopy)
+      expect(res.sentCount).toBe(1);
+      expect(sendFn).toHaveBeenCalledTimes(2);
+      expect(sendFn.mock.calls[0][1]).toEqual(['doctor_call@g.us']);
+      expect(sendFn.mock.calls[0][0]).toContain('🩺 *Endoscopy to Room Transfer Notification*');
+      expect(sendFn.mock.calls[1][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
+      expect(sendFn.mock.calls[1][0]).toContain('👑 *VIP Patient Returned from Endoscopy*');
+    });
   });
 });

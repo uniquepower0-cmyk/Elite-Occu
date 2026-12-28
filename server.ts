@@ -54,6 +54,9 @@ import {
 } from './server/services/hmisPhysicianPortalService.js';
 import {
   buildInvoiceActionConfirmView,
+  buildInvoiceBatchConfirmView,
+  INVOICE_BATCH_ACTIONS,
+  type InvoiceBatchAction,
   buildInvoiceHubView,
   buildInvoiceListView,
   buildInvoiceModePickerView,
@@ -23002,7 +23005,7 @@ const telegramBotHandlers: TelegramBotHandlers = {
           ...session,
           step: 'pi_list',
           statusMessageId: msgId ?? session.statusMessageId,
-          portalData: { ...pi, search: '', listMode: mode },
+          portalData: { ...pi, search: '', listMode: mode, piSelectedIndices: [], piPage: 0 },
         });
         await store.enqueueJob({
           action: mode === 'open' ? 'pi_open' : 'pi_pending',
@@ -23017,7 +23020,12 @@ const telegramBotHandlers: TelegramBotHandlers = {
         };
       }
       if (op === 'pi_r') {
-        await store.saveSession({ ...session, step: 'pi_list', statusMessageId: msgId ?? session.statusMessageId, portalData: { ...pi, search: '' } });
+        await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          statusMessageId: msgId ?? session.statusMessageId,
+          portalData: { ...pi, search: '', piSelectedIndices: [], piPage: 0 },
+        });
         await store.enqueueJob({
           action: 'pi_pending',
           sessionId: sid,
@@ -23037,13 +23045,149 @@ const telegramBotHandlers: TelegramBotHandlers = {
       }
       if (op === 'pi_b') {
         const next = await store.saveSession({ ...session, step: 'pi_list' });
-        const view = buildInvoiceListView(next, 0);
+        const view = buildInvoiceListView(next);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Invoices', editMessageId: msgId };
       }
       if (op === 'pi_pg') {
         const pg = Number(arg) || 0;
-        const view = buildInvoiceListView(session, pg);
+        const next = await store.saveSession({ ...session, portalData: { ...pi, piPage: pg } });
+        const view = buildInvoiceListView(next, pg);
         return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: `Page ${pg + 1}`, editMessageId: msgId };
+      }
+      if (op === 'pi_mm') {
+        const nextMulti = !pi.piMultiMode;
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          portalData: { ...pi, piMultiMode: nextMulti, piSelectedIndices: nextMulti ? (pi.piSelectedIndices || []) : [] },
+        });
+        const view = buildInvoiceListView(next);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: nextMulti ? 'Multi-Select ON' : 'Single Mode',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_tg') {
+        const idx = Number(arg);
+        const invoices = Array.isArray(pi.invoices) ? pi.invoices : [];
+        if (!Number.isInteger(idx) || idx < 0 || idx >= invoices.length) {
+          return { callbackToast: 'Invalid invoice' };
+        }
+        const cur = new Set<number>(Array.isArray(pi.piSelectedIndices) ? pi.piSelectedIndices : []);
+        if (cur.has(idx)) cur.delete(idx);
+        else cur.add(idx);
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          portalData: { ...pi, piMultiMode: true, piSelectedIndices: Array.from(cur).sort((a, b) => a - b) },
+        });
+        const view = buildInvoiceListView(next);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: cur.has(idx) ? `Selected (${cur.size})` : `Unselected (${cur.size})`,
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_sp') {
+        const pg = Number(arg) || 0;
+        const invoices = Array.isArray(pi.invoices) ? pi.invoices : [];
+        const start = pg * 12;
+        const end = Math.min(invoices.length, start + 12);
+        const cur = new Set<number>(Array.isArray(pi.piSelectedIndices) ? pi.piSelectedIndices : []);
+        for (let i = start; i < end; i++) cur.add(i);
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          portalData: { ...pi, piMultiMode: true, piPage: pg, piSelectedIndices: Array.from(cur).sort((a, b) => a - b) },
+        });
+        const view = buildInvoiceListView(next, pg);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: `Selected ${cur.size} invoices`,
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_sa') {
+        const invoices = Array.isArray(pi.invoices) ? pi.invoices : [];
+        const allIndices = invoices.map((_: unknown, i: number) => i);
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          portalData: { ...pi, piMultiMode: true, piSelectedIndices: allIndices },
+        });
+        const view = buildInvoiceListView(next);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: `Selected all ${allIndices.length} invoices`,
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_cl') {
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_list',
+          portalData: { ...pi, piMultiMode: true, piSelectedIndices: [] },
+        });
+        const view = buildInvoiceListView(next);
+        return {
+          replyText: view.text,
+          replyMarkup: view.replyMarkup,
+          callbackToast: 'Selection cleared',
+          editMessageId: msgId,
+        };
+      }
+      if (op === 'pi_ba') {
+        const act = arg as InvoiceBatchAction;
+        const indices = Array.isArray(pi.piSelectedIndices) ? pi.piSelectedIndices : [];
+        if (!indices.length || !INVOICE_BATCH_ACTIONS.includes(act)) {
+          return { callbackToast: 'Select at least 1 invoice' };
+        }
+        const next = await store.saveSession({
+          ...session,
+          step: 'pi_confirm',
+          portalData: { ...pi, pendingBatchAction: act },
+        });
+        const view = buildInvoiceBatchConfirmView(next);
+        return { replyText: view.text, replyMarkup: view.replyMarkup, callbackToast: 'Confirm batch', editMessageId: msgId };
+      }
+      if (op === 'pi_bgo') {
+        const act = arg as InvoiceBatchAction;
+        const invoices = Array.isArray(pi.invoices) ? pi.invoices : [];
+        const indices: number[] = Array.isArray(pi.piSelectedIndices)
+          ? pi.piSelectedIndices.filter((n: unknown) => typeof n === 'number' && n >= 0 && n < invoices.length)
+          : [];
+        const selectedInvoices = indices.map((i) => invoices[i]).filter(Boolean);
+        if (!selectedInvoices.length || !INVOICE_BATCH_ACTIONS.includes(act)) {
+          return { replyText: 'No invoices selected for batch action.', callbackToast: 'Invalid' };
+        }
+        await store.saveSession({
+          ...session,
+          step: 'fetching',
+          statusMessageId: msgId ?? session.statusMessageId,
+          portalData: { ...pi, piSelectedIndices: [] },
+        });
+        await store.enqueueJob({
+          action: 'pi_action_batch_exec',
+          sessionId: sid,
+          chatId: String(chatId),
+          payload: {
+            invoices: selectedInvoices,
+            action: act,
+            listMode: String(pi.listMode || 'open'),
+            requestedByChatId: String(chatId),
+            statusMessageId: msgId ?? session.statusMessageId ?? null,
+          },
+        });
+        return {
+          replyText: `⏳ Running ${INVOICE_ACTION_LABELS[act]} on ${selectedInvoices.length} invoice${selectedInvoices.length === 1 ? '' : 's'}...`,
+          callbackToast: `Running on ${selectedInvoices.length}...`,
+          editMessageId: msgId,
+        };
       }
       if (op === 'pi_i') {
         const idx = Number(arg);
@@ -24681,6 +24825,8 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
           invoices,
           search: body.search || '',
           listMode: body.listMode || (body.search ? 'search' : session?.portalData?.listMode || 'pending'),
+          piSelectedIndices: [],
+          piPage: 0,
         },
       };
       await store.saveSession(next);
@@ -24712,6 +24858,47 @@ app.post('/api/internal/hmis-crawler-callback', async (req: any, res) => {
       }
       await telegramBotService.sendMessage(chatId, view.text, undefined, view.replyMarkup);
       return res.json({ success: true, event });
+    }
+
+    if (event === 'pi_batch_result') {
+      const dryRun = Boolean(body.dryRun);
+      const okCount = Number(body.okCount || 0);
+      const failCount = Number(body.failCount || 0);
+      const total = Number(body.total || okCount + failCount);
+      const elapsedS = (Number(body.elapsedMs || 0) / 1000).toFixed(1);
+      const actLabel = String(body.actionLabel || 'Batch Invoice Action');
+      const listMode = String(body.listMode || session?.portalData?.listMode || 'open');
+      const results: Array<Record<string, any>> = Array.isArray(body.results) ? body.results : [];
+      const ordered = [...results.filter((r) => !r.ok), ...results.filter((r) => r.ok)];
+      const icon = dryRun ? '🧪' : failCount === 0 ? '✅' : '⚠️';
+      const lines = [`${icon} Batch ${actLabel} (${okCount}/${total} succeeded · ${elapsedS}s)`];
+      ordered.slice(0, 20).forEach((r) => {
+        const st = r.ok ? '✅' : '❌';
+        const loc = r.bed || (r.invoiceNo ? `#${r.invoiceNo}` : 'Out');
+        lines.push(`${st} ${loc} — ${r.patientName || r.mrn || 'Patient'}: ${String(r.message || '').slice(0, 100)}`);
+      });
+      if (ordered.length > 20) {
+        lines.push(`(+${ordered.length - 20} more)`);
+      }
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '🔄 Refresh List', callback_data: `cc:pi_mode:${sessionId}:${listMode === 'pending' ? 'pending' : 'open'}` },
+            { text: '❌ Close', callback_data: `cc:pi_x:${sessionId}` },
+          ],
+        ],
+      };
+      const targetMsgId = Number(body.statusMessageId ?? session?.statusMessageId);
+      if (Number.isFinite(targetMsgId) && targetMsgId > 0) {
+        try {
+          await telegramBotService.editMessageText(chatId, targetMsgId, lines.join('\n').slice(0, 3900), replyMarkup);
+          return res.json({ success: true, event, okCount, failCount });
+        } catch {
+          // Fall through
+        }
+      }
+      await telegramBotService.sendMessage(chatId, lines.join('\n').slice(0, 3900), undefined, replyMarkup);
+      return res.json({ success: true, event, okCount, failCount });
     }
 
     if (event === 'pi_action_result') {

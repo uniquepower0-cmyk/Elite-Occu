@@ -187,6 +187,7 @@ export interface HmisCrawlerJob {
     | 'pi_detail'
     | 'pi_section'
     | 'pi_action_exec'
+    | 'pi_action_batch_exec'
     | 'pi_note_exec';
   sessionId: string;
   chatId: string;

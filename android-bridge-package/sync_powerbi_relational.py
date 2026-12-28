@@ -1175,14 +1175,50 @@ def get_or_transfer_events_urls() -> list[str]:
     return [f"{base}/api/whatsapp/or-transfer-events" for base in get_app_base_urls()]
 
 
-def is_or_or_recovery_bed(bed_str: str) -> bool:
-    """Returns True if a bed belongs to Operating Room or Recovery/PACU."""
+def is_cath_lab_bed(bed_str: str) -> bool:
+    """Returns True if a bed belongs to Cath Lab."""
     if not bed_str:
+        return False
+    b_low = str(bed_str).strip().lower()
+    return any(kw in b_low for kw in ("cath lab", "cathlab", "قسطرة", "قسطره"))
+
+
+def is_endoscopy_bed(bed_str: str) -> bool:
+    """Returns True if a bed belongs to Endoscopy."""
+    if not bed_str:
+        return False
+    b_low = str(bed_str).strip().lower()
+    return any(kw in b_low for kw in ("endoscopy", "منظار", "مناظير"))
+
+
+def is_or_or_recovery_bed(bed_str: str) -> bool:
+    """Returns True if a bed belongs to Operating Room or Recovery/PACU (excluding Cath Lab & Endoscopy)."""
+    if not bed_str:
+        return False
+    if is_cath_lab_bed(bed_str) or is_endoscopy_bed(bed_str):
         return False
     if is_operating_room_bed(bed_str):
         return True
     b_low = str(bed_str).strip().lower()
     return any(kw in b_low for kw in ("operation room", "recovery", "pacu", "إفاقة", "افاقة", "افاقه", "إفاقه"))
+
+
+def classify_procedure_unit(bed_str: str) -> str:
+    """Classifies a procedure bed as 'CATH_LAB', 'ENDOSCOPY', 'OR', or ''."""
+    if not bed_str:
+        return ""
+    if is_cath_lab_bed(bed_str):
+        return "CATH_LAB"
+    if is_endoscopy_bed(bed_str):
+        return "ENDOSCOPY"
+    if is_or_or_recovery_bed(bed_str):
+        return "OR"
+    return ""
+
+
+def is_tracked_procedure_unit_bed(bed_str: str) -> bool:
+    """Returns True for OR, Recovery/PACU, Cath Lab, or Endoscopy beds."""
+    return bool(classify_procedure_unit(bed_str))
 
 
 def classify_or_destination_room(room_str: str) -> str:
@@ -1239,11 +1275,11 @@ def detect_or_to_room_transfers(
     current_or_names: list[str] = []
     current_inpatient_by_key: dict[str, Any] = {}
 
-    # First pass: collect current inpatient beds so we know when an OR sighting is simultaneous
+    # First pass: collect current inpatient beds so we know when a procedure sighting is simultaneous
     for rec in records or []:
         bed = clean_room_str(getattr(rec, "bed", "") or "")
         name = str(getattr(rec, "name", "") or "").strip()
-        if not bed or not name or is_or_or_recovery_bed(bed) or is_companion_bed(bed):
+        if not bed or not name or is_tracked_procedure_unit_bed(bed) or is_companion_bed(bed):
             continue
         clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
         if clean_m.startswith("UNKNOWN-"):
@@ -1266,16 +1302,25 @@ def detect_or_to_room_transfers(
         if not p_key or p_key == "name:":
             continue
 
-        if is_or_or_recovery_bed(bed):
+        if is_tracked_procedure_unit_bed(bed):
             current_or_keys.add(p_key)
             current_or_names.append(name)
             existing_entry = sightings.get(p_key)
-            # Preserve the original OR room name if patient progressed OR -> Recovery
-            preserved_or_room = (
-                str(existing_entry.get("orRoom") or "").strip()
-                if isinstance(existing_entry, dict) and is_operating_room_bed(str(existing_entry.get("orRoom") or ""))
-                else bed
+            existing_room = str(existing_entry.get("orRoom") or "").strip() if isinstance(existing_entry, dict) else ""
+            existing_unit = (
+                str(existing_entry.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(existing_room)
+                if isinstance(existing_entry, dict)
+                else ""
             )
+            curr_unit = classify_procedure_unit(bed) or "OR"
+            is_recovery_now = curr_unit == "OR" and not is_operating_room_bed(bed)
+            preserve_primary = (
+                isinstance(existing_entry, dict)
+                and (existing_unit in ("CATH_LAB", "ENDOSCOPY") or is_operating_room_bed(existing_room))
+                and (is_recovery_now or curr_unit == existing_unit)
+            )
+            preserved_or_room = existing_room if preserve_primary else bed
+            resolved_unit = existing_unit if (preserve_primary and existing_unit) else curr_unit
             prev_orig_room = ""
             if isinstance(existing_entry, dict) and str(existing_entry.get("fromInpatientRoom") or "").strip():
                 prev_orig_room = str(existing_entry.get("fromInpatientRoom") or "").strip()
@@ -1293,6 +1338,7 @@ def detect_or_to_room_transfers(
                 "name": name,
                 "mrn": clean_m or str(getattr(rec, "mrn", "") or ""),
                 "orRoom": preserved_or_room or bed,
+                "procedureUnit": resolved_unit,
                 "seenAt": cur_ms,
                 "firstSeenAt": prev_first_seen,
                 "confirmCount": prev_confirm + 1,
@@ -1357,16 +1403,21 @@ def detect_or_to_room_transfers(
                 keys_to_remove.append(s_key)
                 continue
 
-            transfers.append({
+            from_proc_room = str(s_info.get("orRoom") or "").strip()
+            proc_unit = str(s_info.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(from_proc_room) or "OR"
+            transfer_item: dict[str, Any] = {
                 "name": str(getattr(matched_rec, "name", "") or s_name).strip(),
                 "mrn": str(getattr(matched_rec, "clean_mrn", "") or getattr(matched_rec, "mrn", "") or s_mrn).strip(),
-                "fromRoom": str(s_info.get("orRoom") or "OR").strip(),
+                "fromRoom": from_proc_room or ("Cath Lab" if proc_unit == "CATH_LAB" else "Endoscopy" if proc_unit == "ENDOSCOPY" else "OR"),
                 "toRoom": dest_room,
                 "roomType": classify_or_destination_room(dest_room),
                 "direction": "or_to_room",
                 "physician": str(getattr(matched_rec, "physician", "") or s_info.get("physician") or "").strip(),
                 "contractor": str(getattr(matched_rec, "contractor", "") or s_info.get("contractor") or "").strip(),
-            })
+            }
+            if proc_unit in ("CATH_LAB", "ENDOSCOPY"):
+                transfer_item["procedureUnit"] = proc_unit
+            transfers.append(transfer_item)
             keys_to_remove.append(s_key)
 
     for k in keys_to_remove:
@@ -1390,7 +1441,9 @@ def _build_local_or_transfer_dedup_key(t: dict[str, Any]) -> str:
         return ""
     if direction == "room_to_or":
         return f"to_or:{ident}->or:{to_room}"
-    return f"{ident}->room:{to_room}"
+    proc_unit = str(t.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(str(t.get("fromRoom") or ""))
+    unit_prefix = "cath_lab:" if proc_unit == "CATH_LAB" else ("endoscopy:" if proc_unit == "ENDOSCOPY" else "")
+    return f"{unit_prefix}{ident}->room:{to_room}"
 
 
 def detect_room_to_or_transfers(
@@ -1933,6 +1986,11 @@ def dispatch_or_transfer_events_to_vercel(
                 "toRoom": str(t.get("toRoom") or ""),
                 "roomType": str(t.get("roomType") or classify_or_destination_room(str(t.get("toRoom") or ""))),
                 "direction": str(t.get("direction") or "or_to_room"),
+                **(
+                    {"procedureUnit": str(t.get("procedureUnit")).strip().upper()}
+                    if str(t.get("procedureUnit") or "").strip().upper() in ("CATH_LAB", "ENDOSCOPY")
+                    else {}
+                ),
                 "physician": str(t.get("physician") or ""),
                 "contractor": str(t.get("contractor") or ""),
             }
@@ -13646,6 +13704,79 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
         return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "elapsedMs": elapsed_ms, "message": str(exc)[:220]}
 
 
+def hmis_pi_execute_action_batch(
+    invoices: list[dict[str, Any]],
+    action: str,
+    requested_by: str = "",
+) -> dict[str, Any]:
+    """Executes a Patient Invoice write action (full_recalc, partial_recalc, close) across multiple invoices."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    t0 = time.time()
+    act = str(action or "").strip().lower()
+    action_labels = {
+        "full_recalc": "🔄 Full Recalculate",
+        "partial_recalc": "⚡ Partial Recalculate",
+        "close": "🔒 Close Invoice",
+        "approve": "✅ Approve Invoice",
+        "reopen": "🔓 Reopen Invoice",
+        "accountant": "🧾 Accountant Apply Action",
+    }
+    label = action_labels.get(act, act or "Invoice Action")
+    valid_invs = [inv for inv in (invoices or []) if isinstance(inv, dict)]
+    if not valid_invs:
+        return {
+            "okCount": 0,
+            "failCount": 0,
+            "total": 0,
+            "elapsedMs": 0,
+            "dryRun": False,
+            "actionLabel": label,
+            "results": [],
+        }
+
+    def _run_one(inv: dict[str, Any]) -> dict[str, Any]:
+        try:
+            res = hmis_pi_execute_action(inv, act, requested_by=requested_by)
+        except Exception as exc:
+            res = {
+                "ok": False,
+                "dryRun": False,
+                "actionLabel": label,
+                "patientName": str(inv.get("patientName") or "Patient"),
+                "mrn": str(inv.get("mrn") or "N/A"),
+                "invoiceNo": str(inv.get("invoiceNo") or ""),
+                "message": str(exc)[:180],
+            }
+        res["bed"] = str(inv.get("bed") or "").strip()
+        return res
+
+    max_workers = min(3, len(valid_invs))
+    if max_workers <= 1:
+        results = [_run_one(inv) for inv in valid_invs]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            results = list(pool.map(_run_one, valid_invs))
+
+    ok_count = sum(1 for r in results if r.get("ok"))
+    fail_count = len(results) - ok_count
+    dry_run = any(bool(r.get("dryRun")) for r in results)
+    elapsed_ms = int((time.time() - t0) * 1000)
+    log(
+        f"[HMIS Invoice Batch] action={act} | total={len(results)} | ok={ok_count} | fail={fail_count} | "
+        f"elapsed={elapsed_ms}ms | by={requested_by}"
+    )
+    return {
+        "okCount": ok_count,
+        "failCount": fail_count,
+        "total": len(results),
+        "elapsedMs": elapsed_ms,
+        "dryRun": dry_run,
+        "actionLabel": label,
+        "results": results,
+    }
+
+
 def hmis_pi_execute_note(inv: dict[str, Any], note_text: str, requested_by: str = "") -> dict[str, Any]:
     """Saves an Invoice Note via BillingModule/api/PatientInvoice/SaveNote."""
     iguid = str(inv.get("invoiceGuid") or "").strip()
@@ -14105,6 +14236,53 @@ def _hmis_process_job(job: dict[str, Any]) -> None:
                 "chatId": chat_id,
                 "statusMessageId": payload.get("statusMessageId"),
                 **result,
+            })
+            return
+
+        if action == "pi_action_batch_exec":
+            invoices_list = payload.get("invoices") if isinstance(payload.get("invoices"), list) else []
+            act = str(payload.get("action") or "").strip()
+            list_mode = str(payload.get("listMode") or "open").strip()
+            requested_by = str(payload.get("requestedByChatId") or chat_id)
+            batch_res = hmis_pi_execute_action_batch(invoices_list, act, requested_by=requested_by)
+            if _hmis_get_tg_token():
+                icon = "🧪" if batch_res.get("dryRun") else ("✅" if batch_res.get("failCount") == 0 else "⚠️")
+                elapsed_s = float(batch_res.get("elapsedMs") or 0) / 1000.0
+                lines = [
+                    f"{icon} Batch {batch_res.get('actionLabel')} ({batch_res.get('okCount')}/{batch_res.get('total')} succeeded · {elapsed_s:.1f}s)",
+                ]
+                all_res = batch_res.get("results") or []
+                ordered_res = [r for r in all_res if not r.get("ok")] + [r for r in all_res if r.get("ok")]
+                for r in ordered_res[:20]:
+                    st_ic = "✅" if r.get("ok") else "❌"
+                    loc = str(r.get("bed") or (f"#{r.get('invoiceNo')}" if r.get("invoiceNo") else "Out"))
+                    lines.append(f"{st_ic} {loc} — {r.get('patientName') or r.get('mrn')}: {str(r.get('message') or '')[:100]}")
+                if len(ordered_res) > 20:
+                    lines.append(f"(+{len(ordered_res) - 20} more)")
+                refresh_mode = "pending" if list_mode == "pending" else "open"
+                markup = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔄 Refresh List", "callback_data": f"cc:pi_mode:{session_id}:{refresh_mode}"},
+                            {"text": "❌ Close", "callback_data": f"cc:pi_x:{session_id}"},
+                        ]
+                    ]
+                }
+                ok_d, _ = _hmis_edit_or_send_telegram_text_direct(
+                    chat_id,
+                    "\n".join(lines)[:3900],
+                    payload.get("statusMessageId"),
+                    reply_markup=markup,
+                )
+                if ok_d:
+                    return
+            _hmis_post_callback({
+                "event": "pi_batch_result",
+                "sessionId": session_id,
+                "chatId": chat_id,
+                "listMode": list_mode,
+                "statusMessageId": payload.get("statusMessageId"),
+                **batch_res,
             })
             return
 

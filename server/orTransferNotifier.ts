@@ -23,6 +23,7 @@ export const DEFAULT_SAME_ROOM_OR_MIN_DWELL_MS = 10 * 60 * 1000; // 10 minutes
 
 export type OrTransferRoomType = 'ICU' | 'Ordinary Room';
 export type OrTransferDirection = 'or_to_room' | 'room_to_or';
+export type ProcedureUnit = 'OR' | 'CATH_LAB' | 'ENDOSCOPY';
 
 export interface OrTransferCandidate {
   name?: string | null;
@@ -31,6 +32,7 @@ export interface OrTransferCandidate {
   toRoom?: string | null;
   roomType?: string | null;
   direction?: OrTransferDirection | null;
+  procedureUnit?: ProcedureUnit | null;
   physician?: string | null;
   contractor?: string | null;
 }
@@ -55,6 +57,7 @@ export interface OrSightingEntry {
   name: string;
   mrn: string;
   orRoom: string;
+  procedureUnit?: ProcedureUnit;
   seenAt: number;
   firstSeenAt?: number;
   confirmCount?: number;
@@ -92,11 +95,39 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Returns true if a bed belongs to Operating Room or Recovery / PACU.
+ * Returns true if a bed belongs to Cath Lab.
+ */
+export function isCathLabBed(bed?: string | null): boolean {
+  const low = String(bed || '').trim().toLowerCase();
+  if (!low) return false;
+  return (
+    low.includes('cath lab') ||
+    low.includes('cathlab') ||
+    low.includes('قسطرة') ||
+    low.includes('قسطره')
+  );
+}
+
+/**
+ * Returns true if a bed belongs to Endoscopy.
+ */
+export function isEndoscopyBed(bed?: string | null): boolean {
+  const low = String(bed || '').trim().toLowerCase();
+  if (!low) return false;
+  return (
+    low.includes('endoscopy') ||
+    low.includes('منظار') ||
+    low.includes('مناظير')
+  );
+}
+
+/**
+ * Returns true if a bed belongs to Operating Room or Recovery / PACU (excluding Cath Lab & Endoscopy).
  */
 export function isOrOrRecoveryBed(bed?: string | null): boolean {
   const raw = String(bed || '').trim();
   if (!raw) return false;
+  if (isCathLabBed(raw) || isEndoscopyBed(raw)) return false;
   if (isOperatingRoom(raw)) return true;
   const low = raw.toLowerCase();
   return (
@@ -108,6 +139,34 @@ export function isOrOrRecoveryBed(bed?: string | null): boolean {
     low.includes('افاقه') ||
     low.includes('إفاقه')
   );
+}
+
+/**
+ * Classifies a procedure bed as 'CATH_LAB', 'ENDOSCOPY', 'OR', or null.
+ * Checks Cath Lab & Endoscopy before OR so "Cath Lab Operation Theatre" and
+ * "Endoscopy Operation Theatre" are never misclassified as OR.
+ */
+export function classifyProcedureUnit(bed?: string | null): ProcedureUnit | null {
+  if (!bed) return null;
+  if (isCathLabBed(bed)) return 'CATH_LAB';
+  if (isEndoscopyBed(bed)) return 'ENDOSCOPY';
+  if (isOrOrRecoveryBed(bed)) return 'OR';
+  return null;
+}
+
+export function isTrackedProcedureUnitBed(bed?: string | null): boolean {
+  return classifyProcedureUnit(bed) !== null;
+}
+
+export function resolveProcedureUnit(candidate: {
+  procedureUnit?: ProcedureUnit | string | null;
+  fromRoom?: string | null;
+}): ProcedureUnit {
+  const explicit = String(candidate.procedureUnit || '').trim().toUpperCase();
+  if (explicit === 'CATH_LAB' || explicit === 'ENDOSCOPY' || explicit === 'OR') {
+    return explicit;
+  }
+  return classifyProcedureUnit(candidate.fromRoom) || 'OR';
 }
 
 /**
@@ -173,14 +232,18 @@ function cleanMrnDigits(mrn?: string | null): string {
 export function buildOrTransferDedupKeys(candidate: {
   mrn?: string | null;
   name?: string | null;
+  fromRoom?: string | null;
   toRoom?: string | null;
   direction?: OrTransferDirection | null;
+  procedureUnit?: ProcedureUnit | null;
 }): string[] {
   const normRoom = normalizeRoomForKey(candidate.toRoom);
   if (!normRoom) return [];
 
   const isRoomToOr = candidate.direction === 'room_to_or';
-  const prefix = isRoomToOr ? 'to_or:' : '';
+  const unit = isRoomToOr ? 'OR' : resolveProcedureUnit(candidate);
+  const unitPrefix = unit === 'CATH_LAB' ? 'cath_lab:' : unit === 'ENDOSCOPY' ? 'endoscopy:' : '';
+  const prefix = isRoomToOr ? 'to_or:' : unitPrefix;
   const targetLabel = isRoomToOr ? 'or' : 'room';
 
   const keys: string[] = [];
@@ -188,12 +251,12 @@ export function buildOrTransferDedupKeys(candidate: {
   const mrnDigits = cleanMrnDigits(candidate.mrn);
   if (mrnDigits) {
     keys.push(`${prefix}mrn:${mrnDigits}->${targetLabel}:${normRoom}`);
-    keys.push(`burst:mrn:${mrnDigits}->${dirTag}`);
+    keys.push(`burst:${unitPrefix}mrn:${mrnDigits}->${dirTag}`);
   }
   const normName = normalizeNameForOrKey(candidate.name);
   if (normName) {
     keys.push(`${prefix}name:${normName}->${targetLabel}:${normRoom}`);
-    keys.push(`burst:name:${normName}->${dirTag}`);
+    keys.push(`burst:${unitPrefix}name:${normName}->${dirTag}`);
   }
   if (keys.length === 0) {
     const fallback = buildVipDischargeKey({ mrn: candidate.mrn, name: candidate.name });
@@ -208,8 +271,10 @@ export function buildOrTransferDedupKeys(candidate: {
 export function buildOrTransferDedupKey(candidate: {
   mrn?: string | null;
   name?: string | null;
+  fromRoom?: string | null;
   toRoom?: string | null;
   direction?: OrTransferDirection | null;
+  procedureUnit?: ProcedureUnit | null;
 }): string {
   return buildOrTransferDedupKeys(candidate)[0] || '';
 }
@@ -293,7 +358,7 @@ function normalizeMrnForAlert(mrn?: string | null): string {
 }
 
 /**
- * Formats the reformulated "OR to Room Transfer Notification" WhatsApp message.
+ * Formats the reformulated OR / Cath Lab / Endoscopy to Room Transfer Notification WhatsApp message.
  */
 export function formatOrTransferMessage(params: {
   patientName: string;
@@ -301,22 +366,31 @@ export function formatOrTransferMessage(params: {
   fromRoom?: string | null;
   toRoom: string;
   roomType?: OrTransferRoomType;
+  procedureUnit?: ProcedureUnit | null;
   physician?: string | null;
   contractor?: string | null;
   cairoTime?: string;
 }): string {
   const name = String(params.patientName || '').trim() || 'Unknown';
   const mrn = normalizeMrnForAlert(params.mrn);
-  const fromRoom = String(params.fromRoom || '').trim() || 'OR';
+  const unit = resolveProcedureUnit({ procedureUnit: params.procedureUnit, fromRoom: params.fromRoom });
+  const defaultFrom = unit === 'CATH_LAB' ? 'Cath Lab' : unit === 'ENDOSCOPY' ? 'Endoscopy' : 'OR';
+  const fromRoom = String(params.fromRoom || '').trim() || defaultFrom;
   const toRoom = String(params.toRoom || '').trim() || '—';
   const roomType = params.roomType || classifyOrDestinationRoom(toRoom);
   const typeBadge = roomType === 'ICU' ? 'ICU 🚨' : 'Ordinary Room 🛏️';
   const physician = normalizePhysicianForAlert(params.physician);
   const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
   const timeStr = params.cairoTime || formatCairoDischargeTime();
+  const header =
+    unit === 'CATH_LAB'
+      ? '🫀 *Cath Lab to Room Transfer Notification*'
+      : unit === 'ENDOSCOPY'
+        ? '🩺 *Endoscopy to Room Transfer Notification*'
+        : '🏥 *OR to Room Transfer Notification*';
 
   return [
-    '🏥 *OR to Room Transfer Notification*',
+    header,
     '━━━━━━━━━━━━━━━━━━━━',
     `• *Patient:* ${name}`,
     `• *MRN:* ${mrn}`,
@@ -367,7 +441,7 @@ export function formatVipToOrMessage(params: {
 }
 
 /**
- * Formats the VIP Patient Returned from OR WhatsApp notification (sent to Deputy + Elite Buzz Group).
+ * Formats the VIP Patient Returned from OR / Cath Lab / Endoscopy WhatsApp notification (sent to Deputy + Elite Buzz Group).
  */
 export function formatVipOrToRoomMessage(params: {
   patientName: string;
@@ -375,13 +449,16 @@ export function formatVipOrToRoomMessage(params: {
   fromRoom?: string | null;
   toRoom: string;
   roomType?: OrTransferRoomType;
+  procedureUnit?: ProcedureUnit | null;
   physician?: string | null;
   contractor?: string | null;
   cairoTime?: string;
 }): string {
   const name = String(params.patientName || '').trim() || 'Unknown';
   const mrn = normalizeMrnForAlert(params.mrn);
-  const fromRoom = String(params.fromRoom || '').trim() || 'OR';
+  const unit = resolveProcedureUnit({ procedureUnit: params.procedureUnit, fromRoom: params.fromRoom });
+  const defaultFrom = unit === 'CATH_LAB' ? 'Cath Lab' : unit === 'ENDOSCOPY' ? 'Endoscopy' : 'OR';
+  const fromRoom = String(params.fromRoom || '').trim() || defaultFrom;
   const toRoom = String(params.toRoom || '').trim() || '—';
   const roomType = params.roomType || classifyOrDestinationRoom(toRoom);
   const typeBadge = roomType === 'ICU' ? 'ICU 🚨' : 'Ordinary Room 🛏️';
@@ -389,9 +466,15 @@ export function formatVipOrToRoomMessage(params: {
   const physician = normalizePhysicianForAlert(params.physician);
   const contractor = cleanContractorForDisplay(normalizeContractorForVipAlert(params.contractor)) || 'Cash / Self-Pay';
   const timeStr = params.cairoTime || formatCairoDischargeTime();
+  const header =
+    unit === 'CATH_LAB'
+      ? '👑 *VIP Patient Returned from Cath Lab*'
+      : unit === 'ENDOSCOPY'
+        ? '👑 *VIP Patient Returned from Endoscopy*'
+        : '👑 *VIP Patient Returned from OR*';
 
   return [
-    '👑 *VIP Patient Returned from OR*',
+    header,
     '━━━━━━━━━━━━━━━━━━━━',
     `• *Name:* ${name}`,
     `• *MRN:* ${mrn}`,
@@ -423,6 +506,10 @@ export function pruneOrSightings(
           name,
           mrn: String(v.mrn || '').trim(),
           orRoom: String(v.orRoom || 'OR').trim(),
+          procedureUnit:
+            v.procedureUnit === 'CATH_LAB' || v.procedureUnit === 'ENDOSCOPY' || v.procedureUnit === 'OR'
+              ? v.procedureUnit
+              : undefined,
           seenAt,
           firstSeenAt: Number.isFinite(Number(v.firstSeenAt)) && Number(v.firstSeenAt) > 0 ? Number(v.firstSeenAt) : seenAt,
           confirmCount: Number.isFinite(Number(v.confirmCount)) && Number(v.confirmCount) > 0 ? Number(v.confirmCount) : 1,
@@ -546,24 +633,26 @@ export function detectOrToRoomTransfersFromRows(
     const normName = normalizeNameForOrKey(rec.name);
     const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
     if (!pKey || pKey === 'name:') continue;
-    if (!isOrOrRecoveryBed(rec.bed) && !isCompanionBed(rec.bed)) {
+    if (!isTrackedProcedureUnitBed(rec.bed) && !isCompanionBed(rec.bed)) {
       prevInpatientRoomByKey.set(pKey, rec.bed);
     }
   }
 
-  // Seed OR/Recovery sightings from previous snapshot first so any transition
+  // Seed OR / Recovery / Cath Lab / Endoscopy sightings from previous snapshot first so any transition
   // that occurred between syncs is still caught cleanly.
   for (const rawPrev of prevRows || []) {
     const rec = parseRawRowForOrDetection(rawPrev);
-    if (!rec || !isOrOrRecoveryBed(rec.bed)) continue;
+    if (!rec || !isTrackedProcedureUnitBed(rec.bed)) continue;
     const normName = normalizeNameForOrKey(rec.name);
     const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
     if (!pKey || pKey === 'name:') continue;
     if (!sightings[pKey]) {
+      const unit = classifyProcedureUnit(rec.bed) || 'OR';
       sightings[pKey] = {
         name: rec.name,
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: rec.bed,
+        procedureUnit: unit !== 'OR' ? unit : undefined,
         seenAt: nowMs,
         firstSeenAt: nowMs,
         confirmCount: 1,
@@ -579,11 +668,11 @@ export function detectOrToRoomTransfersFromRows(
   const currentOrNormNames = new Set<string>();
   const currentInpatientByKey = new Map<string, ParsedRawRow>();
 
-  // First pass: collect current inpatient beds so we know if an OR row is simultaneous
+  // First pass: collect current inpatient beds so we know if a procedure row is simultaneous
   for (const rawRow of rows || []) {
     const rec = parseRawRowForOrDetection(rawRow);
     if (!rec) continue;
-    if (isOrOrRecoveryBed(rec.bed) || isCompanionBed(rec.bed)) continue;
+    if (isTrackedProcedureUnitBed(rec.bed) || isCompanionBed(rec.bed)) continue;
     const normName = normalizeNameForOrKey(rec.name);
     const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
     if (!pKey || pKey === 'name:') continue;
@@ -597,12 +686,20 @@ export function detectOrToRoomTransfersFromRows(
     const pKey = rec.cleanMrn ? `mrn:${rec.cleanMrn}` : `name:${normName}`;
     if (!pKey || pKey === 'name:') continue;
 
-    if (isOrOrRecoveryBed(rec.bed)) {
+    if (isTrackedProcedureUnitBed(rec.bed)) {
       currentOrKeys.add(pKey);
       if (normName) currentOrNormNames.add(normName);
       const existing = sightings[pKey];
-      const preservedOrRoom =
-        existing && isOperatingRoom(existing.orRoom) ? existing.orRoom : rec.bed;
+      const existingUnit = existing ? resolveProcedureUnit({ procedureUnit: existing.procedureUnit, fromRoom: existing.orRoom }) : null;
+      const currUnit = classifyProcedureUnit(rec.bed) || 'OR';
+      // Preserve original Cath Lab / Endoscopy / OR room name if patient progressed to Recovery/PACU
+      const isRecoveryNow = currUnit === 'OR' && !isOperatingRoom(rec.bed);
+      const preservePrimaryRoom =
+        Boolean(existing) &&
+        (existingUnit === 'CATH_LAB' || existingUnit === 'ENDOSCOPY' || isOperatingRoom(existing!.orRoom)) &&
+        (isRecoveryNow || currUnit === existingUnit);
+      const preservedOrRoom = preservePrimaryRoom ? existing!.orRoom : rec.bed;
+      const resolvedUnit: ProcedureUnit = preservePrimaryRoom && existingUnit ? existingUnit : currUnit;
       const fromRoom =
         existing?.fromInpatientRoom ||
         prevInpatientRoomByKey.get(pKey) ||
@@ -611,6 +708,7 @@ export function detectOrToRoomTransfersFromRows(
         name: rec.name,
         mrn: rec.cleanMrn || rec.mrn,
         orRoom: preservedOrRoom || rec.bed,
+        procedureUnit: resolvedUnit !== 'OR' ? resolvedUnit : undefined,
         seenAt: nowMs,
         firstSeenAt: existing?.firstSeenAt ?? nowMs,
         confirmCount: (existing?.confirmCount ?? 0) + 1,
@@ -668,15 +766,20 @@ export function detectOrToRoomTransfersFromRows(
         continue;
       }
 
-      transfers.push({
+      const unit = resolveProcedureUnit({ procedureUnit: sInfo.procedureUnit, fromRoom: sInfo.orRoom });
+      const candidate: OrTransferCandidate = {
         name: matched.name || sInfo.name,
         mrn: matched.cleanMrn || matched.mrn || sCleanMrn,
-        fromRoom: sInfo.orRoom || 'OR',
+        fromRoom: sInfo.orRoom || (unit === 'CATH_LAB' ? 'Cath Lab' : unit === 'ENDOSCOPY' ? 'Endoscopy' : 'OR'),
         toRoom: matched.bed,
         roomType: classifyOrDestinationRoom(matched.bed),
         physician: matched.physician || sInfo.physician || '',
         contractor: matched.contractor || sInfo.contractor || '',
-      });
+      };
+      if (unit !== 'OR') {
+        candidate.procedureUnit = unit;
+      }
+      transfers.push(candidate);
       keysToRemove.push(sKey);
     }
   }
@@ -833,11 +936,12 @@ export function mergeOrToRoomTransferLogs(
     const name = String(e.name || '').trim();
     const toRoom = String(e.toRoom || '').trim();
     if (!name || !toRoom) continue;
-    const keys = buildOrTransferDedupKeys({ name, mrn: e.mrn, toRoom });
+    const keys = buildOrTransferDedupKeys({ name, mrn: e.mrn, fromRoom: e.fromRoom, toRoom });
     const alreadyLogged = next.some((existing) => {
       const exKeys = buildOrTransferDedupKeys({
         name: existing.name,
         mrn: existing.mrn,
+        fromRoom: existing.fromRoom,
         toRoom: existing.toRoom,
       });
       return exKeys.some((ek) => keys.includes(ek));
@@ -1000,11 +1104,12 @@ export async function notifyOrToRoomTransfers(
       continue;
     }
 
-    // Standard direction: or_to_room
+    // Standard direction: or_to_room (covers OR, Cath Lab, and Endoscopy -> Room/ICU)
     if (isCompanionBed(toRoom)) continue;
-    if (isOrOrRecoveryBed(toRoom)) continue;
+    if (isTrackedProcedureUnitBed(toRoom)) continue;
 
-    const keys = buildOrTransferDedupKeys({ ...t, direction: 'or_to_room' });
+    const unit = resolveProcedureUnit(t);
+    const keys = buildOrTransferDedupKeys({ ...t, direction: 'or_to_room', procedureUnit: unit });
     if (keys.length === 0 || keys.some((k) => notifiedSet.has(k))) continue;
 
     const roomType: OrTransferRoomType =
@@ -1027,6 +1132,7 @@ export async function notifyOrToRoomTransfers(
       fromRoom: t.fromRoom,
       toRoom,
       roomType,
+      procedureUnit: unit,
       physician: t.physician,
       contractor: t.contractor,
       cairoTime: params.cairoTime,
@@ -1039,6 +1145,7 @@ export async function notifyOrToRoomTransfers(
           fromRoom: t.fromRoom,
           toRoom,
           roomType,
+          procedureUnit: unit,
           physician: t.physician,
           contractor: t.contractor,
           cairoTime: params.cairoTime,

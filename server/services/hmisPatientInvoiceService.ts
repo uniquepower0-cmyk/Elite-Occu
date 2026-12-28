@@ -69,6 +69,14 @@ export type InvoiceWriteAction =
   | 'full_recalc'
   | 'partial_recalc';
 
+export type InvoiceBatchAction = 'full_recalc' | 'partial_recalc' | 'close';
+
+export const INVOICE_BATCH_ACTIONS: ReadonlyArray<InvoiceBatchAction> = [
+  'full_recalc',
+  'partial_recalc',
+  'close',
+];
+
 export const INVOICE_SECTION_LABELS: Record<InvoiceSectionKey, string> = {
   summary: '💰 Summary & Balance',
   payments: '💳 Payment History',
@@ -93,12 +101,18 @@ function getPiData(session: HmisCrawlerSession): Record<string, any> {
 
 export function buildInvoiceListView(
   session: HmisCrawlerSession,
-  requestedPage = 0
+  requestedPage?: number
 ): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const sid = session.sessionId;
   const pi = getPiData(session);
   const invoices: PatientInvoiceSummary[] = Array.isArray(pi.invoices) ? pi.invoices : [];
   const listMode = String(pi.listMode || (pi.search ? 'search' : 'pending'));
+  const multiMode = Boolean(pi.piMultiMode);
+  const selectedSet = new Set<number>(
+    Array.isArray(pi.piSelectedIndices)
+      ? pi.piSelectedIndices.filter((n: unknown) => typeof n === 'number' && n >= 0 && n < invoices.length)
+      : []
+  );
   const modeLabel = pi.search
     ? `Search: "${pi.search}"`
     : listMode === 'open'
@@ -106,15 +120,20 @@ export function buildInvoiceListView(
     : 'Pending Invoices';
   const admCount = invoices.filter((x) => isInvoiceAdmitted(x)).length;
   const outCount = invoices.length - admCount;
-  const { slice, page, totalPages } = paginateList(invoices, requestedPage, 12);
+  const pageReq = requestedPage !== undefined ? requestedPage : Number(pi.piPage) || 0;
+  const { slice, page, totalPages } = paginateList(invoices, pageReq, 12);
   const pageNote = totalPages > 1 ? ` · Page ${page + 1}/${totalPages}` : '';
   const countsLine = invoices.length > 0 ? `• Admitted: ${admCount} · Out: ${outCount}` : '';
+  const hintLine =
+    invoices.length === 0
+      ? 'No invoices found. Switch between Open/Pending or tap Search.'
+      : multiMode
+      ? `• Multi-Select ON — ${selectedSet.size} selected. Tap invoices to toggle, then pick an action:`
+      : 'Tap an invoice to view details or run actions:';
   const lines = [
     `💳 HMIS Patient Invoices — ${modeLabel} (${invoices.length}${pageNote})`,
     ...(countsLine ? [countsLine] : []),
-    invoices.length > 0
-      ? 'Tap an invoice to view details or run actions:'
-      : 'No invoices found. Switch between Open/Pending or tap Search.',
+    hintLine,
   ];
   const rows: Array<Array<{ text: string; callback_data: string }>> = [];
   slice.forEach(({ item: inv, origIdx }) => {
@@ -130,11 +149,48 @@ export function buildInvoiceListView(
         ? `ER Out${inv.invoiceNo ? ` #${inv.invoiceNo}` : ''}`
         : `Out${inv.invoiceNo ? ` #${inv.invoiceNo}` : ''}`;
     }
-    const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, 22);
-    rows.push([{ text: `${prefix} — ${nm}`, callback_data: `cc:pi_i:${sid}:${origIdx}` }]);
+    const nm = (inv.patientName || inv.mrn || 'Patient').slice(0, multiMode ? 20 : 22);
+    if (multiMode) {
+      const box = selectedSet.has(origIdx) ? '☑️' : '⬜';
+      rows.push([{ text: `${box} ${prefix} — ${nm}`, callback_data: `cc:pi_tg:${sid}:${origIdx}` }]);
+    } else {
+      rows.push([{ text: `${prefix} — ${nm}`, callback_data: `cc:pi_i:${sid}:${origIdx}` }]);
+    }
   });
   const navRow = buildPaginationRow(`cc:pi_pg:${sid}`, page, totalPages);
   if (navRow) rows.push(navRow);
+
+  if (multiMode && invoices.length > 0) {
+    const selControls: Array<{ text: string; callback_data: string }> = [];
+    if (listMode === 'open') {
+      selControls.push({ text: `✅ Select All (${invoices.length})`, callback_data: `cc:pi_sa:${sid}` });
+    }
+    selControls.push({ text: '✅ Select Page', callback_data: `cc:pi_sp:${sid}:${page}` });
+    if (selectedSet.size > 0) {
+      selControls.push({ text: `🧹 Clear (${selectedSet.size})`, callback_data: `cc:pi_cl:${sid}` });
+    }
+    rows.push(selControls);
+
+    if (selectedSet.size > 0) {
+      const n = selectedSet.size;
+      rows.push([
+        { text: `🔄 Full Recalc (${n})`, callback_data: `cc:pi_ba:${sid}:full_recalc` },
+        { text: `⚡ Partial Recalc (${n})`, callback_data: `cc:pi_ba:${sid}:partial_recalc` },
+      ]);
+      rows.push([
+        { text: `🔒 Close Invoices (${n})`, callback_data: `cc:pi_ba:${sid}:close` },
+      ]);
+    }
+  }
+
+  if (invoices.length > 0) {
+    rows.push([
+      {
+        text: multiMode ? `☑️ Multi-Select: ON (${selectedSet.size})` : '☑️ Multi-Select',
+        callback_data: `cc:pi_mm:${sid}`,
+      },
+    ]);
+  }
   rows.push([
     { text: listMode === 'open' ? '📂 Open ✓' : '📂 Open Invoices', callback_data: `cc:pi_mode:${sid}:open` },
     { text: listMode === 'pending' ? '⏳ Pending ✓' : '⏳ Pending Invoices', callback_data: `cc:pi_mode:${sid}:pending` },
@@ -267,6 +323,48 @@ export function buildInvoiceActionConfirmView(
         [
           { text: '✅ Confirm', callback_data: `cc:pi_go:${sid}:${act}` },
           { text: '⬅️ Back', callback_data: `cc:pi_hub:${sid}` },
+        ],
+        [{ text: '❌ Cancel', callback_data: `cc:pi_x:${sid}` }],
+      ],
+    },
+  };
+}
+
+export function buildInvoiceBatchConfirmView(
+  session: HmisCrawlerSession
+): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const sid = session.sessionId;
+  const pi = getPiData(session);
+  const invoices: PatientInvoiceSummary[] = Array.isArray(pi.invoices) ? pi.invoices : [];
+  const indices: number[] = Array.isArray(pi.piSelectedIndices)
+    ? pi.piSelectedIndices.filter((n: unknown) => typeof n === 'number' && n >= 0 && n < invoices.length)
+    : [];
+  const act = pi.pendingBatchAction as InvoiceBatchAction | undefined;
+  if (!indices.length || !act || !INVOICE_BATCH_ACTIONS.includes(act)) {
+    return buildInvoiceListView(session);
+  }
+  const label = INVOICE_ACTION_LABELS[act];
+  const lines = [
+    `⚠️ Confirm Batch ${label} (${indices.length} invoice${indices.length === 1 ? '' : 's'})`,
+    '',
+  ];
+  indices.slice(0, 15).forEach((idx, i) => {
+    const inv = invoices[idx];
+    const loc = inv.bed || (isInvoiceEr(inv) ? 'ER' : 'Out');
+    const invPart = inv.invoiceNo ? ` #${inv.invoiceNo}` : '';
+    lines.push(`${i + 1}. ${loc}${invPart} — ${inv.patientName || 'Patient'} (${inv.mrn || 'N/A'})`);
+  });
+  if (indices.length > 15) {
+    lines.push(`…and ${indices.length - 15} more invoice${indices.length - 15 === 1 ? '' : 's'}`);
+  }
+  lines.push('', `This executes live in HMIS Billing for all ${indices.length} selected invoice${indices.length === 1 ? '' : 's'}.`);
+  return {
+    text: lines.join('\n'),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: `✅ Confirm (${indices.length})`, callback_data: `cc:pi_bgo:${sid}:${act}` },
+          { text: '⬅️ Back', callback_data: `cc:pi_b:${sid}` },
         ],
         [{ text: '❌ Cancel', callback_data: `cc:pi_x:${sid}` }],
       ],

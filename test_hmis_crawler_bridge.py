@@ -751,6 +751,45 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertEqual(len(sent_texts), 1)
         self.assertIn("No finalized radiology report yet", sent_texts[0])
 
+    def test_pi_execute_action_batch_handles_success_and_partial_failure(self) -> None:
+        invs = [
+            {"invoiceGuid": "i1", "episodeGuid": "e1", "patientName": "Patient A", "mrn": "1001", "bed": "Bed 316"},
+            {"invoiceGuid": "i2", "episodeGuid": "e2", "patientName": "Patient B", "mrn": "1002", "bed": "Bed 204"},
+            {"invoiceGuid": "i3", "episodeGuid": "e3", "patientName": "Patient C", "mrn": "1003", "bed": ""},
+        ]
+
+        def fake_exec(inv, act, requested_by=""):
+            if inv["invoiceGuid"] == "i2":
+                return {
+                    "ok": False,
+                    "dryRun": False,
+                    "actionLabel": "🔒 Close Invoice",
+                    "patientName": inv["patientName"],
+                    "mrn": inv["mrn"],
+                    "invoiceNo": "PI-2",
+                    "message": "Unreviewed items block close",
+                }
+            return {
+                "ok": True,
+                "dryRun": False,
+                "actionLabel": "🔒 Close Invoice",
+                "patientName": inv["patientName"],
+                "mrn": inv["mrn"],
+                "invoiceNo": inv["invoiceGuid"].upper(),
+                "message": "Invoice closed successfully.",
+            }
+
+        with patch.object(bridge, "hmis_pi_execute_action", side_effect=fake_exec):
+            res = bridge.hmis_pi_execute_action_batch(invs, "close", requested_by="chat-1")
+
+        self.assertEqual(res["total"], 3)
+        self.assertEqual(res["okCount"], 2)
+        self.assertEqual(res["failCount"], 1)
+        self.assertEqual(res["actionLabel"], "🔒 Close Invoice")
+        self.assertEqual([r["mrn"] for r in res["results"]], ["1001", "1002", "1003"])
+        self.assertEqual(res["results"][0]["bed"], "Bed 316")
+        self.assertFalse(res["results"][1]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

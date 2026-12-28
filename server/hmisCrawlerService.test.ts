@@ -42,6 +42,7 @@ import {
 } from './services/hmisPhysicianPortalService';
 import {
   buildInvoiceActionConfirmView,
+  buildInvoiceBatchConfirmView,
   buildInvoiceHubView,
   buildInvoiceListView,
   buildInvoiceModePickerView,
@@ -497,6 +498,38 @@ describe('hmisCrawlerService helpers', () => {
     expect(orderCbs).toContain('cc:pp_oh:pp_12345678:1');
     for (const b of ordersView.replyMarkup.inline_keyboard.flat()) {
       expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+    }
+
+    // Verify Patient Invoices Multi-Select + Select All (Open Invoices) + Batch Confirm
+    const piMultiSession: HmisCrawlerSession = {
+      ...piSession,
+      portalData: {
+        ...piSession.portalData,
+        listMode: 'open',
+        piMultiMode: true,
+        piSelectedIndices: [0],
+        pendingBatchAction: 'full_recalc',
+      },
+    };
+    const piMultiList = buildInvoiceListView(piMultiSession, 0);
+    const piMultiCbs = piMultiList.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(piMultiCbs).toContain('cc:pi_tg:pi_12345678:0');
+    expect(piMultiCbs).toContain('cc:pi_sa:pi_12345678');
+    expect(piMultiCbs).toContain('cc:pi_sp:pi_12345678:0');
+    expect(piMultiCbs).toContain('cc:pi_cl:pi_12345678');
+    expect(piMultiCbs).toContain('cc:pi_ba:pi_12345678:full_recalc');
+    expect(piMultiCbs).toContain('cc:pi_ba:pi_12345678:partial_recalc');
+    expect(piMultiCbs).toContain('cc:pi_ba:pi_12345678:close');
+    expect(piMultiCbs).toContain('cc:pi_mm:pi_12345678');
+
+    const piBatchConfirm = buildInvoiceBatchConfirmView(piMultiSession);
+    const piBatchCbs = piBatchConfirm.replyMarkup.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(piBatchCbs).toContain('cc:pi_bgo:pi_12345678:full_recalc');
+    expect(piBatchConfirm.text).toContain('Confirm Batch');
+    for (const v of [piMultiList, piBatchConfirm]) {
+      for (const b of v.replyMarkup.inline_keyboard.flat()) {
+        expect(Buffer.byteLength(b.callback_data, 'utf8')).toBeLessThanOrEqual(64);
+      }
     }
 
     const hubMed = buildPhysicianPatientHubView({
