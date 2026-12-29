@@ -131,7 +131,15 @@ describe('drMounirOccupancyExcelGenerator', () => {
     expect((titleCell.fill as ExcelJS.FillPattern)?.fgColor?.argb).toBe(DR_MOUNIR_TITLE_FILL_ARGB);
     expect(ws.getRow(1).height).toBeCloseTo(23.25, 2);
 
-    // Check Row 2 headers & peach fill across A2:F2
+    // Check Row 2 headers & peach fill across A2:F2 (ContractorName before AdmissionDate on the right, no Contractor Officers column)
+    expect(DR_MOUNIR_HEADERS).toEqual([
+      'Column1',
+      'BedName_EN',
+      'PatientName',
+      'TreatingPhysicianName',
+      'ContractorName',
+      'AdmissionDate',
+    ]);
     DR_MOUNIR_HEADERS.forEach((header, idx) => {
       const cell = ws.getRow(2).getCell(idx + 1);
       expect(cell.value).toBe(header);
@@ -175,6 +183,7 @@ describe('drMounirOccupancyExcelGenerator', () => {
       expect(r.getCell(1).font?.bold).toBe(true);
       expect(r.getCell(6).value).toBeInstanceOf(Date);
       expect(r.getCell(6).numFmt).toBe('mm-dd-yy');
+      expect(r.getCell(7).value).toBeNull();
     }
 
     // Verify inter-group and trailing separator rows (rows 4, 6, 8, 10, 12, 14, 16, 18, 20)
