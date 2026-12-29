@@ -26911,6 +26911,11 @@ app.post('/api/maintenance/sync-control', async (req, res) => {
         runNowRequestId: Date.now(),
         updatedBy: email,
       });
+    } else if (action === 'comply-force-fetch') {
+      await syncSupervisor.saveControlState({
+        complyForceFetchRequestId: Date.now(),
+        updatedBy: email,
+      });
     } else if (action === 'restart') {
       await syncSupervisor.saveControlState({
         paused: false,

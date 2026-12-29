@@ -7976,6 +7976,7 @@ _runner_state: dict[str, Any] = {
 }
 _last_seen_run_now_id: int = 0
 _last_seen_restart_id: int = 0
+_last_seen_comply_force_fetch_id: int = 0
 _is_paused: bool = False
 
 
@@ -8504,10 +8505,10 @@ def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
 
 
 def poll_standalone_control(init_only: bool = False) -> None:
-    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart / OTA Update commands.
+    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Comply Force Fetch / Restart / OTA Update commands.
     Uses a 2-stage ~40B updated_at check before downloading the JSON data payload.
     """
-    global _last_seen_run_now_id, _last_seen_restart_id, _is_paused, _last_control_updated_at
+    global _last_seen_run_now_id, _last_seen_restart_id, _last_seen_comply_force_fetch_id, _is_paused, _last_control_updated_at
     if not SUPABASE_KEY:
         return
     try:
@@ -8536,11 +8537,13 @@ def poll_standalone_control(init_only: bool = False) -> None:
         ctrl = row0.get("data") or {}
         run_now_id = int(ctrl.get("runNowRequestId") or 0)
         restart_id = int(ctrl.get("restartRequestId") or 0)
+        comply_force_id = int(ctrl.get("complyForceFetchRequestId") or 0)
         paused_flag = bool(ctrl.get("paused"))
 
         if init_only:
             _last_seen_run_now_id = run_now_id
             _last_seen_restart_id = restart_id
+            _last_seen_comply_force_fetch_id = comply_force_id
             _is_paused = paused_flag
             check_and_apply_bridge_ota(ctrl)
             check_and_apply_env_request(ctrl)
@@ -8566,6 +8569,21 @@ def poll_standalone_control(init_only: bool = False) -> None:
             log("[Control] Remote Run-Now requested from Maintenance tab. Executing immediate sync...")
             _is_paused = False
             run_sync_job(force=True)
+
+        if comply_force_id > _last_seen_comply_force_fetch_id:
+            _last_seen_comply_force_fetch_id = comply_force_id
+            if is_elite_comply_configured():
+                log("[Elite-Comply] Remote Comply Force Fetch requested from Maintenance tab. Executing immediate Occupancy export...")
+                try:
+                    run_elite_comply_sync_job(
+                        force=True,
+                        slot_label=f"manual-{get_cairo_now().strftime('%H-%M')}",
+                    )
+                except Exception as ec_err:
+                    log(f"[Elite-Comply] Comply Force Fetch error: {ec_err}", level="error")
+            else:
+                log("[Elite-Comply] Comply Force Fetch ignored: Elite-Comply Supabase credentials not configured.", level="warning")
+            publish_standalone_heartbeat()
     except Exception:
         pass
 

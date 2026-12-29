@@ -76,6 +76,7 @@ interface MaintenanceStatusResponse {
  maxRunners: number;
  runNowRequestId: number;
  restartRequestId: number;
+ complyForceFetchRequestId?: number;
  lastUserOpenedAt: string | null;
  updatedBy: string | null;
  updatedAt: string;
@@ -113,6 +114,7 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  const [logFilter, setLogFilter] = useState<'all' | 'info' | 'warning' | 'error'>('all');
  const [copiedLogs, setCopiedLogs] = useState<boolean>(false);
  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+ const [actionFeedback, setActionFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
  const [bridgeRelease, setBridgeRelease] = useState<BridgeReleaseMeta | null>(null);
  const [otaFileName, setOtaFileName] = useState<string>('');
  const [otaScriptText, setOtaScriptText] = useState<string>('');
@@ -286,8 +288,9 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
   }
  };
 
- const sendControlAction = async (action: 'run-now' | 'restart' | 'pause' | 'resume') => {
+ const sendControlAction = async (action: 'run-now' | 'comply-force-fetch' | 'restart' | 'pause' | 'resume') => {
  setActionLoading(action);
+ setActionFeedback(null);
  try {
  const res = await fetch('/api/maintenance/sync-control', {
  method: 'POST',
@@ -298,13 +301,26 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  body: JSON.stringify({ action, email: userEmail }),
  });
  const json = await res.json();
+ if (!res.ok || json?.error) {
+ throw new Error(json?.error || `Request failed (HTTP ${res.status})`);
+ }
  if (json?.status) {
  setStatusData(json.status);
  } else {
  await fetchStatus();
  }
+ if (action === 'comply-force-fetch') {
+ setActionFeedback({
+ type: 'ok',
+ text: 'Queued Comply Force Fetch. The active bridge runner will execute the Elite-Comply export only within ~10–20s.',
+ });
+ }
  } catch (err: any) {
- setErrorMsg(err?.message || `Failed to execute ${action}`);
+ const msg = err?.message || `Failed to execute ${action}`;
+ setErrorMsg(msg);
+ if (action === 'comply-force-fetch') {
+ setActionFeedback({ type: 'err', text: msg });
+ }
  } finally {
  setActionLoading(null);
  }
@@ -343,12 +359,26 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  </div>
  <div className="flex flex-wrap items-center gap-2">
  <button
+ type="button"
  onClick={() => sendControlAction('run-now')}
  disabled={actionLoading !== null}
+ aria-busy={actionLoading === 'run-now'}
  className="flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-semibold text-white dark:text-[#062019] bg-brand-primary hover:bg-brand-hover disabled:opacity-50 rounded-md transition-colors cursor-pointer"
  >
  <Play className="w-3.5 h-3.5 fill-current" />
  {actionLoading === 'run-now' ? 'Triggering...' : 'Run now'}
+ </button>
+
+ <button
+ type="button"
+ onClick={() => sendControlAction('comply-force-fetch')}
+ disabled={actionLoading !== null}
+ aria-busy={actionLoading === 'comply-force-fetch'}
+ title="Run only the Elite-Comply Occupancy export on the active bridge runner"
+ className="flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-semibold text-emerald-900 dark:text-[#A7F3D0] bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-300 dark:border-emerald-500/40 disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+ >
+ <ShieldCheck className={`w-3.5 h-3.5 ${actionLoading === 'comply-force-fetch' ? 'animate-pulse' : ''}`} />
+ {actionLoading === 'comply-force-fetch' ? 'Triggering Comply...' : 'Comply Force Fetch'}
  </button>
 
  <button
@@ -395,6 +425,24 @@ export function MaintenanceView({ userEmail }: MaintenanceViewProps) {
  <div className="bg-rose-50 border border-rose-200 text-rose-700 px-4 py-3 rounded-lg text-[13px] font-semibold flex items-center gap-2">
  <AlertTriangle className="w-4 h-4 shrink-0" />
  <span>{errorMsg}</span>
+ </div>
+ )}
+
+ {actionFeedback && (
+ <div
+ role="status"
+ className={`px-4 py-3 rounded-lg text-[13px] font-medium flex items-center gap-2 border ${
+ actionFeedback.type === 'ok'
+ ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-200 dark:border-emerald-800/60'
+ : 'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-950/40 dark:text-rose-200 dark:border-rose-800/60'
+ }`}
+ >
+ {actionFeedback.type === 'ok' ? (
+ <CheckCircle2 className="w-4 h-4 shrink-0" />
+ ) : (
+ <AlertTriangle className="w-4 h-4 shrink-0" />
+ )}
+ <span>{actionFeedback.text}</span>
  </div>
  )}
 

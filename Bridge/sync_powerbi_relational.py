@@ -7957,6 +7957,7 @@ _runner_state: dict[str, Any] = {
 }
 _last_seen_run_now_id: int = 0
 _last_seen_restart_id: int = 0
+_last_seen_comply_force_fetch_id: int = 0
 _is_paused: bool = False
 
 
@@ -8485,10 +8486,10 @@ def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
 
 
 def poll_standalone_control(init_only: bool = False) -> None:
-    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Restart / OTA Update commands.
+    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Comply Force Fetch / Restart / OTA Update commands.
     Uses a 2-stage ~40B updated_at check before downloading the JSON data payload.
     """
-    global _last_seen_run_now_id, _last_seen_restart_id, _is_paused, _last_control_updated_at
+    global _last_seen_run_now_id, _last_seen_restart_id, _last_seen_comply_force_fetch_id, _is_paused, _last_control_updated_at
     if not SUPABASE_KEY:
         return
     try:
@@ -8517,11 +8518,13 @@ def poll_standalone_control(init_only: bool = False) -> None:
         ctrl = row0.get("data") or {}
         run_now_id = int(ctrl.get("runNowRequestId") or 0)
         restart_id = int(ctrl.get("restartRequestId") or 0)
+        comply_force_id = int(ctrl.get("complyForceFetchRequestId") or 0)
         paused_flag = bool(ctrl.get("paused"))
 
         if init_only:
             _last_seen_run_now_id = run_now_id
             _last_seen_restart_id = restart_id
+            _last_seen_comply_force_fetch_id = comply_force_id
             _is_paused = paused_flag
             check_and_apply_bridge_ota(ctrl)
             check_and_apply_env_request(ctrl)
@@ -8547,6 +8550,21 @@ def poll_standalone_control(init_only: bool = False) -> None:
             log("[Control] Remote Run-Now requested from Maintenance tab. Executing immediate sync...")
             _is_paused = False
             run_sync_job(force=True)
+
+        if comply_force_id > _last_seen_comply_force_fetch_id:
+            _last_seen_comply_force_fetch_id = comply_force_id
+            if is_elite_comply_configured():
+                log("[Elite-Comply] Remote Comply Force Fetch requested from Maintenance tab. Executing immediate Occupancy export...")
+                try:
+                    run_elite_comply_sync_job(
+                        force=True,
+                        slot_label=f"manual-{get_cairo_now().strftime('%H-%M')}",
+                    )
+                except Exception as ec_err:
+                    log(f"[Elite-Comply] Comply Force Fetch error: {ec_err}", level="error")
+            else:
+                log("[Elite-Comply] Comply Force Fetch ignored: Elite-Comply Supabase credentials not configured.", level="warning")
+            publish_standalone_heartbeat()
     except Exception:
         pass
 
@@ -8725,23 +8743,31 @@ def fetch_elite_comply_occupancy_xlsx(
 ) -> tuple[bytes, str, int]:
     """Fetches a fresh Occupancy .xlsx from Power BI using Elite-Comply's dedicated column set.
 
-    Caches the last working mode for 24h so a known-500 column variant (e.g. 'elite_comply')
-    doesn't waste a round-trip and emit repeated 500 warnings on every cycle.
+    Uses progressive extra-column fallback so one unavailable extra column (e.g. PatientAdmissionGUID
+    or DiagnosisHistory) never drops VTE DATA and Nutration. Caches full 'elite_comply' mode for 24h,
+    but caps degraded fallback caching to 1h so full columns are retried automatically.
     """
     global _ec_preferred_export_mode, _ec_preferred_export_mode_ts
     active_auth = auth if auth is not None else (HttpNtlmAuth(POWERBI_USER, POWERBI_PASS) if POWERBI_USER else None)
     active_model_id, exploration_data = _get_elite_comply_model_info(auth=active_auth)
     elite_cols = list(ORDERED_POWERBI_COLUMNS) + list(ELITE_COMPLY_EXTRA_COLUMNS)
+    vte_nutr_cols = list(ORDERED_POWERBI_COLUMNS) + ["VTE DATA", "Nutration"]
+    vte_only_cols = list(ORDERED_POWERBI_COLUMNS) + ["VTE DATA"]
+    nutr_only_cols = list(ORDERED_POWERBI_COLUMNS) + ["Nutration"]
 
     candidates: list[tuple[str, dict[str, Any]]] = [
         ("elite_comply", build_powerbi_payload(active_model_id, columns=elite_cols)),
+        ("elite_comply_vte_nutr", build_powerbi_payload(active_model_id, columns=vte_nutr_cols)),
+        ("elite_comply_vte_only", build_powerbi_payload(active_model_id, columns=vte_only_cols)),
+        ("elite_comply_nutr_only", build_powerbi_payload(active_model_id, columns=nutr_only_cols)),
         ("standard_40", build_powerbi_payload(active_model_id, columns=ORDERED_POWERBI_COLUMNS)),
     ]
     fallback_visual = build_fallback_visual_payload(active_model_id, exploration_data)
     if fallback_visual:
         candidates.append(("fallback_visual", fallback_visual))
 
-    if _ec_preferred_export_mode and (time.time() - _ec_preferred_export_mode_ts) < 86400.0:
+    cache_ttl = 86400.0 if _ec_preferred_export_mode == "elite_comply" else 3600.0
+    if _ec_preferred_export_mode and (time.time() - _ec_preferred_export_mode_ts) < cache_ttl:
         candidates.sort(key=lambda c: 0 if c[0] == _ec_preferred_export_mode else 1)
 
     last_err: Optional[Exception] = None
@@ -8759,6 +8785,12 @@ def fetch_elite_comply_occupancy_xlsx(
             row_count = _count_xlsx_rows(resp.content)
             _ec_preferred_export_mode = mode
             _ec_preferred_export_mode_ts = time.time()
+            if mode != "elite_comply":
+                log(
+                    f"[Elite-Comply] Export succeeded in fallback mode '{mode}' "
+                    f"(will retry full 'elite_comply' after 1h).",
+                    level="warning",
+                )
             return resp.content, mode, row_count
         except Exception as err:
             last_err = err

@@ -47,6 +47,7 @@ export interface SyncControlState {
   maxRunners: number;
   runNowRequestId: number;
   restartRequestId: number;
+  complyForceFetchRequestId?: number;
   lastUserOpenedAt: string | null;
   updatedBy: string | null;
   updatedAt: string;
@@ -125,11 +126,13 @@ export class SyncSupervisor {
   private lastHeartbeatFingerprint = '';
   private child: ChildProcess | null = null;
   private forceOneOffChild: ChildProcess | null = null;
+  private complyForceFetchChild: ChildProcess | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private controlTimer: NodeJS.Timeout | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private lastSeenRunNowId = 0;
   private lastSeenRestartId = 0;
+  private lastSeenComplyForceFetchId = 0;
   private started = false;
   private shuttingDown = false;
   private controlState: SyncControlState = {
@@ -138,6 +141,7 @@ export class SyncSupervisor {
     maxRunners: MAX_SYNC_RUNNERS_DEFAULT,
     runNowRequestId: 0,
     restartRequestId: 0,
+    complyForceFetchRequestId: 0,
     lastUserOpenedAt: null,
     updatedBy: null,
     updatedAt: new Date().toISOString(),
@@ -369,6 +373,44 @@ export class SyncSupervisor {
     }
   }
 
+  private triggerImmediateComplyForceFetch() {
+    if (process.env.VERCEL || !this.runnerInfo.onPremReachable) return;
+    if (this.complyForceFetchChild) {
+      this.pushLog('info', '[Supervisor] Comply Force Fetch already in progress on this runner.');
+      return;
+    }
+    const pyCmd = this.resolvePythonCommand();
+    const scriptPath = path.join(process.cwd(), 'sync_powerbi_relational.py');
+    this.pushLog('info', '[Supervisor] Executing immediate Comply Force Fetch (--elite-comply-once)...');
+
+    try {
+      const child = spawn(pyCmd, ['-u', scriptPath, '--elite-comply-once'], {
+        cwd: process.cwd(),
+        env: { ...process.env, PYTHONUNBUFFERED: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.complyForceFetchChild = child;
+      child.stdout?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
+          if (line.trim()) this.pushLog('info', line);
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
+          if (line.trim()) this.pushLog('error', line);
+        }
+      });
+      child.on('exit', (code) => {
+        this.complyForceFetchChild = null;
+        this.pushLog('info', `[Supervisor] Comply Force Fetch finished (exit code=${code}).`);
+        this.publishHeartbeat().catch(() => {});
+      });
+    } catch (err: any) {
+      this.complyForceFetchChild = null;
+      this.pushLog('error', `[Supervisor] Comply Force Fetch failed: ${err?.message || String(err)}`);
+    }
+  }
+
   public async loadControlState(force = false): Promise<SyncControlState> {
     if (!this.supabaseAdmin) return this.controlState;
     try {
@@ -437,6 +479,15 @@ export class SyncSupervisor {
       this.lastSeenRunNowId = this.controlState.runNowRequestId;
       if (reachable) {
         this.triggerImmediateOneOffSync();
+      }
+    }
+
+    // Handle remote Comply Force Fetch command (runs Elite-Comply export only)
+    const complyForceId = Number(this.controlState.complyForceFetchRequestId || 0);
+    if (complyForceId > this.lastSeenComplyForceFetchId) {
+      this.lastSeenComplyForceFetchId = complyForceId;
+      if (reachable) {
+        this.triggerImmediateComplyForceFetch();
       }
     }
 
@@ -637,6 +688,7 @@ export class SyncSupervisor {
     const control = await this.loadControlState();
     this.lastSeenRunNowId = control.runNowRequestId || 0;
     this.lastSeenRestartId = control.restartRequestId || 0;
+    this.lastSeenComplyForceFetchId = Number(control.complyForceFetchRequestId || 0);
 
     await this.reconcileRunnerState();
 
