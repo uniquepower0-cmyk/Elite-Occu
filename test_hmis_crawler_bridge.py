@@ -790,6 +790,195 @@ class TestHmisCrawlerBridge(unittest.TestCase):
         self.assertEqual(res["results"][0]["bed"], "Bed 316")
         self.assertFalse(res["results"][1]["ok"])
 
+    def test_close_invoice_hydrates_full_value_object_and_handles_empty_200(self) -> None:
+        bridge._hmis_employee_safe_cache.clear()
+        inv = {
+            "invoiceGuid": "inv-111",
+            "episodeGuid": "ep-222",
+            "patientName": "Test Patient",
+            "mrn": "0000040932",
+            "invoiceNo": "1440029",
+            "status": "Opened",
+            "visitTypeGuid": "Inpatient",
+        }
+        header_resp = {
+            "PatientInvoiceGUID": "inv-111",
+            "PatientAdmissionGUID": "ep-222",
+            "DateFrom": "2026-10-27T11:24:19.527",
+            "CloseDate": None,
+            "SeqID": 1440029,
+            "PatientInvoiceCode": "PI.27102026_112419",
+            "PatientInvoiceDescription": "Inpatient stay",
+            "InvoiceTotal": 14978.6,
+            "InvoiceStatus": "Opened",
+            "DoesNeedRecalculation": False,
+            "AdmittingPhysicianGUID": "doc-1",
+            "CompanyShare": 8632.695,
+            "PatientShare": 1200.0,
+            "TotalItems": 500.0,
+            "TotalServices": 14478.6,
+            "TotalPackages": 0.0,
+            "MedicalStamp": 20.0,
+            "ServiceFees": 1123.395,
+            "DiscountServiceFeesGUID": None,
+            "ServiceFeesAfterDiscount": 1123.395,
+            "DiscountServiceFeesValue": 0.0,
+            "PatientShareServiceFees": 0.0,
+            "CompanyShareServiceFees": 1123.395,
+            "PatientShareMedicalStamp": 0.0,
+            "CompanyShareMedicalStamp": 20.0,
+            "InvoiceNetAmount": 9832.695,
+            "TotalNetAmount": 9832.695,
+            "EpisodeTypeGUID": None,
+            "PaymentBy": None,
+            "Notes": "Ready to close",
+        }
+        captured_post: list[tuple[str, dict]] = []
+
+        def fake_get(path, params=None, timeout=45):
+            if "GetPatientInvoiceHeaderIfExists" in path:
+                return header_resp
+            if "GetSafeForEmployee" in path:
+                return [{"SafeGUID": "safe-999"}]
+            raise AssertionError(f"Unexpected GET: {path}")
+
+        def fake_post(path, payload, timeout=30):
+            captured_post.append((path, payload))
+            return None  # simulates HTTP 204 / empty 200 body
+
+        with (
+            patch.object(bridge, "HMIS_INVOICE_ACTIONS_DRY_RUN", False),
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok-1", "uid-1")),
+            patch.object(bridge, "_hmis_get_json", side_effect=fake_get),
+            patch.object(bridge, "_hmis_post_json", side_effect=fake_post),
+        ):
+            res = bridge.hmis_pi_execute_action(inv, "close", requested_by="chat-1")
+
+        self.assertTrue(res["ok"])
+        self.assertIn("Invoice closed successfully", res["message"])
+        self.assertEqual(len(captured_post), 1)
+        path, body = captured_post[0]
+        self.assertEqual(path, "BillingModuleRecalcNew2/api/PatientInvoice/CloseInvoice")
+        self.assertEqual(body["ID"], "ep-222")
+        self.assertEqual(body["Code"], "uid-1")
+        self.assertEqual(body["Name"], "safe-999")
+        self.assertIsNone(body["ValueObject2"])
+        vo = body["ValueObject"]
+        self.assertEqual(vo["PatientInvoiceGUID"], "inv-111")
+        self.assertEqual(vo["PatientAdmissionGUID"], "ep-222")
+        self.assertEqual(vo["DateFrom"], "2026-10-27T11:24:19.527")
+        self.assertEqual(vo["PatientInvoiceCode"], 1440029)
+        self.assertEqual(vo["InvoiceTotal"], 14978.6)
+        self.assertEqual(vo["InvoiceNetAmount"], 9832.695)
+        self.assertEqual(vo["EpisodeTypeGUID"], "Inpatient")
+        self.assertEqual(vo["PaymentBy"], "Patient")
+        self.assertEqual(vo["Notes"], "Ready to close")
+
+    def test_close_invoice_pending_resolves_missing_episode_guid(self) -> None:
+        bridge._hmis_employee_safe_cache.clear()
+        pending_inv = {
+            "invoiceGuid": "inv-pending-1",
+            "episodeGuid": "",
+            "patientName": "Pending Patient",
+            "mrn": "0000272427",
+            "invoiceNo": "PI.29122026_210850",
+            "status": "Opened",
+        }
+        captured_post: list[dict] = []
+
+        def fake_get(path, params=None, timeout=45):
+            if "GetInvoiceById" in path:
+                return {
+                    "PatientInvoiceGUID": "inv-pending-1",
+                    "PatientAdmissionGUID": "ep-resolved-9",
+                    "DateFrom": "2026-12-29T21:08:49.88",
+                    "InvoiceStatus": "Opened",
+                }
+            if "GetPatientInvoiceHeaderIfExists" in path:
+                return {
+                    "PatientInvoiceGUID": "inv-pending-1",
+                    "PatientAdmissionGUID": "ep-resolved-9",
+                    "DateFrom": "2026-12-29T21:08:49.88",
+                    "InvoiceStatus": "Opened",
+                    "InvoiceNetAmount": 3559.64,
+                    "TotalNetAmount": 3559.64,
+                }
+            if "GetSafeForEmployee" in path:
+                return []
+            raise AssertionError(f"Unexpected GET: {path}")
+
+        def fake_post(path, payload, timeout=30):
+            captured_post.append(payload)
+            return None
+
+        with (
+            patch.object(bridge, "HMIS_INVOICE_ACTIONS_DRY_RUN", False),
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok-1", "uid-1")),
+            patch.object(bridge, "_hmis_get_json", side_effect=fake_get),
+            patch.object(bridge, "_hmis_post_json", side_effect=fake_post),
+        ):
+            res = bridge.hmis_pi_execute_action(pending_inv, "close", requested_by="chat-1")
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured_post), 1)
+        self.assertEqual(captured_post[0]["ID"], "ep-resolved-9")
+        self.assertEqual(captured_post[0]["ValueObject"]["PatientAdmissionGUID"], "ep-resolved-9")
+        self.assertIsNone(captured_post[0]["Name"])
+
+    def test_hmis_post_json_extracts_inner_exception_and_handles_204_and_uid_header(self) -> None:
+        class FakeResp:
+            def __init__(self, status_code: int, text: str = "", json_body=None, reason: str = ""):
+                self.status_code = status_code
+                self.text = text
+                self._json_body = json_body
+                self.reason = reason
+
+            def json(self):
+                if isinstance(self._json_body, Exception):
+                    raise self._json_body
+                return self._json_body
+
+        sent_headers: list[dict] = []
+
+        class FakeSession:
+            def __init__(self, resp):
+                self._resp = resp
+
+            def post(self, url, json=None, headers=None, timeout=30):
+                sent_headers.append(dict(headers or {}))
+                return self._resp
+
+        # 1. HTTP 500 with nested InnerException + SQL trigger suffix
+        err_resp = FakeResp(
+            500,
+            text='{"Message":"An error has occurred."}',
+            json_body={
+                "Message": "An error has occurred.",
+                "ExceptionMessage": "An error occurred while updating the entries.",
+                "InnerException": {
+                    "ExceptionMessage": "Episode Is Opened, لا يوجد خروج طبي\r\nThe transaction ended in the trigger. The batch has been aborted."
+                },
+            },
+        )
+        with (
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok-abc", "uid-xyz")),
+            patch.object(bridge, "_hmis_get_http_session", return_value=FakeSession(err_resp)),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                bridge._hmis_post_json("BillingModuleRecalcNew2/api/PatientInvoice/CloseInvoice", {"ID": "1"})
+        self.assertEqual(str(ctx.exception), "Episode Is Opened, لا يوجد خروج طبي")
+        self.assertEqual(sent_headers[-1]["Authorization"], "Bearer tok-abc")
+        self.assertEqual(sent_headers[-1]["UID"], "uid-xyz")
+
+        # 2. HTTP 204 No Content with empty body must not raise JSONDecodeError
+        ok_204 = FakeResp(204, text="", json_body=ValueError("No JSON"))
+        with (
+            patch.object(bridge, "_hmis_get_token_info", return_value=("tok-abc", "uid-xyz")),
+            patch.object(bridge, "_hmis_get_http_session", return_value=FakeSession(ok_204)),
+        ):
+            out = bridge._hmis_post_json("BillingModuleRecalcNew2/api/PatientInvoice/CloseInvoice", {"ID": "1"})
+        self.assertIsNone(out)
+
 
 if __name__ == "__main__":
     unittest.main()

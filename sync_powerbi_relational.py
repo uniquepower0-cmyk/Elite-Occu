@@ -8985,6 +8985,15 @@ def poll_elite_comply_control(init_only: bool = False) -> None:
             log(f"[Elite-Comply] Control poll warning (#{_ec_poll_fail_count}): {err}", level="warning")
 
 
+def _normalize_elite_comply_db_column_mode(column_mode: str) -> str:
+    """Maps progressive fallback modes to values allowed by bridge_occupancy_feeds.column_mode CHECK constraint."""
+    if column_mode in ("elite_comply", "standard_40", "fallback_visual"):
+        return column_mode
+    if column_mode.startswith("elite_comply_"):
+        return "elite_comply"
+    return "standard_40"
+
+
 def run_elite_comply_sync_job(
     force: bool = False,
     dry_run: bool = False,
@@ -9046,7 +9055,7 @@ def run_elite_comply_sync_job(
             "sha256": sha256_hex,
             "byte_size": len(xlsx_bytes),
             "row_count": row_count,
-            "column_mode": column_mode,
+            "column_mode": _normalize_elite_comply_db_column_mode(column_mode),
             "status": "ready",
             "error_message": None,
             "fetched_at": now_iso,
@@ -9320,22 +9329,74 @@ def _hmis_get_token(force_refresh: bool = False) -> str:
     return tok
 
 
+def _hmis_extract_error_message(res: requests.Response) -> str:
+    """Extracts the deepest HMIS ExceptionMessage/Message (matching PatientInvoice.js getErrorMessage)."""
+    raw_text = (res.text or "").strip()
+    obj: Any = None
+    if raw_text:
+        try:
+            obj = res.json()
+        except Exception:
+            obj = None
+    if isinstance(obj, dict):
+        cur: Any = obj
+        message = ""
+        seen_ids: set[int] = set()
+        while isinstance(cur, dict) and id(cur) not in seen_ids:
+            seen_ids.add(id(cur))
+            exc_msg = str(cur.get("ExceptionMessage") or "").strip()
+            msg = str(cur.get("Message") or "").strip()
+            if exc_msg:
+                message = exc_msg
+            elif msg and msg != "An error has occurred.":
+                message = msg
+            cur = cur.get("InnerException")
+        if message:
+            message = re.split(r"[\r\n]+", message)[0]
+            message = re.sub(r"\s*The transaction ended in the trigger\.?", "", message, flags=re.I)
+            message = re.sub(r"\s*The batch has been aborted\.?", "", message, flags=re.I).strip()
+            if message:
+                return message
+    if raw_text:
+        return f"HTTP {res.status_code}: {raw_text[:200]}"
+    return f"HTTP {res.status_code} {res.reason or 'Error'}"
+
+
+def _hmis_safe_parse_json(res: requests.Response) -> Any:
+    """Parses JSON body safely, returning None on HTTP 204 / empty 2xx responses."""
+    if res.status_code == 204 or not (res.text or "").strip():
+        return None
+    try:
+        return res.json()
+    except Exception:
+        return (res.text or "").strip()
+
+
+def _hmis_build_auth_headers(force_refresh: bool = False) -> dict[str, str]:
+    tok, uid = _hmis_get_token_info(force_refresh=force_refresh)
+    headers = {"Authorization": f"Bearer {tok}"}
+    if uid:
+        headers["UID"] = uid
+    return headers
+
+
 def _hmis_get_json(rel_path: str, params: Optional[dict[str, Any]] = None, timeout: int = 45) -> Any:
     url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
     sess = _hmis_get_http_session()
     last_exc: Optional[Exception] = None
     for attempt in range(2):
         try:
-            tok = _hmis_get_token(force_refresh=False)
-            res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+            headers = _hmis_build_auth_headers(force_refresh=False)
+            res = sess.get(url, params=params, headers=headers, timeout=timeout)
             if res.status_code == 401:
-                tok = _hmis_get_token(force_refresh=True)
-                res = sess.get(url, params=params, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+                headers = _hmis_build_auth_headers(force_refresh=True)
+                res = sess.get(url, params=params, headers=headers, timeout=timeout)
             if res.status_code in (502, 503, 504) and attempt == 0:
                 time.sleep(1.5)
                 continue
-            res.raise_for_status()
-            return res.json()
+            if res.status_code >= 400:
+                raise RuntimeError(_hmis_extract_error_message(res))
+            return _hmis_safe_parse_json(res)
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
             last_exc = exc
             if attempt == 0:
@@ -9351,13 +9412,14 @@ def _hmis_get_json(rel_path: str, params: Optional[dict[str, Any]] = None, timeo
 def _hmis_post_json(rel_path: str, payload: dict[str, Any], timeout: int = 30) -> Any:
     url = f"{HMIS_BASE_URL}/{rel_path.lstrip('/')}"
     sess = _hmis_get_http_session()
-    tok = _hmis_get_token(force_refresh=False)
-    res = sess.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
+    headers = _hmis_build_auth_headers(force_refresh=False)
+    res = sess.post(url, json=payload, headers=headers, timeout=timeout)
     if res.status_code == 401:
-        tok = _hmis_get_token(force_refresh=True)
-        res = sess.post(url, json=payload, headers={"Authorization": f"Bearer {tok}"}, timeout=timeout)
-    res.raise_for_status()
-    return res.json()
+        headers = _hmis_build_auth_headers(force_refresh=True)
+        res = sess.post(url, json=payload, headers=headers, timeout=timeout)
+    if res.status_code >= 400:
+        raise RuntimeError(_hmis_extract_error_message(res))
+    return _hmis_safe_parse_json(res)
 
 
 def _hmis_fetch_logo_data_uri() -> str:
@@ -13168,6 +13230,10 @@ def _hmis_pi_enrich_beds(invoices: list[dict[str, Any]]) -> list[dict[str, Any]]
                 or by_mrn.get(hmis_normalize_mrn_core(inv.get("mrn") or ""))
             )
             if m:
+                if not inv.get("episodeGuid") and m.get("episodeGuid"):
+                    inv["episodeGuid"] = str(m.get("episodeGuid") or "").strip()
+                if not inv.get("patientGuid") and m.get("patientGuid"):
+                    inv["patientGuid"] = str(m.get("patientGuid") or "").strip()
                 if not inv.get("bed"):
                     inv["bed"] = str(m.get("bed") or "").strip()
                 if not inv.get("structure"):
@@ -13606,6 +13672,86 @@ _HMIS_INVOICE_ACTION_LABELS: Final[dict[str, str]] = {
 }
 
 
+_hmis_employee_safe_cache: dict[str, Optional[str]] = {}
+
+
+def _hmis_get_employee_safe_guid(uid: str) -> Optional[str]:
+    """Resolves the employee's default SafeGUID via GetSafeForEmployee (cached per uid)."""
+    if not uid:
+        return None
+    if uid in _hmis_employee_safe_cache:
+        return _hmis_employee_safe_cache[uid]
+    safe_guid: Optional[str] = None
+    try:
+        rows = _hmis_get_json("BillingModule/api/PatientInvoice/GetSafeForEmployee", {"employeeGUID": uid}, timeout=15)
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            val = str(rows[0].get("SafeGUID") or "").strip()
+            safe_guid = val or None
+    except Exception:
+        safe_guid = None
+    _hmis_employee_safe_cache[uid] = safe_guid
+    return safe_guid
+
+
+def _hmis_build_close_invoice_payload(
+    eguid: str,
+    iguid: str,
+    uid: str,
+    safe_guid: Optional[str],
+    inv: dict[str, Any],
+    hdr: dict[str, Any],
+) -> dict[str, Any]:
+    """Builds the full CloseInvoice payload matching BillingModule PatientInvoice.prototype.CloseInvoice."""
+    inv_no = str(inv.get("invoiceNo") or "").strip()
+    is_er_inv = bool(inv.get("isEr")) or _hmis_is_er_case(
+        inv.get("structure"), inv.get("bed"), inv.get("visitTypeGuid") or hdr.get("EpisodeTypeGUID") or hdr.get("VisitTypeGUID")
+    )
+    ep_type = (
+        hdr.get("EpisodeTypeGUID")
+        or inv.get("visitTypeGuid")
+        or ("ER" if is_er_inv else "Inpatient")
+    )
+    return {
+        "ID": eguid,
+        "Code": uid,
+        "Name": safe_guid,
+        "ValueList": [],
+        "ValueObject": {
+            "PatientInvoiceGUID": iguid or hdr.get("PatientInvoiceGUID") or hdr.get("InvoiceGUID"),
+            "DateFrom": hdr.get("DateFrom") or inv.get("date"),
+            "CloseDate": hdr.get("CloseDate"),
+            "PhysicianPayAll": hdr.get("PhysicianPayAll"),
+            "PatientAdmissionGUID": hdr.get("PatientAdmissionGUID") or eguid,
+            "PatientInvoiceCode": hdr.get("SeqID") or hdr.get("PatientInvoiceCode") or inv_no or None,
+            "PatientInvoiceDescription": hdr.get("PatientInvoiceDescription"),
+            "InvoiceTotal": hdr.get("InvoiceTotal"),
+            "InvoiceStatus": hdr.get("InvoiceStatus") or inv.get("status") or "Opened",
+            "DoesNeedRecalculation": hdr.get("DoesNeedRecalculation"),
+            "AdmittingPhysicianGUID": hdr.get("AdmittingPhysicianGUID"),
+            "CompanyShare": hdr.get("CompanyShare"),
+            "PatientShare": hdr.get("PatientShare"),
+            "TotalItems": hdr.get("TotalItems"),
+            "TotalServices": hdr.get("TotalServices"),
+            "TotalPackages": hdr.get("TotalPackages"),
+            "MedicalStamp": hdr.get("MedicalStamp"),
+            "ServiceFees": hdr.get("ServiceFees"),
+            "DiscountServiceFeesGUID": hdr.get("DiscountServiceFeesGUID"),
+            "ServiceFeesAfterDiscount": hdr.get("ServiceFeesAfterDiscount"),
+            "DiscountServiceFeesValue": hdr.get("DiscountServiceFeesValue"),
+            "PatientShareServiceFees": hdr.get("PatientShareServiceFees"),
+            "CompanyShareServiceFees": hdr.get("CompanyShareServiceFees"),
+            "PatientShareMedicalStamp": hdr.get("PatientShareMedicalStamp"),
+            "CompanyShareMedicalStamp": hdr.get("CompanyShareMedicalStamp"),
+            "InvoiceNetAmount": hdr.get("InvoiceNetAmount"),
+            "TotalNetAmount": hdr.get("TotalNetAmount"),
+            "EpisodeTypeGUID": ep_type,
+            "PaymentBy": hdr.get("PaymentBy") or "Patient",
+            "Notes": hdr.get("Notes"),
+        },
+        "ValueObject2": None,
+    }
+
+
 def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str = "") -> dict[str, Any]:
     """Executes Approve / Close / Reopen / Accountant / FullRecalc / PartialRecalc on live HMIS Billing."""
     t0 = time.monotonic()
@@ -13616,15 +13762,29 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
     mrn = str(inv.get("mrn") or "N/A").strip()
     pname = str(inv.get("patientName") or mrn).strip()
     inv_no = str(inv.get("invoiceNo") or "").strip()
+    cached_hdr: dict[str, Any] = {}
 
     if act not in _HMIS_INVOICE_ACTION_LABELS:
         return {"ok": False, "dryRun": False, "actionLabel": label, "patientName": pname, "mrn": mrn, "invoiceNo": inv_no, "message": f"Unsupported action: {act}"}
-    if not iguid and eguid and act in ("approve", "full_recalc", "partial_recalc", "accountant"):
+    if not eguid and iguid and act in ("close", "reopen"):
+        try:
+            inv_lookup = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceById", {"admissionGUIDOrInvoiceGUID": iguid}, timeout=30)
+            if isinstance(inv_lookup, list) and inv_lookup:
+                inv_lookup = inv_lookup[0]
+            if isinstance(inv_lookup, dict):
+                cached_hdr = inv_lookup
+                eguid = str(inv_lookup.get("PatientAdmissionGUID") or inv_lookup.get("AdmissionGUID") or inv_lookup.get("EpisodeGUID") or "").strip()
+                if not iguid:
+                    iguid = str(inv_lookup.get("PatientInvoiceGUID") or inv_lookup.get("InvoiceGUID") or "").strip()
+        except Exception:
+            pass
+    if not iguid and eguid and act in ("approve", "close", "full_recalc", "partial_recalc", "accountant"):
         try:
             hdr_lookup = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=30)
             if isinstance(hdr_lookup, list) and hdr_lookup:
                 hdr_lookup = hdr_lookup[0]
             if isinstance(hdr_lookup, dict):
+                cached_hdr = hdr_lookup
                 iguid = str(hdr_lookup.get("PatientInvoiceGUID") or hdr_lookup.get("InvoiceGUID") or "").strip()
         except Exception:
             pass
@@ -13644,11 +13804,36 @@ def hmis_pi_execute_action(inv: dict[str, Any], action: str, requested_by: str =
             _hmis_get_json("BillingModule/api/PatientInvoice/ApproveInvoice", {"invoiceGUID": iguid, "userId": uid, "action": "Approve"}, timeout=30)
             msg = "Invoice approved successfully."
         elif act == "close":
+            hdr = cached_hdr
+            if not hdr or "InvoiceNetAmount" not in hdr:
+                try:
+                    hdr_live = _hmis_get_json("BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists", {"admissionGUID": eguid}, timeout=30)
+                    if isinstance(hdr_live, list) and hdr_live:
+                        hdr_live = hdr_live[0]
+                    if isinstance(hdr_live, dict):
+                        hdr = hdr_live
+                        if not iguid:
+                            iguid = str(hdr_live.get("PatientInvoiceGUID") or hdr_live.get("InvoiceGUID") or "").strip()
+                except Exception:
+                    pass
+            if not hdr and (iguid or eguid):
+                try:
+                    hdr_fb = _hmis_get_json("BillingModule/api/PatientInvoice/GetInvoiceById", {"admissionGUIDOrInvoiceGUID": iguid or eguid}, timeout=30)
+                    if isinstance(hdr_fb, list) and hdr_fb:
+                        hdr_fb = hdr_fb[0]
+                    if isinstance(hdr_fb, dict):
+                        hdr = hdr_fb
+                except Exception:
+                    pass
+            safe_guid = _hmis_get_employee_safe_guid(uid)
+            close_payload = _hmis_build_close_invoice_payload(eguid, iguid, uid, safe_guid, inv, hdr if isinstance(hdr, dict) else {})
             _hmis_post_json(
                 "BillingModuleRecalcNew2/api/PatientInvoice/CloseInvoice",
-                {"ID": eguid, "Code": uid, "Name": None, "ValueList": [], "ValueObject": {"PatientInvoiceGUID": iguid}},
+                close_payload,
                 timeout=45,
             )
+            with _hmis_cache_lock:
+                _hmis_episode_cache.clear()
             msg = "Invoice closed successfully."
         elif act == "reopen":
             _hmis_get_json(

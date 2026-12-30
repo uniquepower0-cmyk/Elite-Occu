@@ -134,6 +134,14 @@ class TestComplyForceFetchControl(unittest.TestCase):
             bridge.poll_standalone_control(init_only=False)
             mock_run_comply.assert_called_once()
 
+    def test_db_column_mode_normalization_avoids_check_violation(self):
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("elite_comply"), "elite_comply")
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("elite_comply_vte_nutr"), "elite_comply")
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("elite_comply_vte_only"), "elite_comply")
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("elite_comply_nutr_only"), "elite_comply")
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("standard_40"), "standard_40")
+        self.assertEqual(bridge._normalize_elite_comply_db_column_mode("fallback_visual"), "fallback_visual")
+
 
 if __name__ == "__main__":
     unittest.main()
