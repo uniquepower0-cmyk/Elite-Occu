@@ -136,6 +136,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function parseRetryAfterMs(response: Response, maxMs = 10_000): number | null {
+  const header = response.headers?.get?.('retry-after');
+  if (!header) return null;
+  const trimmed = header.trim();
+  const asSeconds = Number(trimmed);
+  if (Number.isFinite(asSeconds) && asSeconds >= 0) {
+    return Math.min(maxMs, Math.max(250, Math.round(asSeconds * 1000)));
+  }
+  const asDate = Date.parse(trimmed);
+  if (Number.isFinite(asDate)) {
+    const delta = asDate - Date.now();
+    if (delta > 0) return Math.min(maxMs, Math.max(250, delta));
+  }
+  return null;
+}
+
 export interface GreenApiChatHistoryMessage {
   type?: string;
   idMessage?: string;
@@ -158,7 +174,12 @@ export interface GreenApiServiceOptions {
   role?: 'listener' | 'sender';
   defaultChannels?: WhatsAppRecipientChannel[];
   env?: Record<string, string | undefined>;
+  stateCacheTtlMs?: number;
+  retryBaseDelayMs?: number;
 }
+
+const DEFAULT_STATE_CACHE_TTL_MS = 60_000;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1_500;
 
 export class GreenApiService {
   private instanceIdEnvKey: string;
@@ -166,6 +187,9 @@ export class GreenApiService {
   private role: 'listener' | 'sender';
   private defaultChannels: WhatsAppRecipientChannel[];
   private customEnv?: Record<string, string | undefined>;
+  private stateCacheTtlMs: number;
+  private retryBaseDelayMs: number;
+  private authorizedStateCache: { instanceId: string; expiresAt: number } | null = null;
 
   constructor(options: GreenApiServiceOptions = {}) {
     this.instanceIdEnvKey = options.instanceIdEnvKey || 'GREEN_API_INSTANCE_ID';
@@ -173,6 +197,20 @@ export class GreenApiService {
     this.role = options.role || 'listener';
     this.defaultChannels = options.defaultChannels || ALL_WHATSAPP_RECIPIENT_CHANNELS;
     this.customEnv = options.env;
+    this.stateCacheTtlMs = options.stateCacheTtlMs ?? DEFAULT_STATE_CACHE_TTL_MS;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  }
+
+  public clearStateCache(): void {
+    this.authorizedStateCache = null;
+  }
+
+  private computeRetryDelayMs(attempt: number, retryAfterMs?: number | null): number {
+    if (retryAfterMs !== null && retryAfterMs !== undefined && Number.isFinite(retryAfterMs)) {
+      return retryAfterMs;
+    }
+    if (this.retryBaseDelayMs <= 0) return 0;
+    return Math.min(10_000, this.retryBaseDelayMs * Math.pow(2, Math.max(0, attempt - 1)));
   }
 
   private getEnv(): Record<string, string | undefined> {
@@ -212,21 +250,66 @@ export class GreenApiService {
 
   /**
    * Checks whether the Green API WhatsApp instance is currently authorized and connected.
+   * Caches a healthy 'authorized' result for 60s (per instance) and retries on HTTP 429 / transient errors.
    */
-  public async getStateInstance(): Promise<string> {
+  public async getStateInstance(options?: { force?: boolean; retries?: number }): Promise<string> {
     const instanceId = this.getInstanceId();
     const apiToken = this.getApiToken();
     if (!instanceId || !apiToken) {
       return 'notConfigured';
     }
-    const url = `https://api.green-api.com/waInstance${instanceId}/getStateInstance/${apiToken}`;
-    const response = await fetch(url, { method: 'GET' });
-    if (!response.ok) {
-      const errorText = await response.text().catch(() => '');
-      throw new Error(`Green API state check HTTP ${response.status}: ${errorText}`);
+
+    const force = Boolean(options?.force);
+    const now = Date.now();
+    if (
+      !force &&
+      this.stateCacheTtlMs > 0 &&
+      this.authorizedStateCache &&
+      this.authorizedStateCache.instanceId === instanceId &&
+      now < this.authorizedStateCache.expiresAt
+    ) {
+      return 'authorized';
     }
-    const data = (await response.json()) as { stateInstance?: string };
-    return String(data?.stateInstance || 'unknown');
+
+    const retries = options?.retries ?? 2;
+    const url = `https://api.green-api.com/waInstance${instanceId}/getStateInstance/${apiToken}`;
+
+    for (let attempt = 1; attempt <= retries + 1; attempt++) {
+      let retryAfterMs: number | null = null;
+      let retryable = true;
+      try {
+        const response = await fetch(url, { method: 'GET' });
+        if (!response.ok) {
+          const errorText = await response.text().catch(() => '');
+          retryAfterMs = response.status === 429 ? parseRetryAfterMs(response) : null;
+          retryable = response.status === 429 || response.status >= 500;
+          throw new Error(`Green API state check HTTP ${response.status}: ${errorText}`);
+        }
+        const data = (await response.json()) as { stateInstance?: string };
+        const state = String(data?.stateInstance || 'unknown');
+        if (state === 'authorized' && this.stateCacheTtlMs > 0) {
+          this.authorizedStateCache = {
+            instanceId,
+            expiresAt: Date.now() + this.stateCacheTtlMs,
+          };
+        } else {
+          this.authorizedStateCache = null;
+        }
+        return state;
+      } catch (err: any) {
+        if (retryable && attempt <= retries) {
+          const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
+          console.warn(
+            `[GreenApiService:${this.role}] getStateInstance attempt ${attempt} failed: ${err?.message || err}. Retrying in ${delayMs}ms...`
+          );
+          if (delayMs > 0) await sleep(delayMs);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    throw new Error('Green API state check failed after retries.');
   }
 
   /**
@@ -289,6 +372,7 @@ export class GreenApiService {
     }
 
     for (let attempt = 1; attempt <= retries + 1; attempt++) {
+      let retryAfterMs: number | null = null;
       try {
         const response = await fetch(url, {
           method: 'POST',
@@ -297,6 +381,10 @@ export class GreenApiService {
 
         if (!response.ok) {
           const errorText = await response.text();
+          if (response.status === 401 || response.status === 403) {
+            this.authorizedStateCache = null;
+          }
+          retryAfterMs = response.status === 429 ? parseRetryAfterMs(response) : null;
           throw new Error(`Green API HTTP ${response.status}: ${errorText}`);
         }
 
@@ -307,8 +395,9 @@ export class GreenApiService {
         return { idMessage: data.idMessage };
       } catch (err: any) {
         if (attempt <= retries) {
-          console.warn(`[GreenApiService:${this.role}] Upload attempt ${attempt} failed for ${options.fileName}: ${err.message}. Retrying in 1s...`);
-          await sleep(1000 * attempt);
+          const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
+          console.warn(`[GreenApiService:${this.role}] Upload attempt ${attempt} failed for ${options.fileName}: ${err.message}. Retrying in ${delayMs}ms...`);
+          if (delayMs > 0) await sleep(delayMs);
         } else {
           throw err;
         }
@@ -397,6 +486,7 @@ export class GreenApiService {
     const url = `https://api.green-api.com/waInstance${instanceId}/sendMessage/${apiToken}`;
 
     for (let attempt = 1; attempt <= retries + 1; attempt++) {
+      let retryAfterMs: number | null = null;
       try {
         const response = await fetch(url, {
           method: 'POST',
@@ -407,6 +497,10 @@ export class GreenApiService {
 
         if (!response.ok) {
           const errorText = await response.text().catch(() => '');
+          if (response.status === 401 || response.status === 403) {
+            this.authorizedStateCache = null;
+          }
+          retryAfterMs = response.status === 429 ? parseRetryAfterMs(response) : null;
           throw new Error(`Green API HTTP ${response.status}: ${errorText}`);
         }
 
@@ -417,8 +511,9 @@ export class GreenApiService {
         return { idMessage: data.idMessage };
       } catch (err: any) {
         if (attempt <= retries) {
-          console.warn(`[GreenApiService:${this.role}] sendTextMessage attempt ${attempt} failed for ${chatId}: ${err.message}. Retrying in ${attempt}s...`);
-          await sleep(1000 * attempt);
+          const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
+          console.warn(`[GreenApiService:${this.role}] sendTextMessage attempt ${attempt} failed for ${chatId}: ${err.message}. Retrying in ${delayMs}ms...`);
+          if (delayMs > 0) await sleep(delayMs);
         } else {
           throw err;
         }

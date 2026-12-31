@@ -818,7 +818,7 @@ describe('OR to Room Transfer Notifier', () => {
       expect(cathKeys.some((k) => orKeys.includes(k))).toBe(false);
     });
 
-    it('sends standard Doctor Call + VIP return (Deputy + Elite Buzz) for VIP Endoscopy return and never sends VIP Moved to Endoscopy', async () => {
+    it('sends VIP Moved to Endoscopy/Cath Lab (Deputy + Elite Buzz) AND standard Doctor Call + VIP return for Endoscopy', async () => {
       const sendFn = vi.fn().mockResolvedValue(undefined);
       const res = await notifyOrToRoomTransfers({
         transfers: [
@@ -838,6 +838,13 @@ describe('OR to Room Transfer Notifier', () => {
             physician: 'Khaled Mansour',
             contractor: 'Cash',
           },
+          {
+            name: 'عوض قاسم يادم القاسي',
+            mrn: '280356',
+            fromRoom: 'ICU Bed 4',
+            toRoom: 'Cath Lab Operation Theatre',
+            direction: 'room_to_or',
+          },
         ],
         notifiedKeys: [],
         enabled: true,
@@ -849,13 +856,17 @@ describe('OR to Room Transfer Notifier', () => {
         sendFn,
       });
 
-      // Only the return should send (1 Doctor Call + 1 VIP Deputy/Elite Buzz = 2 calls; room_to_or ignored for Endoscopy)
-      expect(res.sentCount).toBe(1);
-      expect(sendFn).toHaveBeenCalledTimes(2);
-      expect(sendFn.mock.calls[0][1]).toEqual(['doctor_call@g.us']);
-      expect(sendFn.mock.calls[0][0]).toContain('🩺 *Endoscopy to Room Transfer Notification*');
-      expect(sendFn.mock.calls[1][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
-      expect(sendFn.mock.calls[1][0]).toContain('👑 *VIP Patient Returned from Endoscopy*');
+      // VIP Moved to Endoscopy (1) + Endoscopy Return (Doctor Call + VIP Deputy/Elite Buzz = 2 calls, 1 event) + VIP Moved to Cath Lab (1)
+      expect(res.sentCount).toBe(3);
+      expect(sendFn).toHaveBeenCalledTimes(4);
+      expect(sendFn.mock.calls[0][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
+      expect(sendFn.mock.calls[0][0]).toContain('👑 *VIP Patient Moved to Endoscopy*');
+      expect(sendFn.mock.calls[1][1]).toEqual(['doctor_call@g.us']);
+      expect(sendFn.mock.calls[1][0]).toContain('🩺 *Endoscopy to Room Transfer Notification*');
+      expect(sendFn.mock.calls[2][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
+      expect(sendFn.mock.calls[2][0]).toContain('👑 *VIP Patient Returned from Endoscopy*');
+      expect(sendFn.mock.calls[3][1]).toEqual(['deputy@g.us', 'elite_buzz@g.us']);
+      expect(sendFn.mock.calls[3][0]).toContain('👑 *VIP Patient Moved to Cath Lab*');
     });
   });
 

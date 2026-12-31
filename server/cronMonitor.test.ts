@@ -5,6 +5,7 @@ import {
   buildEmptyProcedureWhatsAppNotice,
   buildEmptyOpdWhatsAppNotice,
   buildMorning9amItems,
+  buildEarlyDischarge215amItems,
   buildNight1150pmItems,
   buildMidnight1230amVipSbarItems,
   extractSbarAuthorAndTimestamp,
@@ -53,7 +54,12 @@ describe('cronMonitorService', () => {
     );
   });
 
-  it('configures 9:00 AM bundle and 11:50 PM bundle according to final schedule and recipient routing', () => {
+  it('configures 2:15 AM, 9:00 AM, and 11:50 PM bundles according to final schedule and recipient routing', () => {
+    const earlyDischarge = buildEarlyDischarge215amItems();
+    expect(earlyDischarge).toEqual([
+      { key: 'early_discharge_cases', dayMode: 'today', targets: ['elite_buzz', 'doctor_call'] },
+    ]);
+
     const morning = buildMorning9amItems();
     expect(morning).toEqual([
       { key: 'vip_sbar_text', dayMode: 'today', targets: ['deputy'] },
@@ -64,7 +70,6 @@ describe('cronMonitorService', () => {
     expect(byKey).toEqual({
       combined_sheets: 'today',
       insured_non_cash: 'today',
-      early_discharge_cases: 'tomorrow',
       simple_or_list: 'tomorrow',
       endoscopy_list: 'tomorrow',
       cathlab_list: 'tomorrow',
@@ -77,7 +82,6 @@ describe('cronMonitorService', () => {
     expect(targetsByKey).toEqual({
       combined_sheets: ['deputy'],
       insured_non_cash: ['elite_buzz'],
-      early_discharge_cases: ['elite_buzz', 'doctor_call'],
       simple_or_list: ['deputy', 'doctor_call'],
       endoscopy_list: ['deputy'],
       cathlab_list: ['deputy'],

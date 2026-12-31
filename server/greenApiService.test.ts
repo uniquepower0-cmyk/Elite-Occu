@@ -136,4 +136,53 @@ describe('GreenApiService dual-instance strict mode & recipient routing', () => 
     expect(sentCalls.filter((c) => c.chatId === 'elite@g.us')).toHaveLength(1);
     expect(sentCalls.filter((c) => c.chatId === 'doctor@g.us')).toHaveLength(2);
   });
+
+  it('caches authorized getStateInstance for 60s and retries HTTP 429 before succeeding', async () => {
+    const env = {
+      GREEN_API_SENDER_INSTANCE_ID: 'sender-429',
+      GREEN_API_SENDER_TOKEN: 'sender-token',
+      GREEN_API_DEPUTY_CHAT_ID: 'deputy@c.us',
+    };
+
+    const sender = new GreenApiService({
+      instanceIdEnvKey: 'GREEN_API_SENDER_INSTANCE_ID',
+      tokenEnvKey: 'GREEN_API_SENDER_TOKEN',
+      role: 'sender',
+      env,
+      stateCacheTtlMs: 60_000,
+      retryBaseDelayMs: 0,
+    });
+
+    let stateAttempts = 0;
+    let sendAttempts = 0;
+    const fetchMock = vi.fn(async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes('/getStateInstance/')) {
+        stateAttempts++;
+        if (stateAttempts === 1) {
+          return new Response('rate limited', { status: 429 });
+        }
+        return new Response(JSON.stringify({ stateInstance: 'authorized' }), { status: 200 });
+      }
+      if (u.includes('/sendMessage/')) {
+        sendAttempts++;
+        if (sendAttempts === 1) {
+          return new Response('rate limited', { status: 429 });
+        }
+        return new Response(JSON.stringify({ idMessage: `msg-${sendAttempts}` }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const r1 = await sender.broadcastTextMessage('Alert 1', ['deputy@c.us']);
+    const r2 = await sender.broadcastTextMessage('Alert 2', ['deputy@c.us']);
+
+    expect(r1[0].success).toBe(true);
+    expect(r2[0].success).toBe(true);
+    // 1st broadcast: 429 + retry OK (2 state calls). 2nd broadcast: served from 60s cache (0 new state calls).
+    expect(stateAttempts).toBe(2);
+    // 1st message: 429 + retry OK (2 calls). 2nd message: OK (1 call).
+    expect(sendAttempts).toBe(3);
+  });
 });

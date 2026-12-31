@@ -618,8 +618,55 @@ _in_memory_inpatient_rooms: dict[str, dict[str, Any]] = {}
 _in_memory_er_beds: dict[str, dict[str, Any]] = {}
 _in_memory_or_watcher_sent_at: dict[str, int] = {}
 _in_memory_vip_cases_text: str = ""
+_in_memory_vip_cases_updated_at: str = ""
 _or_watcher_state_loaded: bool = False
 _or_watcher_busy: bool = False
+
+
+def _refresh_vip_cases_text_if_changed() -> bool:
+    """Lightweight 3-min watcher check: fetches settings/vip_cases only when updated_at changed."""
+    global _in_memory_vip_cases_text, _in_memory_vip_cases_updated_at
+    if not SUPABASE_REST_URL or not SUPABASE_KEY:
+        return False
+    try:
+        headers = {
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+        }
+        ts_res = requests.get(
+            f"{SUPABASE_REST_URL}?path=eq.settings/vip_cases&select=updated_at",
+            headers=headers,
+            timeout=6,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if ts_res.status_code != 200:
+            return False
+        ts_rows = ts_res.json() or []
+        remote_ts = str(ts_rows[0].get("updated_at") or "") if ts_rows else ""
+        if _in_memory_vip_cases_text.strip() and remote_ts and remote_ts == _in_memory_vip_cases_updated_at:
+            return False
+        full_res = requests.get(
+            f"{SUPABASE_REST_URL}?path=eq.settings/vip_cases&select=data,updated_at",
+            headers=headers,
+            timeout=8,
+            verify=SUPABASE_SSL_VERIFY,
+        )
+        if full_res.status_code != 200:
+            return False
+        rows = full_res.json() or []
+        if not rows:
+            return False
+        node_data = rows[0].get("data")
+        new_text = str(node_data.get("text") or "") if isinstance(node_data, dict) else ""
+        new_ts = str(rows[0].get("updated_at") or remote_ts)
+        changed = new_text.strip() != _in_memory_vip_cases_text.strip()
+        if new_text.strip():
+            _in_memory_vip_cases_text = new_text
+        if new_ts:
+            _in_memory_vip_cases_updated_at = new_ts
+        return changed
+    except Exception:
+        return False
 
 _ARABIC_VIP_TITLES: Final[set[str]] = {
     "الافندي", "افندي", "الدكتور", "دكتور", "الدكتوره", "دكتوره",
@@ -668,8 +715,14 @@ def is_local_vip_candidate(patient_name: str, vip_text: str = "") -> bool:
         return False
 
     def _vip_words(n: str) -> list[str]:
-        norm = normalize_arabic_name(n)
+        # Align with src/logic/vip.ts normalizeArabicVipName (ؤ->و, ئ->ي, ٱ->ا, compound joins)
+        raw = str(n or "").lower().strip()
+        raw = raw.replace("ٱ", "ا").replace("ؤ", "و").replace("ئ", "ي")
+        norm = normalize_arabic_name(raw)
         norm = re.sub(r"^(ابن|ابنه|بنت|طفل|طفله|حاله|حالة)\s+", "", norm).strip()
+        norm = re.sub(r"(^|\s)ابن\s+(\S+)", r"\1ابن\2", norm)
+        norm = re.sub(r"(^|\s)بن\s+(\S+)", r"\1بن\2", norm)
+        norm = re.sub(r"(^|\s)(\S+)\s+الدين(?=\s|$)", r"\1\2الدين", norm)
         words = [w for w in norm.split() if len(w) >= 2]
         while len(words) > 1 and words[0] in _ARABIC_VIP_TITLES:
             words.pop(0)
@@ -801,11 +854,21 @@ def detect_fast_vip_admissions_and_discharges(
         return [], []
 
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cairo_dt = datetime.datetime.fromtimestamp(
+        cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+    )
     today_cairo = str(cairo_date_str or "").strip()
     if not today_cairo:
-        today_cairo = datetime.datetime.fromtimestamp(
-            cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
-        ).strftime("%Y-%m-%d")
+        today_cairo = cairo_dt.strftime("%Y-%m-%d")
+    in_midnight_grace = (cairo_dt.hour == 0 and cairo_dt.minute <= 30)
+    yesterday_cairo = ""
+    if in_midnight_grace:
+        try:
+            yesterday_cairo = (
+                datetime.date.fromisoformat(today_cairo) - datetime.timedelta(days=1)
+            ).isoformat()
+        except ValueError:
+            yesterday_cairo = ""
 
     prev_map = _prune_or_sightings(prev_inpatient_rooms, now_ms=cur_ms, ttl_ms=ttl_ms)
     or_map = _prune_or_sightings(prev_sightings, now_ms=cur_ms, ttl_ms=ttl_ms)
@@ -876,10 +939,12 @@ def detect_fast_vip_admissions_and_discharges(
             # Never emit admission for a patient already flagged as FinancialDischarge in HMIS
             if p_key in hmis_pending_keys or any(is_name_match(name, hn) for hn in hmis_pending_names):
                 continue
-            # Guard: when admission_date is available, ONLY admit if admitted today (Cairo)
+            # Guard: when admission_date is available, ONLY admit if admitted today (Cairo),
+            # or yesterday during the 00:00-00:30 Cairo midnight grace window (e.g. 23:55 -> 00:02).
             adm_date = str(getattr(rec, "admission_date", "") or "").strip()
             if adm_date and not is_date_today_cairo(adm_date, today_cairo):
-                continue
+                if not (yesterday_cairo and is_date_today_cairo(adm_date, yesterday_cairo)):
+                    continue
             was_prev = (p_key in prev_map) or any(is_name_match(name, pn) for pn in prev_names)
             was_in_or = (p_key in or_map) or any(is_name_match(name, on) for on in or_names)
             if not was_prev and not was_in_or:
@@ -1023,11 +1088,21 @@ def detect_fast_vip_er_admissions_and_discharges(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Detects VIP ER admissions and discharges (FinancialDischarge or bed vacated only) from HMIS Nurse Portal."""
     cur_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cairo_dt = datetime.datetime.fromtimestamp(
+        cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
+    )
     today_cairo = str(cairo_date_str or "").strip()
     if not today_cairo:
-        today_cairo = datetime.datetime.fromtimestamp(
-            cur_ms / 1000.0, tz=datetime.timezone(datetime.timedelta(hours=2))
-        ).strftime("%Y-%m-%d")
+        today_cairo = cairo_dt.strftime("%Y-%m-%d")
+    in_midnight_grace = (cairo_dt.hour == 0 and cairo_dt.minute <= 30)
+    yesterday_cairo = ""
+    if in_midnight_grace:
+        try:
+            yesterday_cairo = (
+                datetime.date.fromisoformat(today_cairo) - datetime.timedelta(days=1)
+            ).isoformat()
+        except ValueError:
+            yesterday_cairo = ""
 
     prev_map = _prune_or_sightings(prev_er_beds, now_ms=cur_ms, ttl_ms=ttl_ms)
     curr_map: dict[str, dict[str, Any]] = {}
@@ -1594,7 +1669,9 @@ def _build_local_or_transfer_dedup_key(t: dict[str, Any]) -> str:
     if not ident or ident == "name:":
         return ""
     if direction == "room_to_or":
-        return f"to_or:{ident}->or:{to_room}"
+        proc_unit = str(t.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(str(t.get("toRoom") or ""))
+        to_prefix = "to_cath_lab:" if proc_unit == "CATH_LAB" else ("to_endoscopy:" if proc_unit == "ENDOSCOPY" else "to_or:")
+        return f"{to_prefix}{ident}->or:{to_room}"
     if direction == "room_to_icu":
         return f"room_to_icu:{ident}->icu:{to_room}"
     proc_unit = str(t.get("procedureUnit") or "").strip().upper() or classify_procedure_unit(str(t.get("fromRoom") or ""))
@@ -1623,13 +1700,13 @@ def detect_room_to_or_transfers(
     prev_or_keys = set(existing_or.keys())
     prev_or_names = [str(v.get("name") or "").strip() for v in existing_or.values() if str(v.get("name") or "").strip()]
 
-    # Pre-scan current inpatient beds so we know if an OR row is simultaneous with an inpatient bed
+    # Pre-scan current inpatient beds so we know if a procedure-unit row is simultaneous with an inpatient bed
     current_inpatient_keys: set[str] = set()
     current_inpatient_names: list[str] = []
     for rec in records or []:
         bed = clean_room_str(getattr(rec, "bed", "") or "")
         name = str(getattr(rec, "name", "") or "").strip()
-        if not bed or not name or is_or_or_recovery_bed(bed) or is_companion_bed(bed):
+        if not bed or not name or is_tracked_procedure_unit_bed(bed) or is_companion_bed(bed):
             continue
         clean_m = clean_mrn_str(getattr(rec, "clean_mrn", "") or getattr(rec, "mrn", "") or "")
         if clean_m.startswith("UNKNOWN-"):
@@ -1656,7 +1733,7 @@ def detect_room_to_or_transfers(
         if not p_key or p_key == "name:":
             continue
 
-        if is_or_or_recovery_bed(bed):
+        if is_tracked_procedure_unit_bed(bed):
             if p_key in seen_emitted:
                 continue
             existing_sighting = existing_or.get(p_key)
@@ -1664,7 +1741,7 @@ def detect_room_to_or_transfers(
             was_deferred_sim = bool(
                 isinstance(existing_sighting, dict)
                 and existing_sighting.get("simultaneousInpatient")
-                and int(float(existing_sighting.get("confirmCount", 1))) == 1
+                and int(float(existing_sighting.get("confirmCount", 1))) >= 1
             )
 
             already_in_or = (p_key in prev_or_keys) or any(is_name_match(name, on) for on in prev_or_names)
@@ -1690,15 +1767,17 @@ def detect_room_to_or_transfers(
             elif isinstance(existing_sighting, dict):
                 from_room = clean_room_str(str(existing_sighting.get("fromInpatientRoom") or ""))
 
-            if from_room and not is_or_or_recovery_bed(from_room) and not is_companion_bed(from_room):
+            if from_room and not is_tracked_procedure_unit_bed(from_room) and not is_companion_bed(from_room):
                 seen_emitted.add(p_key)
+                proc_unit = classify_procedure_unit(bed) or "OR"
                 transfers.append({
                     "name": name,
                     "mrn": clean_m or str(getattr(rec, "mrn", "") or (prev_info.get("mrn") if prev_info else "") or "").strip(),
                     "fromRoom": from_room,
                     "toRoom": bed,
-                    "roomType": "OR",
+                    "roomType": proc_unit,
                     "direction": "room_to_or",
+                    "procedureUnit": proc_unit,
                     "physician": str(getattr(rec, "physician", "") or (prev_info.get("physician") if prev_info else "") or "").strip(),
                     "contractor": str(getattr(rec, "contractor", "") or (prev_info.get("contractor") if prev_info else "") or "").strip(),
                 })
@@ -1932,6 +2011,10 @@ def run_fast_or_transfer_watcher(
         records = parse_lightweight_or_watcher_records(df)
         if not records:
             return []
+
+        # Lightweight 3-min VIP list refresh (40B updated_at check; only downloads if changed)
+        if fetch_df_fn is None:
+            _refresh_vip_cases_text_if_changed()
 
         prev_inpatient_snapshot = dict(_in_memory_inpatient_rooms)
         prev_or_snapshot = dict(_in_memory_or_sightings)

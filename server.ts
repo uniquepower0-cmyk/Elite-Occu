@@ -20660,6 +20660,53 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
       cachedVipTextUpdatedAtForSyncEvents = String(vipRow?.updated_at || remoteVipTs);
     }
 
+    // 1b. Reconcile any buffered pre-admission VIP WhatsApp messages against incoming admissions/ER arrivals
+    //     so pre-announced VIPs (posted in VIP group before admission) are matched & alerted immediately
+    //     instead of waiting for a UI open or the 9:00 AM cron.
+    const cairoNowForSync = getCairoDateTime();
+    const cairoToday = cairoNowForSync.dateStr;
+    if (admissions.length > 0 || erAdmissions.length > 0) {
+      try {
+        const currentAutoVip = await ensureAutoVipStateLoaded(true);
+        if ((currentAutoVip.pendingMessages || []).length > 0) {
+          const incomingCandidates = [
+            ...admissions.map((a: any) => ({
+              name: String(a?.name || '').trim(),
+              mrn: String(a?.mrn || '').trim(),
+              room: String(a?.room || a?.bed || '').trim(),
+            })),
+            ...erAdmissions.map((a: any) => ({
+              name: String(a?.name || '').trim(),
+              mrn: String(a?.mrn || '').trim(),
+              room: String(a?.room || a?.bed || 'ER').trim(),
+            })),
+          ].filter((c) => c.name);
+          if (incomingCandidates.length > 0) {
+            const rec = reconcilePendingVipMessages({
+              currentVipCasesText: vipCasesText,
+              currentState: currentAutoVip,
+              activePatients: incomingCandidates,
+              currentCairoDateStr: cairoToday,
+            });
+            if (rec.vipTextChanged) {
+              vipCasesText = rec.nextVipCasesText;
+              vipExplicitlyCleared = false;
+              await Promise.all([saveVipCasesTextOnly(vipCasesText), saveAutoVipState(rec.nextState)]);
+              cachedVipTextUpdatedAtForSyncEvents = '';
+              invalidateOccupancyResponseCache();
+              if (rec.added.length > 0) {
+                void notifyTelegramOwnersAutoVip(rec.added).catch(() => {});
+              }
+            } else if (rec.stateChanged) {
+              await saveAutoVipState(rec.nextState);
+            }
+          }
+        }
+      } catch (pendingErr: any) {
+        console.warn('[VIP WhatsApp] Non-fatal pending VIP reconciliation warning:', pendingErr?.message || pendingErr);
+      }
+    }
+
     if (!vipCasesText || !vipCasesText.trim()) {
       return res.json({ success: true, sentDischarges: 0, sentAdmissions: 0 });
     }
@@ -20689,7 +20736,6 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
     const erAdmHooks = createSupabaseVipClaimHooks('vipErAdmissionNotified');
     const erDiscHooks = createSupabaseVipClaimHooks('vipErDischargeNotified');
 
-    const cairoToday = getCairoDateTime().dateStr;
     const todayDischargedKeys = Object.entries(prevDiscMap)
       .filter(([k, ts]) => {
         if (k.endsWith(`@${cairoToday}`)) return true;
@@ -20723,6 +20769,7 @@ app.post('/api/whatsapp/vip-sync-events', async (req: any, res) => {
           notifiedKeys: prevAdmNotified,
           paused,
           cairoToday,
+          cairoTime: cairoNowForSync.fullStr,
           alreadyDischargedKeys: todayDischargedKeys,
           claimKeyFn: admHooks.claimKeyFn,
           releaseKeyFn: admHooks.releaseKeyFn,
@@ -25532,6 +25579,7 @@ async function executeScheduledWhatsAppReports(params: {
   const cairoToday = cairo.dateStr;
   const tomorrowDateStr = addIsoDays(cairoToday, 1);
   const isScheduledAuto =
+    params.jobKey === 'whatsapp_early_discharge' ||
     params.jobKey === 'whatsapp_morning' ||
     params.jobKey === 'whatsapp_night' ||
     params.jobKey === 'whatsapp_vip_sbar_midnight';

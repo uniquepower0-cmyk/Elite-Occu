@@ -544,15 +544,36 @@ export function extractIsoDatePart(rawDate?: string | null): string {
 /**
  * Checks whether a raw admission date string (YYYY-MM-DD, DD-MM-YYYY, DD/MM/YYYY, M/D/YY)
  * matches the target Cairo date (`YYYY-MM-DD`).
+ * When `cairoTime` is within the midnight grace window (00:00–00:30 Cairo), yesterday's
+ * date is also accepted so late-night admissions (e.g. 23:55) first seen at 00:02 are not dropped.
  */
 export function isAdmissionDateMatchingCairoDay(
   rawDate: string | null | undefined,
   cairoToday: string,
+  cairoTime?: string,
 ): boolean {
   const target = String(cairoToday || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(target)) return false;
   const norm = extractIsoDatePart(rawDate);
-  return Boolean(norm && norm === target);
+  if (!norm) return false;
+  if (norm === target) return true;
+
+  if (cairoTime) {
+    const timeMatch = String(cairoTime).match(/(?:^|\s|T)(\d{1,2}):(\d{2})/);
+    if (timeMatch) {
+      const hh = parseInt(timeMatch[1], 10);
+      const mm = parseInt(timeMatch[2], 10);
+      if (hh === 0 && mm <= 30) {
+        const dt = new Date(`${target}T00:00:00Z`);
+        if (!Number.isNaN(dt.getTime())) {
+          dt.setUTCDate(dt.getUTCDate() - 1);
+          const yesterday = dt.toISOString().slice(0, 10);
+          if (norm === yesterday) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -932,7 +953,11 @@ export async function notifyPowerBiVipAdmissions(
       if (todayDiscKey && dischargedSet.has(todayDiscKey)) return true;
       if (baseKey && dischargedSet.has(baseKey)) return true;
       const rawDate = String(p.admissionDate || p.date || '').trim();
-      if (params.cairoToday && rawDate && !isAdmissionDateMatchingCairoDay(rawDate, params.cairoToday)) {
+      if (
+        params.cairoToday &&
+        rawDate &&
+        !isAdmissionDateMatchingCairoDay(rawDate, params.cairoToday, params.cairoTime)
+      ) {
         return true;
       }
       return false;
