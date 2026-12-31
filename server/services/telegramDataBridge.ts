@@ -89,6 +89,14 @@ export const REPORT_CATALOG: ReportCatalogEntry[] = [
     supportsDate: true,
   },
   {
+    id: 'dr_mounir_occupancy',
+    label: 'Dr. Mounir Occupancy Sheet',
+    category: 'Occupancy & Rooms',
+    route: '/api/reports/dr-mounir-occupancy',
+    defaultFileName: 'Dr_Mounir_Occupancy_Sheet.xlsx',
+    supportsDate: true,
+  },
+  {
     id: 'occupancy_charts_dashboard',
     label: 'Occupancy Analytics Dashboard (Charts Mimic)',
     category: 'Occupancy & Rooms',

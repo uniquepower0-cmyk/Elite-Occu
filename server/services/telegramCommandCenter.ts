@@ -135,6 +135,7 @@ export const SHEET_BROWSER_ITEMS: SheetCatalogItem[] = [
   // Occupancy, Vacant & LOS
   { id: 'occupancy_refined', label: 'Occupancy Refined', category: 'occupancy' },
   { id: 'occupancy_standard', label: 'Occupancy Standard', category: 'occupancy' },
+  { id: 'dr_mounir_occupancy', label: 'Dr. Mounir Occupancy', category: 'occupancy' },
   { id: 'occupancy_charts_dashboard', label: 'Charts Dashboard', category: 'occupancy', isMultiTab: true },
   { id: 'inpatient_by_floor_accommodation', label: 'Floor & Accommodation', category: 'occupancy' },
   { id: 'vacant_by_category', label: 'Vacant by Category', category: 'occupancy' },
@@ -179,6 +180,7 @@ export function buildReportsInlineKeyboard(): TelegramInlineKeyboardMarkup {
   return {
     inline_keyboard: [
       [{ text: 'Duty Manager Shift Handover', callback_data: 'cc:handover' }],
+      [{ text: 'Dr. Mounir Occupancy', callback_data: 'cc:sitem:dr_mounir_occupancy' }],
       [{ text: 'Combined Packs (Multi-Sheet)', callback_data: 'cc:scat:combined' }],
       [
         { text: 'Occupancy & Vacant', callback_data: 'cc:scat:occupancy' },

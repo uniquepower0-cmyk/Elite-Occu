@@ -508,6 +508,11 @@ export const SECTION_SYNONYMS: Record<string, HospitalDataSection> = {
 };
 
 export const REPORT_SYNONYMS: Record<string, string> = {
+  dr_mounir_occupancy: 'dr_mounir_occupancy',
+  dr_mounir: 'dr_mounir_occupancy',
+  mounir_occupancy: 'dr_mounir_occupancy',
+  mounir_sheet: 'dr_mounir_occupancy',
+  mounir: 'dr_mounir_occupancy',
   refined: 'refined_combined',
   refined_combined: 'refined_combined',
   combined_refined: 'refined_combined',
@@ -640,6 +645,7 @@ export function extractSpecialties(text: string): string[] {
 }
 
 const ARABIC_REPORT_HINTS: Array<{ pattern: RegExp; reportId: string }> = [
+  { pattern: /(?:دكتور|د\.?)?\s*منير/i, reportId: 'dr_mounir_occupancy' },
   { pattern: /المدير\s*الطبي/i, reportId: 'medical_director_combined' },
   { pattern: /الفاضي|الشاغر|الغرف\s*الفاضيه/i, reportId: 'vacant_by_category' },
   { pattern: /القسطره|قسطره/i, reportId: 'cathlab_refined' },

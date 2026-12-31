@@ -132,6 +132,7 @@ import {
   fitTelegramPhotoDimensions,
   listWorkbookSheetNames,
   renderAllWorkbookWorksheetsToPngs,
+  renderDrMounirOccupancyToJpeg,
   renderExcelWorksheetToSinglePng,
 } from './server/services/telegramSheetImageRenderer.js';
 import {
@@ -21587,6 +21588,7 @@ async function generateCronMatchedTelegramSheetImages(
     'refined_combined',
     'occupancy_refined',
     'occupancy_standard',
+    'dr_mounir_occupancy',
     'entries',
     'dialysis',
     'exits',
@@ -21610,6 +21612,17 @@ async function generateCronMatchedTelegramSheetImages(
     fileName,
     caption,
   });
+
+  // 0. Dr. Mounir Occupancy Sheet (faithful Excel-styled JPEG)
+  if (effectiveKey === 'dr_mounir_occupancy') {
+    const ds = await resolveOccupancyDataset(null);
+    if (!ds.hospitalData || ds.hospitalData.length === 0) return [];
+    const dateLabel = ds.dateLabel || cairoToday;
+    const occupancyRows = getOccupancyRows(ds.hospitalData);
+    const rendered = await renderDrMounirOccupancyToJpeg(occupancyRows, dateLabel);
+    if (!rendered) return [];
+    return [await wrapPhoto(rendered.buffer, rendered.fileName, rendered.caption)];
+  }
 
   // 1-6. Combined / Occupancy / Admissions / Dialysis / Discharges / Debts / Transfers
   if (

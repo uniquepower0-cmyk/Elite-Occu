@@ -1,6 +1,18 @@
 import ExcelJS from 'exceljs';
 import sharp from 'sharp';
 import { createExcelHeaderBuffer, assembleSheetImage } from './sheetImageGenerator.js';
+import {
+  DR_MOUNIR_ACCENT_FILL_ARGB,
+  DR_MOUNIR_COL_WIDTHS,
+  DR_MOUNIR_HEADERS,
+  DR_MOUNIR_TITLE,
+  DR_MOUNIR_TITLE_FILL_ARGB,
+  formatDrMounirBedName,
+  formatDrMounirPhysician,
+  parseAdmissionDateValue,
+  prepareDrMounirRows,
+} from '../drMounirOccupancyExcelGenerator.js';
+import { cleanContractorForDisplay } from '../contractorOfficers.js';
 
 function escapeXml(val: string): string {
   return String(val ?? '')
@@ -397,4 +409,139 @@ export async function renderAllWorkbookWorksheetsToPngs(
     if (img) results.push(img);
   }
   return results;
+}
+
+function formatDrMounirDateMmDdYy(value: Date | string): string {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    const mm = String(value.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(value.getUTCDate()).padStart(2, '0');
+    const yy = String(value.getUTCFullYear()).slice(-2);
+    return `${mm}-${dd}-${yy}`;
+  }
+  return String(value || '').trim();
+}
+
+/**
+ * Renders Dr. Mounir's Occupancy sheet ("الاشغال") into a crisp JPEG matching the exact
+ * Excel layout: green (#C5E0B4) title bar, peach (#F8CBAD) header row & group separator bands,
+ * alternating TableStyleMedium2 striped rows (#FFFFFF / #D9E1F2), and mm-dd-yy admission dates.
+ */
+export async function renderDrMounirOccupancyToJpeg(
+  occupancyRows: any[][],
+  dateLabel?: string
+): Promise<RenderedSheetImage | null> {
+  const patients = prepareDrMounirRows(occupancyRows);
+  if (patients.length === 0) return null;
+
+  const renderRows: Array<{ isSeparator: boolean; cells: string[] }> = [];
+  let currentGroupKey: string | null = null;
+  let serial = 1;
+
+  for (const p of patients) {
+    if (currentGroupKey !== null && p.group.groupKey !== currentGroupKey) {
+      renderRows.push({ isSeparator: true, cells: [] });
+    }
+    renderRows.push({
+      isSeparator: false,
+      cells: [
+        String(serial++),
+        formatDrMounirBedName(p.room, p.group.groupKey).trim(),
+        p.name,
+        formatDrMounirPhysician(p.physician, p.group.groupKey),
+        cleanContractorForDisplay(p.contractor),
+        formatDrMounirDateMmDdYy(parseAdmissionDateValue(p.date)),
+      ],
+    });
+    currentGroupKey = p.group.groupKey;
+  }
+
+  // Trailing peach separator band matching the Excel sheet
+  renderRows.push({ isSeparator: true, cells: [] });
+
+  const width = 1360;
+  const col1Width = 58;
+  const remainingWeights = DR_MOUNIR_COL_WIDTHS.slice(1);
+  const remainingWeightSum = remainingWeights.reduce((acc, w) => acc + w, 0);
+  const remainingWidth = width - col1Width;
+  const colWidths = [
+    col1Width,
+    ...remainingWeights.map((w) => (w / remainingWeightSum) * remainingWidth),
+  ];
+
+  const titleFill = argbToHex(DR_MOUNIR_TITLE_FILL_ARGB) || '#C5E0B4';
+  const accentFill = argbToHex(DR_MOUNIR_ACCENT_FILL_ARGB) || '#F8CBAD';
+  const stripeFill = '#D9E1F2';
+
+  const titleBarHeight = 48;
+  const headerRowHeight = 34;
+  const rowHeight = patients.length > 90 ? 28 : 31;
+  const separatorHeight = 20;
+
+  let totalHeight = titleBarHeight + headerRowHeight;
+  for (const r of renderRows) {
+    totalHeight += r.isSeparator ? separatorHeight : rowHeight;
+  }
+
+  let svgParts = `<rect width="${width}" height="${totalHeight}" fill="#FFFFFF"/>`;
+
+  // Row 1: Merged Green Title Bar ("الاشغال")
+  svgParts += `
+    <rect x="0" y="0" width="${width}" height="${titleBarHeight}" fill="${titleFill}" stroke="#A9C699" stroke-width="1"/>
+    <text x="${width / 2}" y="${titleBarHeight / 2 + 8}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="24" font-weight="bold" fill="#000000" text-anchor="middle">${escapeXml(DR_MOUNIR_TITLE)}</text>
+  `;
+
+  // Row 2: Peach Column Headers
+  let colX = 0;
+  DR_MOUNIR_HEADERS.forEach((hdr, cIdx) => {
+    const w = colWidths[cIdx];
+    const clipId = `cp_dm_hdr_${cIdx}`;
+    svgParts += `
+      <clipPath id="${clipId}"><rect x="${colX + 3}" y="${titleBarHeight}" width="${Math.max(4, w - 6)}" height="${headerRowHeight}"/></clipPath>
+      <rect x="${colX}" y="${titleBarHeight}" width="${w}" height="${headerRowHeight}" fill="${accentFill}" stroke="#C8A890" stroke-width="0.9"/>
+      <text clip-path="url(#${clipId})" x="${colX + w / 2}" y="${titleBarHeight + headerRowHeight / 2 + 5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="13" font-weight="normal" fill="#000000" text-anchor="middle">${escapeXml(hdr)}</text>
+    `;
+    colX += w;
+  });
+
+  // Rows 3..N: Patient rows & peach group separator bands
+  let currentY = titleBarHeight + headerRowHeight;
+  renderRows.forEach((r, rIdx) => {
+    if (r.isSeparator) {
+      svgParts += `<rect x="0" y="${currentY}" width="${width}" height="${separatorHeight}" fill="${accentFill}" stroke="#C8A890" stroke-width="0.8"/>`;
+      currentY += separatorHeight;
+      return;
+    }
+
+    const rowFill = rIdx % 2 === 0 ? stripeFill : '#FFFFFF';
+    let cellX = 0;
+    for (let cIdx = 0; cIdx < colWidths.length; cIdx++) {
+      const w = colWidths[cIdx];
+      const text = r.cells[cIdx] ?? '';
+      const clipId = `cp_dm_${rIdx}_${cIdx}`;
+      const maxChars = Math.max(Math.floor(w / 7.2), 4);
+      const displayText = text.length > maxChars ? `${text.slice(0, maxChars - 1)}…` : text;
+      svgParts += `
+        <clipPath id="${clipId}"><rect x="${cellX + 3}" y="${currentY}" width="${Math.max(4, w - 6)}" height="${rowHeight}"/></clipPath>
+        <rect x="${cellX}" y="${currentY}" width="${w}" height="${rowHeight}" fill="${rowFill}" stroke="#B4C6E7" stroke-width="0.8"/>
+        <text clip-path="url(#${clipId})" x="${cellX + w / 2}" y="${currentY + rowHeight / 2 + 4.5}" font-family="'Calibri', 'Cairo', Arial, sans-serif" font-size="12.5" font-weight="bold" fill="#000000" text-anchor="middle">${escapeXml(displayText)}</text>
+      `;
+      cellX += w;
+    }
+    currentY += rowHeight;
+  });
+
+  const svg = `<svg width="${width}" height="${totalHeight}" xmlns="http://www.w3.org/2000/svg">${svgParts}</svg>`;
+  const rawJpeg = await sharp(Buffer.from(svg), { limitInputPixels: false })
+    .jpeg({ quality: 92 })
+    .toBuffer();
+  const finalJpeg = await fitTelegramPhotoDimensions(rawJpeg);
+
+  const dateSuffix = dateLabel ? ` (${dateLabel})` : '';
+  return {
+    buffer: finalJpeg,
+    fileName: dateLabel ? `Dr_Mounir_Occupancy_${dateLabel}.jpg` : 'Dr_Mounir_Occupancy.jpg',
+    sheetName: 'Dr. Mounir Occupancy',
+    caption: `Dr. Mounir Occupancy (${DR_MOUNIR_TITLE})${dateSuffix}\nPatients: ${patients.length}`,
+    rowCount: patients.length,
+  };
 }

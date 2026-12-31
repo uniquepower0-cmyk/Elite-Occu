@@ -119,6 +119,8 @@ describe('Telegram NLU Eval Suite (65+ realistic messages)', () => {
     { msg: 'ghaseel elnharda kam?', lang: 'mixed', section: 'dialysis' },
     { msg: 'Send me the vacant rooms sheet', lang: 'en', reportId: 'vacant_by_category' },
     { msg: 'Download cath lab excel', lang: 'en', reportId: 'cathlab_refined' },
+    { msg: 'Send me dr mounir occupancy sheet', lang: 'en', reportId: 'dr_mounir_occupancy' },
+    { msg: 'ابعتلي شيت دكتور منير', lang: 'ar', reportId: 'dr_mounir_occupancy' },
     { msg: 'and tomorrow?', lang: 'en', isFollowUp: true },
     { msg: 'طب وبكرة؟', lang: 'ar', isFollowUp: true },
     { msg: 'send it as excel', lang: 'en', isFollowUp: true },

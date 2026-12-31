@@ -25,6 +25,7 @@ import {
   fitTelegramPhotoDimensions,
   listWorkbookSheetNames,
   renderAllWorkbookWorksheetsToPngs,
+  renderDrMounirOccupancyToJpeg,
   renderExcelWorksheetToSinglePng,
 } from './services/telegramSheetImageRenderer';
 import { TelegramBotService } from './services/telegramBotService';
@@ -339,12 +340,18 @@ describe('Telegram Hospital Command Center', () => {
     expect(card.text).not.toContain('مديحه');
   });
 
-  it('builds 5-category Sheet Browser covering all 37 sheets within Telegram 64-byte callback_data limit', () => {
+  it('builds 5-category Sheet Browser covering all 38 sheets within Telegram 64-byte callback_data limit', () => {
     expect(matchZeroTokenMenuAction('Sheets & Reports')).toBe('reports');
-    expect(SHEET_BROWSER_ITEMS.length).toBe(37);
+    expect(SHEET_BROWSER_ITEMS.length).toBe(38);
 
     const rootKb = buildReportsInlineKeyboard();
-    expect(rootKb.inline_keyboard.length).toBeGreaterThanOrEqual(4);
+    expect(rootKb.inline_keyboard.length).toBeGreaterThanOrEqual(5);
+    const rootCallbacks = rootKb.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(rootCallbacks).toContain('cc:sitem:dr_mounir_occupancy');
+
+    const occKb = buildSheetCategoryItemsKeyboard('occupancy');
+    const occCallbacks = occKb.inline_keyboard.flat().map((b) => b.callback_data);
+    expect(occCallbacks).toContain('cc:sitem:dr_mounir_occupancy');
 
     for (const cat of SHEET_CATEGORIES) {
       const catKb = buildSheetCategoryItemsKeyboard(cat.key);
@@ -407,5 +414,31 @@ describe('Telegram Hospital Command Center', () => {
     expect(allImgs).toHaveLength(2);
     expect(allImgs[0].sheetName).toBe('Occupancy');
     expect(allImgs[1].sheetName).toBe('Discharges');
+  });
+
+  it('renders Dr. Mounir Occupancy sheet to a faithful Excel-styled JPEG', async () => {
+    const sampleOccupancyRows = [
+      ['Title'],
+      ['Subtitle'],
+      ['Bed', 'Patient', 'Physician', 'Contractor', 'Admission Date'],
+      ['ICU VIP 1', 'احمد محمد علي', 'Dr. X', 'Cash', '15-12-2026 08:00'],
+      ['Room 305', 'فاطمة حسن ابراهيم', 'Dr. Samir', 'Axa Insurance', '16-12-2026 10:30'],
+      ['Room 402', 'محمود سعيد', 'Dr. Karim', 'MetLife', '17-12-2026'],
+    ];
+
+    const img = await renderDrMounirOccupancyToJpeg(sampleOccupancyRows, '2026-12-31');
+    expect(img).not.toBeNull();
+    expect(img!.rowCount).toBe(3);
+    expect(img!.fileName).toBe('Dr_Mounir_Occupancy_2026-12-31.jpg');
+    expect(img!.caption).toContain('Dr. Mounir Occupancy (الاشغال)');
+    expect(img!.caption).toContain('Patients: 3');
+    // JPEG magic bytes
+    expect(img!.buffer[0]).toBe(0xff);
+    expect(img!.buffer[1]).toBe(0xd8);
+    expect(img!.buffer[2]).toBe(0xff);
+
+    // Empty rows return null cleanly
+    const emptyImg = await renderDrMounirOccupancyToJpeg([['Title'], ['Sub'], ['Bed', 'Patient']], '2026-12-31');
+    expect(emptyImg).toBeNull();
   });
 });
