@@ -110,14 +110,14 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
  <div
  key={toast.id}
  role={isError ? 'alert' : 'status'}
- className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-lg border backdrop-blur-md transition-all duration-200 animate-slide-up ${
+ className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-xl border transition-opacity duration-150 ${
  isError
- ? 'bg-rose-50/95 border-rose-300 text-rose-950 '
+ ? 'bg-red-50 dark:bg-[#241617] border-red-200 dark:border-red-500/35 text-red-900 dark:text-[#F28B8E]'
  : isSuccess
- ? 'bg-emerald-50/95 border-emerald-300 text-emerald-950 '
+ ? 'bg-emerald-50 dark:bg-[#14201C] border-emerald-200 dark:border-emerald-500/30 text-emerald-900 dark:text-[#EDEDED]'
  : isWarning
- ? 'bg-amber-50/95 border-amber-300 text-amber-950 '
- : 'bg-slate-900/95 border-slate-700 text-white '
+ ? 'bg-amber-50 dark:bg-[#241F14] border-amber-200 dark:border-amber-500/35 text-amber-900 dark:text-[#F3C46B]'
+ : 'surface-popover text-[var(--text-primary)]'
  }`}
  >
  <div className="shrink-0 mt-0.5">
@@ -127,7 +127,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
  {!isError && !isSuccess && !isWarning && <Info className="w-5 h-5 text-slate-600" />}
  </div>
 
- <div className="flex-1 text-[13px] font-semibold leading-relaxed">
+ <div className="flex-1 text-[13px] font-medium leading-relaxed">
  <span>{toast.message}</span>
  {toast.action && (
  <div className="mt-2">
@@ -137,7 +137,7 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
  toast.action?.onClick();
  removeToast(toast.id);
  }}
- className="px-2.5 py-1 text-[13px] font-bold rounded-lg bg-black/10 hover:bg-black/15 transition-colors cursor-pointer"
+ className="px-2.5 py-1 text-[12px] font-medium rounded-md bg-black/10 hover:bg-black/15 transition-colors cursor-pointer"
  >
  {toast.action.label}
  </button>

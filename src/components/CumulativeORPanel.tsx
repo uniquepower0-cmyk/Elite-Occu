@@ -93,7 +93,7 @@ export const CumulativeORPanel: React.FC<CumulativeORPanelProps> = ({
  }
 
  return (
- <div className="bg-white dark:bg-[#0f201c] rounded-lg border border-slate-200/80 dark:border-emerald-500/20 overflow-hidden transition-all mt-4">
+ <div className="bg-white dark:bg-[#0f201c] rounded-lg border border-slate-200/80 dark:border-emerald-500/20 overflow-hidden transition-colors mt-4">
  {/* Header bar / Toggle */}
  <div
  onClick={() => setIsOpen(!isOpen)}
@@ -322,7 +322,7 @@ export const CumulativeORPanel: React.FC<CumulativeORPanelProps> = ({
  }`}
  >
  <div className="text-[13px] font-bold ">{roomName}</div>
- <div className="text-lg font-black mt-1 text-slate-800">
+ <div className="text-lg font-semibold mt-1 text-slate-800">
  {fmtHours(stat.minutes)}
  </div>
  <div className="text-[13px] text-slate-500 mt-0.5">

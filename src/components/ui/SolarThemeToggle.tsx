@@ -90,17 +90,17 @@ export const SolarThemeToggle: React.FC = () => {
         aria-expanded={isOpen}
         aria-haspopup="dialog"
         aria-label="Theme and Solar Timeline Settings"
-        className="flex items-center gap-2 px-2.5 sm:px-3 py-1.5 min-h-[38px] rounded-md text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary border bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]"
+        className="flex items-center gap-2 px-3 h-9 rounded-lg text-[13px] font-normal transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary border bg-[var(--bg-card)] hover:bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)]"
       >
         <span className="flex items-center justify-center shrink-0">
           {isDark ? (
-            <Moon className="w-4 h-4 text-[#10B981]" />
+            <Moon className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.5} />
           ) : (
-            <Sun className="w-4 h-4 text-[#0B5D4A]" />
+            <Sun className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.5} />
           )}
         </span>
 
-        <span className="hidden md:inline text-[13px] font-medium whitespace-nowrap">
+        <span className="hidden md:inline text-[13px] font-normal whitespace-nowrap">
           {headerButtonText()}
         </span>
       </button>
@@ -112,8 +112,8 @@ export const SolarThemeToggle: React.FC = () => {
             initial={{ opacity: 0, y: -4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
-            transition={{ duration: 0.15, ease: 'easeOut' }}
-            className="absolute right-0 mt-2 w-[320px] sm:w-[360px] rounded-lg p-4 z-50 border bg-white dark:bg-[#142924] text-slate-900 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]"
+            transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+            className="absolute right-0 mt-2 w-[320px] sm:w-[360px] rounded-xl p-4 z-50 surface-popover text-[var(--text-primary)]"
             role="dialog"
             aria-label="Solar Theme Controls"
           >
@@ -209,7 +209,7 @@ export const SolarThemeToggle: React.FC = () => {
                 </span>
               </div>
 
-              <div className="relative w-full h-[90px] flex items-center justify-center overflow-hidden">
+              <div className="relative w-full h-24 flex items-center justify-center overflow-hidden">
                 <svg viewBox={`0 0 ${svgWidth} ${svgHeight}`} className="w-full h-full overflow-visible" aria-hidden="true">
                   <line
                     x1="20"

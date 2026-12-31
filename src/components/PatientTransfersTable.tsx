@@ -10,7 +10,7 @@ import {
  X,
  FileSpreadsheet,
  ArrowRight,
- Sparkles
+ Activity
 } from 'lucide-react';
 import { PatientTransferRecord } from '../types';
 import { VipBadge } from './ui/VipBadge';
@@ -293,7 +293,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  className="px-3.5 py-2 bg-white dark:bg-[#0F201C] hover:bg-slate-50 dark:hover:bg-[#18322C] text-slate-800 dark:text-[#E7F0ED] rounded-md text-[13px] font-medium flex items-center gap-1.5 border border-slate-200 dark:border-[#1E3B33] transition-colors disabled:opacity-50 cursor-pointer"
  title="Remove duplicate steps and sanitize room paths"
  >
- <Sparkles size={14} />
+ <Activity size={14} />
  Clean duplicates
  </button>
  <button
@@ -349,7 +349,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  </div>
 
  {/* Search and Filters Bar */}
- <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white/80 backdrop-blur-md p-4 rounded-lg border border-slate-200 ">
+ <div className="flex flex-col sm:flex-row items-center justify-between gap-3 surface-card p-4 rounded-lg border border-slate-200 ">
  <div className="relative w-full sm:w-96">
  <Search size={18} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
  <input
@@ -428,7 +428,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  <span>{item.name}</span>
  {isVipFn?.(item.name) && <VipBadge />}
  {isMultiHop && (
- <span className="px-2 py-0.5 text-[13px] font-extrabold rounded-full bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
+ <span className="px-2 py-0.5 text-[13px] font-semibold rounded-full bg-amber-100 text-amber-800 border border-amber-200 shrink-0">
  Multi-Transfer ({journey.length - 1})
  </span>
  )}
@@ -448,7 +448,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  return (
  <React.Fragment key={roomIdx}>
  <span
- className={`px-2 py-0.5 text-[13px] font-bold rounded-md transition-all ${
+ className={`px-2 py-0.5 text-[13px] font-bold rounded-md transition-colors ${
  isLast
  ? 'bg-emerald-600 text-white '
  : isFirst
@@ -474,7 +474,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  </td>
 
  <td className="py-3 px-4 text-center">
- <span className="px-2.5 py-1 text-[13px] font-extrabold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 inline-block font-mono">
+ <span className="px-2.5 py-1 text-[13px] font-semibold rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 inline-block font-mono">
  {item.currentRoom || '-'}
  </span>
  </td>
@@ -507,7 +507,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  title="Add next transfer destination for this patient"
  aria-label={`Add next transfer destination for ${item.name}`}
  type="button"
- className="w-9 h-9 flex items-center justify-center bg-teal-50 hover:bg-teal-100 text-brand-primary rounded-lg transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+ className="w-9 h-9 flex items-center justify-center bg-teal-50 hover:bg-teal-100 text-brand-primary rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
  >
  <Plus size={16} />
  </button>
@@ -517,7 +517,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  title="View chronological transfer timeline"
  aria-label={`View chronological transfer timeline for ${item.name}`}
  type="button"
- className="w-9 h-9 flex items-center justify-center bg-slate-100 hover:bg-slate-100 text-slate-800 rounded-lg transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+ className="w-9 h-9 flex items-center justify-center bg-slate-100 hover:bg-slate-100 text-slate-800 rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
  >
  <History size={16} />
  </button>
@@ -527,7 +527,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  title="Delete transfer record"
  aria-label={`Delete transfer record for ${item.name}`}
  type="button"
- className="w-9 h-9 flex items-center justify-center bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600"
+ className="w-9 h-9 flex items-center justify-center bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-600"
  >
  <Trash2 size={16} />
  </button>
@@ -793,7 +793,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
 
  <div className="p-6 space-y-4">
  <div>
- <h4 className="text-lg font-black text-slate-900">{historyPatient.name}</h4>
+ <h4 className="text-lg font-semibold text-slate-900">{historyPatient.name}</h4>
  <p className="text-[13px] text-slate-500 mt-0.5">
  Current Room: <span className="font-bold text-emerald-700 font-mono">{historyPatient.currentRoom}</span> | Physician: {historyPatient.physician || '-'}
  </p>
@@ -851,7 +851,7 @@ export const PatientTransfersTable: React.FC<PatientTransfersTableProps> = ({
  <div 
  role="status" 
  aria-live="polite" 
- className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-lg border flex items-center gap-3 text-sm font-semibold transition-all ${
+ className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-lg border flex items-center gap-3 text-sm font-semibold transition-colors ${
  toast.type === 'error' 
  ? 'bg-rose-50 border-rose-300 text-rose-900 ' 
  : toast.type === 'success'

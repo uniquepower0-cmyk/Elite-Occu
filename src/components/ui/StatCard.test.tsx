@@ -41,6 +41,6 @@ describe('StatCard component', () => {
 
     fireEvent.click(copyBtn);
     expect(handleCopy).toHaveBeenCalledTimes(1);
-    expect(screen.getByText('Copied!')).toBeInTheDocument();
+    expect(screen.getByText('Copied')).toBeInTheDocument();
   });
 });

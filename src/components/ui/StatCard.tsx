@@ -5,7 +5,7 @@ export interface StatCardProps {
   label: string;
   value: string;
   subValue: string;
-  icon: React.ReactElement;
+  icon?: React.ReactElement;
   color?: string;
   onCopy?: () => void;
   copyLabel?: string;
@@ -31,15 +31,15 @@ export const StatCard = React.memo(function StatCard({
 
   const valueColorClass =
     highlighted
-      ? 'text-[#047857] dark:text-[#10B981]'
+      ? 'text-[var(--accent-text)]'
       : color === 'rose' || color === 'red'
-        ? 'text-red-700 dark:text-[#FCA5A5]'
+        ? 'text-[var(--danger-text)]'
         : color === 'amber' || color === 'yellow' || color === 'orange'
-          ? 'text-amber-800 dark:text-[#FBBF24]'
-          : 'text-slate-900 dark:text-[#E7F0ED]';
+          ? 'text-[var(--warning-text)]'
+          : 'text-[var(--text-primary)]';
 
   const interactiveClasses = onClick
-    ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors'
+    ? 'cursor-pointer hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors'
     : '';
 
   return (
@@ -57,41 +57,43 @@ export const StatCard = React.memo(function StatCard({
             }
           : undefined
       }
-      className={`px-4 py-3.5 flex flex-col justify-start h-full min-w-0 bg-transparent group ${interactiveClasses}`}
+      className={`px-5 py-4 flex flex-col justify-start h-full min-w-0 bg-transparent group ${interactiveClasses}`}
     >
-      {/* Top Row: Plain sentence-case label + monochrome inline icon */}
-      <div className="flex items-center justify-between gap-2 mb-1.5">
-        <span className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] leading-snug min-w-0 break-words">
+      {/* Top Row: Plain sentence-case label + optional icon */}
+      <div className="flex items-center justify-between gap-2 mb-2">
+        <span className="text-[13px] font-normal text-[var(--text-secondary)] leading-snug min-w-0 break-words">
           {label}
         </span>
-        <span className="text-slate-500 dark:text-[#9FB3AC] shrink-0" aria-hidden="true">
-          {React.cloneElement(icon, { className: 'w-4 h-4' } as any)}
-        </span>
+        {icon && (
+          <span className="text-[var(--text-muted)] shrink-0" aria-hidden="true">
+            {React.cloneElement(icon, { className: 'w-4 h-4', strokeWidth: 1.5 } as any)}
+          </span>
+        )}
       </div>
 
       {/* Primary Figure */}
       <div className="min-w-0">
         <div className="flex items-baseline justify-between gap-2">
-          <div className={`text-[26px] font-semibold tabular-nums leading-tight ${valueColorClass}`}>
+          <div className={`text-[28px] font-medium tabular-nums tracking-display leading-8 ${valueColorClass}`}>
             {value}
           </div>
           {badge && (
-            <span className="px-2 py-0.5 rounded-full text-[13px] font-medium font-mono bg-slate-100 text-slate-700 dark:bg-[#18322C] dark:text-[#E7F0ED] shrink-0">
+            <span className="text-[12px] font-normal font-mono tabular-nums text-[var(--text-muted)] shrink-0">
               {badge}
             </span>
           )}
         </div>
-        <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1 flex items-center justify-between gap-1.5 min-w-0">
+        <div className="text-[12px] text-[var(--text-muted)] mt-1.5 flex items-center justify-between gap-2 min-w-0">
           <span className="leading-snug break-words">{subValue}</span>
           {onClick && (
-            <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC] opacity-60 group-hover:opacity-100 transition-opacity shrink-0" />
+            <ArrowUpRight className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-60 group-hover:opacity-100 transition-opacity shrink-0" strokeWidth={1.5} />
           )}
         </div>
       </div>
 
       {/* Optional Copy Action */}
       {onCopy && (
-        <div className="mt-auto pt-3 border-t border-slate-200 dark:border-[#1E3B33]">
+        <div className="mt-auto pt-3 border-t border-[var(--border-subtle)]">
           <button
             type="button"
             onClick={(e) => {
@@ -100,21 +102,21 @@ export const StatCard = React.memo(function StatCard({
               setCopied(true);
               setTimeout(() => setCopied(false), 2000);
             }}
-            className={`w-full px-3 py-1.5 text-[13px] font-medium transition-colors flex items-center justify-center gap-1.5 border rounded-md cursor-pointer ${
+            className={`w-full h-8 px-3 text-[12px] font-medium transition-colors flex items-center justify-center gap-1.5 border rounded-md cursor-pointer ${
               copied
-                ? 'bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-[#10B981]/15 dark:text-[#6EE7B7] dark:border-[#10B981]/40'
-                : 'bg-white hover:bg-slate-50 text-slate-800 border-slate-200 dark:bg-[#0F201C] dark:hover:bg-[#18322C] dark:text-[#E7F0ED] dark:border-[#1E3B33]'
+                ? 'bg-[var(--brand-soft)] text-[var(--accent-text)] border-[var(--brand-accent)]/30'
+                : 'bg-[var(--bg-app)] hover:bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-subtle)]'
             }`}
             title={copyLabel || 'Copy patients list'}
           >
             {copied ? (
               <>
-                <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-[#10B981] shrink-0" />
-                <span>Copied!</span>
+                <Check className="w-3.5 h-3.5 text-[var(--accent-text)] shrink-0" strokeWidth={1.5} />
+                <span>Copied</span>
               </>
             ) : (
               <>
-                <Copy className="w-3.5 h-3.5 text-slate-600 dark:text-[#9FB3AC] shrink-0" />
+                <Copy className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />
                 <span className="leading-tight whitespace-nowrap">{copyLabel || 'Copy patients list'}</span>
               </>
             )}

@@ -73,7 +73,8 @@ import {
   Cell,
   LabelList,
   PieChart,
-  Pie
+  Pie,
+  ReferenceLine
 } from 'recharts';
 import { 
   PatientRow, 
@@ -175,55 +176,55 @@ type PaymentFilter = 'all' | 'cash' | 'insured' | 'vip';
 const VIEW_META: Record<View, { title: string; subtitle: string }> = {
   dashboard: {
     title: 'Dashboard',
-    subtitle: 'Current bed census, operating room list, outpatient clinics, and procedure schedules.',
+    subtitle: 'Live bed census, operating rooms, outpatient clinics, and procedures',
   },
   patients: {
     title: 'Patient Registry',
-    subtitle: 'Active inpatients grouped by ward with room, payer, attending physician, and admission date.',
+    subtitle: 'Active inpatients grouped by ward with room, payer, attending physician, and admission date',
   },
   'medical-director': {
     title: 'Medical Director & Inpatient Manager',
-    subtitle: 'Combined inpatient workbooks and structured SBAR medical plans.',
+    subtitle: 'Combined inpatient workbooks and structured SBAR medical plans',
   },
   'duty-manager': {
     title: 'Duty Manager',
-    subtitle: 'Shift handover occupancy workbooks and SBAR medical plans.',
+    subtitle: 'Shift handover occupancy workbooks and SBAR medical plans',
   },
   approvals: {
     title: 'Approvals',
-    subtitle: 'Inpatient insurance approval requests, rejections, and post-admission updates.',
+    subtitle: 'Inpatient insurance approval requests, rejections, and post-admission updates',
   },
   dama: {
     title: 'DAMA Tracking',
-    subtitle: 'Daily discharge against medical advice cases logged from WhatsApp. Clears at 11:59 PM Cairo.',
+    subtitle: 'Daily discharge against medical advice cases logged from WhatsApp (clears at 11:59 PM Cairo)',
   },
   'or-to-room': {
     title: 'OR to Room',
-    subtitle: 'Automated OR and Recovery to Ordinary Room / ICU transfers, WhatsApp dispatch control, and refined Excel export.',
+    subtitle: 'Automated OR and Recovery to Ordinary Room or ICU transfers and dispatch control',
   },
   'mohanad-sheets': {
     title: "Mohanad's Sheets",
-    subtitle: 'Hospital Excel workbooks, VIP and discharge matchers, and room transfer records.',
+    subtitle: 'Hospital Excel workbooks, VIP and discharge matchers, and room transfer records',
   },
   'occupancy-history': {
     title: 'Occupancy History',
-    subtitle: 'Daily occupancy snapshots archived at 11:59 PM Cairo time for the past 30 days.',
+    subtitle: 'Daily occupancy snapshots archived at 11:59 PM Cairo for the past 30 days',
   },
   'or-history': {
     title: 'OR Dashboard History',
-    subtitle: 'Daily operating room schedules and case snapshots saved by date.',
+    subtitle: 'Daily operating room schedules and case snapshots saved by date',
   },
   'audit-logs': {
     title: 'User Login Audit Logs',
-    subtitle: 'Recent Google sign-in sessions recorded for this workspace.',
+    subtitle: 'Recent Google sign-in sessions recorded for this workspace',
   },
   maintenance: {
     title: 'Automated Sync',
-    subtitle: 'Background sync runner status, database parity checks, and manual sync controls.',
+    subtitle: 'Background sync runner status, database parity checks, and manual sync controls',
   },
   'cron-monitor': {
     title: 'Cron Monitor',
-    subtitle: 'Scheduled WhatsApp sends, system cron history, and manual report triggers.',
+    subtitle: 'Scheduled WhatsApp sends, system cron history, and manual report triggers',
   },
 };
 
@@ -3453,9 +3454,9 @@ export default function App() {
       };
 
       return (
-        <div className="flex flex-col gap-3.5 h-full">
+        <div className="flex flex-col h-full">
           <div>
-            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Main view</h3>
+            <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">Main view</h3>
             <nav className="space-y-0.5">
               <NavItem
                 active={currentView === 'dashboard'}
@@ -3472,14 +3473,14 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
-            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Management</h3>
+          <div className="mt-6">
+            <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">Management</h3>
             <nav className="space-y-0.5">
               <NavItem
                 active={currentView === 'medical-director'}
                 onClick={() => handleNav('medical-director')}
                 icon={<ShieldCheck />}
-                label="Medical Director & Inpatient Manager"
+                label="Medical Director"
               />
               <NavItem
                 active={currentView === 'duty-manager'}
@@ -3521,8 +3522,8 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
-            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">History &amp; archives</h3>
+          <div className="mt-6">
+            <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">History &amp; archives</h3>
             <nav className="space-y-0.5">
               <NavItem
                 active={currentView === 'occupancy-history'}
@@ -3539,14 +3540,14 @@ export default function App() {
             </nav>
           </div>
 
-          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
-            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Upload data</h3>
-            <div className="space-y-1.5">
-              <label className={`w-full flex items-center gap-2.5 px-2.5 py-2 bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
-                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-slate-600 dark:text-[#9FB3AC] shrink-0" /> : <Upload className="w-4 h-4 text-slate-600 dark:text-[#9FB3AC] shrink-0" />}
+          <div className="mt-6">
+            <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">Upload data</h3>
+            <div className="space-y-2">
+              <label className={`w-full flex items-center gap-2.5 px-3 py-2.5 bg-[var(--bg-card)] hover:bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg text-[13px] font-medium text-[var(--text-primary)] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-[var(--text-muted)] shrink-0" strokeWidth={1.5} /> : <Upload className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />}
                 <div className="min-w-0 flex-1 leading-tight">
-                  <div className="text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED]">Unified sheet</div>
-                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">.xlsx .xls .csv</div>
+                  <div className="text-[13px] font-medium text-[var(--text-primary)]">Unified sheet</div>
+                  <div className="text-[12px] text-[var(--text-muted)] font-mono">.xlsx .xls .csv</div>
                 </div>
                 <input
                   type="file"
@@ -3560,18 +3561,18 @@ export default function App() {
                   disabled={loading}
                 />
               </label>
-              <label className={`w-full flex items-center gap-2.5 px-2.5 py-2 bg-white dark:bg-[#142924] hover:bg-slate-50 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] rounded-md text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
-                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-slate-600 dark:text-[#9FB3AC] shrink-0" /> : <Upload className="w-4 h-4 text-slate-600 dark:text-[#9FB3AC] shrink-0" />}
+              <label className={`w-full flex items-center gap-2.5 px-3 py-2.5 bg-[var(--bg-card)] hover:bg-[var(--bg-elevated)] border border-[var(--border-subtle)] rounded-lg text-[13px] font-medium text-[var(--text-primary)] transition-colors ${loading ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin text-[var(--text-muted)] shrink-0" strokeWidth={1.5} /> : <Upload className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />}
                 <div className="min-w-0 flex-1 leading-tight">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[13px] font-medium text-slate-900 dark:text-[#E7F0ED]">OR list upload</span>
+                    <span className="text-[13px] font-medium text-[var(--text-primary)]">OR list upload</span>
                     {hasORList && (
-                      <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums shrink-0">
-                        {orListCount} cases
+                      <span className="text-[12px] text-[var(--text-muted)] font-mono tabular-nums shrink-0">
+                        {orListCount}
                       </span>
                     )}
                   </div>
-                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono">.xlsx .xls .csv</div>
+                  <div className="text-[12px] text-[var(--text-muted)] font-mono">.xlsx .xls .csv</div>
                 </div>
                 <input
                   type="file"
@@ -3589,8 +3590,8 @@ export default function App() {
           </div>
 
           {user?.email?.toLowerCase() === 'mohanad.md07@gmail.com' && (
-            <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
-              <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Support</h3>
+            <div className="mt-6">
+              <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">Support</h3>
               <nav className="space-y-0.5">
                 <NavItem
                   active={currentView === 'audit-logs'}
@@ -3614,16 +3615,16 @@ export default function App() {
             </div>
           )}
 
-          <div className="pt-2.5 border-t border-slate-200 dark:border-[#1E3B33]">
-            <h3 className="text-[13px] font-semibold text-slate-600 dark:text-[#9FB3AC] mb-1.5 px-2.5">Configuration</h3>
+          <div className="mt-6 pb-2">
+            <h3 className="text-[12px] font-medium text-[var(--text-muted)] mb-2 px-3">Configuration</h3>
             <div className="space-y-2">
-              <div className="p-2.5 bg-slate-50 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-md">
-                <p className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mb-0.5">Exclusion keywords</p>
-                <p className="text-[13px] font-mono leading-snug text-slate-800 dark:text-[#E7F0ED]">homecare, dialysis, wellbaby...</p>
+              <div className="px-3 py-2.5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg">
+                <p className="text-[12px] font-normal text-[var(--text-muted)] mb-0.5">Exclusion keywords</p>
+                <p className="text-[12px] font-mono leading-snug text-[var(--text-secondary)]">homecare, dialysis, wellbaby</p>
               </div>
-              <div className="p-2.5 bg-slate-50 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-md flex items-center gap-2">
-                <div className="w-2 h-2 rounded-full bg-[#10B981] shrink-0"></div>
-                <span className="text-[13px] text-slate-800 dark:text-[#E7F0ED] font-medium">
+              <div className="px-3 py-2 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-[var(--brand-accent)] shrink-0"></div>
+                <span className="text-[12px] text-[var(--text-secondary)] font-medium">
                   {realtimeConnected ? 'Sync status: live' : 'Sync status: polling'}
                 </span>
               </div>
@@ -3635,20 +3636,18 @@ export default function App() {
 
     return (
       <div
-        className={`w-full max-w-full min-h-dvh flex flex-col font-sans transition-colors duration-150 overflow-x-hidden relative ${
-          isDark ? 'bg-[#0F201C] text-[#E7F0ED]' : 'bg-[#F6F8F7] text-slate-900'
-        }`}
+        className="w-full max-w-full h-dvh flex flex-col font-sans transition-colors duration-150 overflow-hidden relative bg-[var(--bg-app)] text-[var(--text-primary)]"
       >
-        {/* Top Navigation Bar */}
-        <header className="h-14 bg-white dark:bg-[#0F201C] border-b border-slate-200 dark:border-[#1E3B33] flex items-center justify-between gap-2 px-3 sm:px-5 shrink-0 z-20 relative w-full max-w-full">
-          <div className="flex items-center gap-[10px] min-w-0 flex-1">
+        {/* Top Navigation Bar (anchored) */}
+        <header className="h-14 bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)] flex items-center justify-between gap-2 px-4 sm:px-6 shrink-0 z-20 relative w-full max-w-full">
+          <div className="flex items-center gap-3 min-w-0 flex-1">
             <button
               type="button"
               onClick={() => setIsMobileMenuOpen(true)}
-              className="lg:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-700 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#142924] rounded-md transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
+              className="lg:hidden p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] rounded-lg transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
               aria-label="Open navigation menu"
             >
-              <Menu className="w-5 h-5" />
+              <Menu className="w-5 h-5" strokeWidth={1.5} />
             </button>
             <img
               alt="Elite Hospital"
@@ -3657,34 +3656,36 @@ export default function App() {
               src="/elite_logo_transparent.png"
             />
             <div className="min-w-0 flex-1">
-              <h1 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap leading-none">
+              <h1 className="text-[15px] font-medium text-[var(--text-primary)] whitespace-nowrap leading-none">
                 <span className="sm:hidden">Elite Occupancy</span>
                 <span className="hidden sm:inline">Elite Hospital Occupancy Manager</span>
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="hidden md:flex items-center gap-2 px-3 py-1.5 min-h-[38px] rounded-md bg-slate-50 dark:bg-[#142924] hover:bg-slate-100 dark:hover:bg-[#18322C] border border-slate-200 dark:border-[#1E3B33] text-[13px] font-medium text-slate-700 dark:text-[#9FB3AC] transition-colors cursor-pointer"
-              title="Quick search (Cmd+K)"
+              className="hidden md:flex items-center justify-between gap-4 px-3 h-9 min-w-[200px] rounded-lg bg-[var(--bg-card)] hover:bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[13px] font-normal text-[var(--text-muted)] transition-colors cursor-pointer"
+              title="Search (Cmd+K)"
             >
-              <Search className="w-3.5 h-3.5 text-slate-500 dark:text-[#9FB3AC]" />
-              <span>Quick search...</span>
-              <kbd className="ml-1.5 px-1.5 py-0.5 text-[13px] font-mono bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] rounded border border-slate-200 dark:border-[#1E3B33] flex items-center gap-0.5 leading-none">
-                <Command className="w-3 h-3" />K
+              <span className="flex items-center gap-2">
+                <Search className="w-3.5 h-3.5 text-[var(--text-muted)]" strokeWidth={1.5} />
+                <span>Search</span>
+              </span>
+              <kbd className="px-1.5 py-0.5 text-[11px] font-mono bg-[var(--bg-elevated)] text-[var(--text-secondary)] rounded border border-[var(--border-subtle)] flex items-center gap-0.5 leading-none">
+                <Command className="w-2.5 h-2.5" strokeWidth={1.5} />K
               </kbd>
             </button>
 
             <button
               type="button"
               onClick={() => setIsCommandPaletteOpen(true)}
-              className="hidden sm:flex md:hidden p-2 min-w-[38px] min-h-[38px] items-center justify-center rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-700 dark:text-[#E7F0ED] cursor-pointer"
+              className="hidden sm:flex md:hidden w-9 h-9 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] cursor-pointer"
               aria-label="Open quick search"
             >
-              <Search className="w-4 h-4" />
+              <Search className="w-4 h-4" strokeWidth={1.5} />
             </button>
 
             <SolarThemeToggle />
@@ -3698,17 +3699,17 @@ export default function App() {
                 aria-haspopup="menu"
                 aria-label="Settings"
                 title="Settings"
-                className="p-2 min-w-[38px] min-h-[38px] flex items-center justify-center rounded-md border border-slate-200 dark:border-[#1E3B33] bg-white dark:bg-[#142924] text-slate-700 dark:text-[#E7F0ED] hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary"
+                className="w-9 h-9 flex items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary"
               >
-                <Settings className="w-4 h-4" />
+                <Settings className="w-4 h-4" strokeWidth={1.5} />
               </button>
               {isSettingsMenuOpen && (
                 <div
                   role="menu"
                   aria-label="Workspace settings"
-                  className="absolute right-0 mt-2 w-60 rounded-lg bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] p-1.5 z-50"
+                  className="absolute right-0 mt-2 w-60 rounded-xl surface-popover p-1.5 z-50"
                 >
-                  <div className="px-2.5 py-1.5 text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] border-b border-slate-200 dark:border-[#1E3B33] mb-1">
+                  <div className="px-2.5 py-1.5 text-[12px] font-medium text-[var(--text-muted)] border-b border-[var(--border-subtle)] mb-1">
                     Data management
                   </div>
                   <button
@@ -3719,9 +3720,9 @@ export default function App() {
                       setIsSettingsMenuOpen(false);
                       handleOpenResetModal('occupancy');
                     }}
-                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] font-medium text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer disabled:opacity-50"
+                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <Trash2 className="w-4 h-4 shrink-0" strokeWidth={1.5} />
                     <span>Reset today's data</span>
                   </button>
                   <button
@@ -3732,36 +3733,36 @@ export default function App() {
                       setIsSettingsMenuOpen(false);
                       handleOpenResetModal('or');
                     }}
-                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] font-medium text-red-700 dark:text-[#FCA5A5] hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors cursor-pointer disabled:opacity-50"
+                    className="w-full text-left flex items-center gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium text-[var(--danger-text)] hover:bg-[var(--danger-bg)] transition-colors cursor-pointer disabled:opacity-50"
                   >
-                    <Trash2 className="w-4 h-4 shrink-0" />
+                    <Trash2 className="w-4 h-4 shrink-0" strokeWidth={1.5} />
                     <span>Reset OR list data</span>
                   </button>
                 </div>
               )}
             </div>
 
-            <div className="hidden xl:flex flex-col items-end text-right pl-1">
-              <span className="text-[13px] font-semibold text-slate-900 dark:text-[#E7F0ED] leading-tight">Mohanad M.D.</span>
-              <span className="text-[13px] font-mono text-slate-600 dark:text-[#9FB3AC] tabular-nums leading-tight">
+            <div className="hidden xl:flex flex-col items-end text-right pl-3 ml-1 border-l border-[var(--border-subtle)]">
+              <span className="text-[13px] font-medium text-[var(--text-primary)] leading-tight">Mohanad M.D.</span>
+              <span className="text-[12px] font-mono text-[var(--text-muted)] tabular-nums leading-tight">
                 {(() => {
                   const now = new Date(new Date().toLocaleString("en-US", { timeZone: "Africa/Cairo" }));
                   return `${now.getDate()}-${now.getMonth() + 1}-${now.getFullYear()}`;
-                })()} | {new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Cairo' })}
+                })()} · {new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Africa/Cairo' })}
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:pl-2 sm:border-l sm:border-slate-200 dark:sm:border-[#1E3B33]">
+            <div className="flex items-center gap-1.5 pl-1">
               <button
                 type="button"
                 onClick={handleLogout}
-                className="hidden sm:flex p-2 min-w-[38px] min-h-[38px] items-center justify-center text-slate-600 dark:text-[#9FB3AC] hover:text-red-700 dark:hover:text-[#FCA5A5] transition-colors hover:bg-slate-100 dark:hover:bg-[#142924] rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
+                className="hidden sm:flex w-9 h-9 items-center justify-center text-[var(--text-muted)] hover:text-[var(--danger-text)] transition-colors hover:bg-[var(--bg-elevated)] rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary cursor-pointer"
                 title="Sign out"
                 aria-label="Sign out"
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut className="w-4 h-4" strokeWidth={1.5} />
               </button>
-              <div className="w-8 h-8 rounded-full bg-brand-primary text-white dark:text-[#062019] flex items-center justify-center font-semibold text-[13px] shrink-0">
+              <div className="w-8 h-8 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[var(--text-primary)] flex items-center justify-center font-medium text-[13px] shrink-0">
                 M
               </div>
             </div>
@@ -3777,36 +3778,36 @@ export default function App() {
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
                 onClick={() => setIsMobileMenuOpen(false)}
-                className="fixed inset-0 bg-slate-950/50 z-50 lg:hidden"
+                className="fixed inset-0 bg-black/50 z-50 lg:hidden"
                 aria-hidden="true"
               />
               <motion.div
                 initial={{ x: '-100%' }}
                 animate={{ x: 0 }}
                 exit={{ x: '-100%' }}
-                transition={{ duration: 0.2, ease: 'easeOut' }}
-                className="fixed inset-y-0 left-0 w-[290px] max-w-[85vw] bg-white dark:bg-[#0F201C] border-r border-slate-200 dark:border-[#1E3B33] p-4 flex flex-col gap-4 z-50 overflow-y-auto lg:hidden"
+                transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                className="fixed inset-y-0 left-0 w-[288px] max-w-[85vw] bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] p-4 flex flex-col gap-4 z-50 overflow-y-auto lg:hidden"
                 role="dialog"
                 aria-modal="true"
                 aria-label="Navigation Menu"
               >
-                <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-[#1E3B33]">
-                  <div className="flex items-center gap-[10px]">
+                <div className="flex items-center justify-between pb-3 border-b border-[var(--border-subtle)]">
+                  <div className="flex items-center gap-3">
                     <img
                       alt="Elite Hospital"
                       className="h-7 w-auto object-contain shrink-0"
                       referrerPolicy="no-referrer"
                       src="/elite_logo_transparent.png"
                     />
-                    <span className="font-semibold text-[15px] text-slate-900 dark:text-[#E7F0ED]">Elite Occupancy</span>
+                    <span className="font-medium text-[15px] text-[var(--text-primary)]">Elite Occupancy</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setIsMobileMenuOpen(false)}
-                    className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-slate-600 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED] rounded-md hover:bg-slate-100 dark:hover:bg-[#142924] transition-colors cursor-pointer"
+                    className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] rounded-lg hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer"
                     aria-label="Close navigation menu"
                   >
-                    <X className="w-5 h-5" />
+                    <X className="w-5 h-5" strokeWidth={1.5} />
                   </button>
                 </div>
                 {renderSidebarNavContent(() => setIsMobileMenuOpen(false))}
@@ -3816,46 +3817,42 @@ export default function App() {
         </AnimatePresence>
 
         <div className="flex-1 flex min-w-0 overflow-hidden">
-          {/* Desktop Sidebar */}
-          <aside className="hidden lg:flex w-[268px] bg-white dark:bg-[#0F201C] border-r border-slate-200 dark:border-[#1E3B33] p-3.5 flex-col shrink-0 overflow-y-auto z-10 custom-scrollbar">
+          {/* Desktop Sidebar (264px, independently scrollable) */}
+          <aside className="hidden lg:flex w-[264px] bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] px-3 py-4 flex-col shrink-0 overflow-y-auto z-10 custom-scrollbar">
             {renderSidebarNavContent()}
           </aside>
 
-          {/* Main Dashboard Content */}
-          <main className="flex-1 min-w-0 w-full p-4 sm:p-6 lg:p-7 overflow-y-auto overflow-x-hidden flex flex-col relative z-0 custom-scrollbar">
-            <header className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-6 shrink-0 relative">
-              <img
-                src="/elite_logo_transparent.png"
-                alt=""
-                aria-hidden="true"
-                className="pointer-events-none select-none hidden sm:block absolute -top-2 right-0 w-16 h-auto opacity-[0.05] z-0"
-              />
+          {/* Main Dashboard Content (independently scrollable) */}
+          <main className="flex-1 min-w-0 w-full p-4 sm:p-6 lg:px-8 lg:py-7 overflow-y-auto overflow-x-hidden flex flex-col relative z-0 custom-scrollbar">
+            <header className="flex flex-col sm:flex-row justify-between items-start sm:items-end gap-4 mb-6 shrink-0 relative">
               <div className="relative z-10 min-w-0">
-                <h2 className="text-xl sm:text-2xl font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                <h2 className="text-[24px] sm:text-[28px] leading-8 font-medium tracking-display text-[var(--text-primary)]">
                   {VIEW_META[currentView].title}
                 </h2>
-                <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-1">
+                <p className="text-[14px] text-[var(--text-secondary)] mt-1">
                   {VIEW_META[currentView].subtitle}
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto relative z-10">
-                <div className="relative flex-1 sm:flex-none">
-                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 dark:text-[#9FB3AC]" />
-                  <input
-                    type="text"
-                    placeholder="Filter patients / rooms..."
-                    value={searchQuery}
-                    onChange={(e) => {
-                      setSearchQuery(e.target.value);
-                      if (currentView !== 'patients' && e.target.value.trim().length > 0) {
-                        setCurrentView('patients');
-                      }
-                    }}
-                    aria-label="Patient and room search"
-                    className="w-full sm:w-64 pl-9 pr-3.5 py-2 min-h-[38px] bg-white dark:bg-[#142924] border border-slate-300 dark:border-[#1E3B33] rounded-md focus:outline-none focus:ring-2 focus:ring-brand-primary text-[13px] text-slate-900 dark:text-[#E7F0ED]"
-                  />
+              {currentView !== 'dashboard' && (
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto relative z-10">
+                  <div className="relative flex-1 sm:flex-none">
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.5} />
+                    <input
+                      type="text"
+                      placeholder="Filter patients or rooms"
+                      value={searchQuery}
+                      onChange={(e) => {
+                        setSearchQuery(e.target.value);
+                        if (currentView !== 'patients' && e.target.value.trim().length > 0) {
+                          setCurrentView('patients');
+                        }
+                      }}
+                      aria-label="Patient and room search"
+                      className="w-full sm:w-64 pl-9 pr-3.5 h-9 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg focus:outline-none focus:ring-2 focus:ring-brand-primary text-[13px] text-[var(--text-primary)]"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
             </header>
 
             {fetchError && (
@@ -3877,11 +3874,11 @@ export default function App() {
                 exit={{ opacity: 0, y: -10 }}
                 className="space-y-8 min-w-0 w-full max-w-full"
               >
-                {/* Dashboard Tabs Selector */}
+                {/* Dashboard Tabs Selector (clean text + quiet mono counts) */}
                 <div
                   role="tablist"
                   aria-label="Operational dashboards"
-                  className="flex items-center overflow-x-auto custom-scrollbar border-b border-slate-200 dark:border-[#1E3B33] pb-px gap-5 sm:gap-6 px-1 shrink-0"
+                  className="flex items-center overflow-x-auto custom-scrollbar border-b border-[var(--border-subtle)] gap-6 shrink-0"
                 >
                   <button
                     type="button"
@@ -3890,17 +3887,17 @@ export default function App() {
                     aria-selected={dashboardTab === 'hospital'}
                     aria-controls="dashboard-panel-hospital"
                     onClick={() => setDashboardTab('hospital')}
-                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
+                    className={`min-h-[40px] pb-3 pt-1 text-[14px] transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 ${
                       dashboardTab === 'hospital'
-                        ? 'text-[#047857] dark:text-[#10B981]'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
+                        ? 'text-[var(--text-primary)] font-medium'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-normal'
                     }`}
                   >
-                    Hospital Occupancy Dashboard
+                    Inpatient beds
                     {dashboardTab === 'hospital' && (
                       <motion.div
                         layoutId="activeSubDashboardTab"
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--brand-accent)]"
                       />
                     )}
                   </button>
@@ -3911,22 +3908,22 @@ export default function App() {
                     aria-selected={dashboardTab === 'or-list'}
                     aria-controls="dashboard-panel-or-list"
                     onClick={() => setDashboardTab('or-list')}
-                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
+                    className={`min-h-[40px] pb-3 pt-1 text-[14px] transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 ${
                       dashboardTab === 'or-list'
-                        ? 'text-[#047857] dark:text-[#10B981]'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
+                        ? 'text-[var(--text-primary)] font-medium'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-normal'
                     }`}
                   >
-                    OR Dashboard
+                    Operating rooms
                     {(orListCount > 0 || orOccupancyPatients.length > 0) && (
-                      <span className="px-2 py-0.5 bg-slate-100 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium rounded-full font-mono tabular-nums">
+                      <span className="text-[12px] font-mono tabular-nums text-[var(--text-muted)]">
                         {orListCount > 0 ? orListCount : orOccupancyPatients.length}
                       </span>
                     )}
                     {dashboardTab === 'or-list' && (
                       <motion.div
                         layoutId="activeSubDashboardTab"
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--brand-accent)]"
                       />
                     )}
                   </button>
@@ -3937,23 +3934,22 @@ export default function App() {
                     aria-selected={dashboardTab === 'opd'}
                     aria-controls="dashboard-panel-opd"
                     onClick={() => setDashboardTab('opd')}
-                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
+                    className={`min-h-[40px] pb-3 pt-1 text-[14px] transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 ${
                       dashboardTab === 'opd'
-                        ? 'text-[#047857] dark:text-[#10B981]'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
+                        ? 'text-[var(--text-primary)] font-medium'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-normal'
                     }`}
                   >
-                    <Stethoscope className="w-4 h-4 shrink-0" />
-                    OPD Dashboard
+                    Outpatient (OPD)
                     {opdList.length > 0 && (
-                      <span className="px-2 py-0.5 bg-slate-100 dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] text-[13px] font-medium rounded-full font-mono tabular-nums">
+                      <span className="text-[12px] font-mono tabular-nums text-[var(--text-muted)]">
                         {opdList.length}
                       </span>
                     )}
                     {dashboardTab === 'opd' && (
                       <motion.div
                         layoutId="activeSubDashboardTab"
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--brand-accent)]"
                       />
                     )}
                   </button>
@@ -3964,18 +3960,17 @@ export default function App() {
                     aria-selected={dashboardTab === 'procedures'}
                     aria-controls="dashboard-panel-procedures"
                     onClick={() => setDashboardTab('procedures')}
-                    className={`min-h-[44px] pb-3 pt-2 text-[14px] font-semibold transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 rounded-t-md ${
+                    className={`min-h-[40px] pb-3 pt-1 text-[14px] transition-colors relative flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary/50 ${
                       dashboardTab === 'procedures'
-                        ? 'text-[#047857] dark:text-[#10B981]'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-[#9FB3AC] dark:hover:text-[#E7F0ED]'
+                        ? 'text-[var(--text-primary)] font-medium'
+                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-normal'
                     }`}
                   >
-                    <HeartPulse className="w-4 h-4 shrink-0" />
                     Cath Lab &amp; Endoscopy
                     {dashboardTab === 'procedures' && (
                       <motion.div
                         layoutId="activeSubDashboardTab"
-                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[#047857] dark:bg-[#10B981]"
+                        className="absolute bottom-0 left-0 right-0 h-0.5 bg-[var(--brand-accent)]"
                       />
                     )}
                   </button>
@@ -4003,73 +3998,59 @@ export default function App() {
 
                 {/* Auto-Fetch Schedule & Cloud Sync Bar with Dual Timestamps (Inpatient & OR only) */}
                 {(dashboardTab === 'hospital' || dashboardTab === 'or-list') && (
-                <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] text-slate-900 dark:text-[#E7F0ED] p-4 rounded-lg flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 w-full">
+                <div className="surface-card text-[var(--text-primary)] px-4 py-3 rounded-xl flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4 w-full">
                   <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-5 min-w-0">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-slate-800 dark:text-[#E7F0ED] shrink-0">
-                      <span className={`inline-flex rounded-full h-2.5 w-2.5 ${isDbUpdatePulsing ? 'bg-[#F59E0B]' : 'bg-[#10B981]'}`} />
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)] shrink-0">
+                      <span className={`inline-flex rounded-full h-2 w-2 ${isDbUpdatePulsing ? 'bg-[var(--warning-text)]' : 'bg-[var(--brand-accent)]'}`} />
                       <span>{realtimeConnected ? 'Realtime DB live' : 'DB polling mode'}</span>
                     </div>
 
-                    <div className="hidden sm:block h-8 w-px bg-slate-200 dark:bg-[#1E3B33] shrink-0" />
+                    <div className="hidden sm:block h-6 w-px bg-[var(--border-subtle)] shrink-0" />
 
-                    <div className="flex flex-col gap-1 text-[13px] min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[12px] min-w-0">
                       <div
-                        className="flex flex-wrap items-baseline gap-1.5"
+                        className="flex items-baseline gap-1.5"
                         title={uploadedAtFormatted ? `Last sheet upload: ${uploadedAtFormatted.full} (Africa/Cairo)` : 'No sheet uploaded yet'}
                       >
-                        <span className="text-slate-600 dark:text-[#9FB3AC] font-medium whitespace-nowrap">Last sheet upload:</span>
+                        <span className="text-[var(--text-muted)] whitespace-nowrap">Sheet upload</span>
                         {uploadedAtFormatted ? (
-                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap">
+                          <span className="font-mono tabular-nums font-medium text-[var(--text-secondary)] whitespace-nowrap">
                             {uploadedAtFormatted.date} {uploadedAtFormatted.time}
                           </span>
                         ) : (
-                          <span className="text-slate-600 dark:text-[#9FB3AC] whitespace-nowrap">Not uploaded yet</span>
+                          <span className="text-[var(--text-muted)] whitespace-nowrap">Not uploaded yet</span>
                         )}
                       </div>
 
                       <div
-                        className="flex flex-wrap items-baseline gap-1.5"
+                        className="flex items-baseline gap-1.5"
                         title={cloudDbFormatted ? `Database updated: ${cloudDbFormatted.full} (Africa/Cairo)` : 'In sync with Supabase'}
                       >
-                        <span className="text-slate-600 dark:text-[#9FB3AC] font-medium whitespace-nowrap">Database updated:</span>
+                        <span className="text-[var(--text-muted)] whitespace-nowrap">Database</span>
                         {cloudDbFormatted ? (
-                          <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-[#E7F0ED] whitespace-nowrap">
+                          <span className="font-mono tabular-nums font-medium text-[var(--text-secondary)] whitespace-nowrap">
                             {cloudDbFormatted.date} {cloudDbFormatted.time}
                           </span>
                         ) : (
-                          <span className="text-[#047857] dark:text-[#10B981] font-medium whitespace-nowrap">In sync</span>
+                          <span className="text-[var(--accent-text)] font-medium whitespace-nowrap">In sync</span>
                         )}
                       </div>
                     </div>
                   </div>
 
-                  {/* Sync Now & Sync Schedule Controls */}
-                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await fetchData({ force: true });
-                        setOccupancyHistoryRefreshKey(k => k + 1);
-                      }}
-                      disabled={loading}
-                      className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-brand-primary hover:bg-brand-hover disabled:opacity-50 text-white dark:text-[#062019] text-[13px] font-semibold rounded-md cursor-pointer transition-colors"
-                      title="Force immediate database sync"
-                    >
-                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-                      Sync now
-                    </button>
-
-                    <div className="flex items-center gap-1.5 bg-slate-50 dark:bg-[#0F201C] p-1 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px]">
-                      <span className="px-2 text-slate-600 dark:text-[#9FB3AC] font-medium">
-                        Sync schedule
+                  {/* Sync Schedule (quiet segmented control) + Sync Now (single primary accent) */}
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+                    <div className="flex items-center gap-0.5 bg-[var(--bg-app)] p-1 rounded-lg border border-[var(--border-subtle)] text-[12px]">
+                      <span className="px-2 text-[var(--text-muted)] font-normal">
+                        Schedule
                       </span>
                       <button
                         type="button"
                         onClick={() => handleUpdateScheduleRate('off')}
-                        className={`px-2.5 py-1 rounded-md font-medium text-[13px] transition-colors cursor-pointer ${
+                        className={`px-2.5 h-7 rounded-md font-medium text-[12px] transition-colors cursor-pointer border ${
                           autoFetchScheduleRate === 'off'
-                            ? 'bg-brand-primary text-white dark:text-[#062019]'
-                            : 'text-slate-700 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
+                            ? 'surface-active text-[var(--text-primary)]'
+                            : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                         title="Instant realtime on DB change only"
                       >
@@ -4078,10 +4059,10 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleUpdateScheduleRate('30m')}
-                        className={`px-2.5 py-1 rounded-md font-medium text-[13px] transition-colors cursor-pointer ${
+                        className={`px-2.5 h-7 rounded-md font-medium text-[12px] transition-colors cursor-pointer border ${
                           autoFetchScheduleRate === '30m'
-                            ? 'bg-brand-primary text-white dark:text-[#062019]'
-                            : 'text-slate-700 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED]'
+                            ? 'surface-active text-[var(--text-primary)]'
+                            : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                         }`}
                         title="Auto-fetch every 30 minutes"
                       >
@@ -4093,6 +4074,20 @@ export default function App() {
                       rate={autoFetchScheduleRate}
                       onFetch={handleSilentFetch}
                     />
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await fetchData({ force: true });
+                        setOccupancyHistoryRefreshKey(k => k + 1);
+                      }}
+                      disabled={loading}
+                      className="inline-flex items-center justify-center gap-2 px-4 h-9 bg-brand-primary hover:bg-brand-hover disabled:opacity-50 text-white dark:text-[#071913] text-[13px] font-medium rounded-lg cursor-pointer transition-colors"
+                      title="Force immediate database sync"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                      Sync now
+                    </button>
                   </div>
                 </div>
                 )}
@@ -4105,24 +4100,23 @@ export default function App() {
                     className="space-y-6"
                   >
 
-                {/* Metrics Matrix: 4 Clinical Domains (Plain Figure Rows) */}
-                <div className="space-y-5 shrink-0">
+                {/* Metrics Matrix: 4 Clinical Domains (Clean numbers-only strips) */}
+                <div className="space-y-6 shrink-0">
                   {/* Domain 1: Capacity & census */}
                   <div>
-                    <div className="flex items-center justify-between mb-2 px-0.5">
-                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC]">
+                    <div className="flex items-baseline justify-between mb-2">
+                      <h3 className="text-[13px] font-medium text-[var(--text-secondary)]">
                         Capacity &amp; census
                       </h3>
-                      <span className="text-[13px] font-mono text-slate-600 dark:text-[#9FB3AC] tabular-nums">
-                        Total rate: {totalOccupancyRate}%
+                      <span className="text-[12px] font-mono text-[var(--text-muted)] tabular-nums">
+                        Total hospital rate {totalOccupancyRate}%
                       </span>
                     </div>
-                    <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                    <div className="surface-card rounded-xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] overflow-hidden">
                       <StatCard
-                        label="Inpatient occupancy rate"
+                        label="Inpatient occupancy"
                         value={`${inpatientOccupancyRate}%`}
-                        subValue={`${inpatientOccupied} / ${inpatientTotalSlots} inpatient beds`}
-                        icon={<Percent />}
+                        subValue={`${inpatientOccupied} of ${inpatientTotalSlots} inpatient beds`}
                         highlighted={true}
                         onClick={() => {
                           setZoneFilter('all');
@@ -4134,7 +4128,6 @@ export default function App() {
                         label="Total occupied"
                         value={`${totalOccupied} / ${totalSlots}`}
                         subValue="Active patient beds"
-                        icon={<Users />}
                         onClick={() => {
                           setZoneFilter('all');
                           setPaymentFilter('all');
@@ -4142,17 +4135,14 @@ export default function App() {
                         }}
                       />
                       <StatCard
-                        label="Available"
+                        label="Available rooms"
                         value={`${generalAvailableRoomsCount}`}
-                        subValue="General ward rooms"
-                        icon={<Building2 />}
+                        subValue="General ward vacant"
                       />
                       <StatCard
-                        label="Cumulative occupancy"
+                        label="Month-to-date rate"
                         value={cumulativeBedData ? `${cumulativeBedData.inpatient.rate.toFixed(1)}%` : '—'}
-                        subValue={cumulativeBedData ? `MTD · ${cumulativeBedData.inpatient.patientDays.toLocaleString()} pt-days · Tot ${cumulativeBedData.total.rate.toFixed(1)}%` : 'Month-to-date rate'}
-                        icon={<TrendingUp />}
-                        highlighted={true}
+                        subValue={cumulativeBedData ? `${cumulativeBedData.inpatient.patientDays.toLocaleString()} pt-days · Total ${cumulativeBedData.total.rate.toFixed(1)}%` : 'Month-to-date rate'}
                       />
                     </div>
                   </div>
@@ -4160,26 +4150,25 @@ export default function App() {
                   {/* Domain 2 & 3: Daily flow + Financial payer mix */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
                     <div className="lg:col-span-7 space-y-2 min-w-0">
-                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                      <h3 className="text-[13px] font-medium text-[var(--text-secondary)]">
                         Daily flow &amp; throughput
                       </h3>
-                      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
-                        <StatCard label="Today's entries" value={`${todaysEntries}`} subValue="Admitted today" icon={<Calendar />} />
-                        <StatCard label="Discharged" value={`${dischargedPatients.length}`} subValue="Sync difference" icon={<LogOut />} />
-                        <StatCard label="Dialysis cases" value={`${dialysisCount}`} subValue="Daily sessions" icon={<Activity />} />
+                      <div className="surface-card rounded-xl grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] overflow-hidden">
+                        <StatCard label="Today's entries" value={`${todaysEntries}`} subValue="Admitted today" />
+                        <StatCard label="Discharged" value={`${dischargedPatients.length}`} subValue="Sync difference" />
+                        <StatCard label="Dialysis cases" value={`${dialysisCount}`} subValue="Daily sessions" />
                       </div>
                     </div>
 
                     <div className="lg:col-span-5 space-y-2 min-w-0">
-                      <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                      <h3 className="text-[13px] font-medium text-[var(--text-secondary)]">
                         Financial payer mix
                       </h3>
-                      <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                      <div className="surface-card rounded-xl grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] overflow-hidden">
                         <StatCard
                           label="Cash cases"
                           value={`${cashCount}`}
-                          subValue="Self-pay mode"
-                          icon={<CreditCard />}
+                          subValue="Self-pay"
                           onClick={() => {
                             setPaymentFilter('cash');
                             setCurrentView('patients');
@@ -4189,7 +4178,6 @@ export default function App() {
                           label="Insured cases"
                           value={`${insuredCount}`}
                           subValue="Insurance covered"
-                          icon={<ShieldCheck />}
                           onClick={() => {
                             setPaymentFilter('insured');
                             setCurrentView('patients');
@@ -4201,22 +4189,20 @@ export default function App() {
 
                   {/* Domain 4: Clinical watchlist & escalations */}
                   <div className="space-y-2 min-w-0">
-                    <h3 className="text-[13px] font-semibold text-slate-700 dark:text-[#9FB3AC] px-0.5">
+                    <h3 className="text-[13px] font-medium text-[var(--text-secondary)]">
                       Clinical watchlist &amp; escalations
                     </h3>
-                    <div className="bg-white dark:bg-[#142924] border border-slate-200 dark:border-[#1E3B33] rounded-lg grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-[#1E3B33] overflow-hidden">
+                    <div className="surface-card rounded-xl grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--border-subtle)] overflow-hidden">
                       <StatCard
                         label="Critical zones"
                         value={`${criticalZonesCount}`}
-                        subValue="> 80% capacity"
-                        icon={<AlertCircle />}
+                        subValue="Above 80% bed capacity"
                         color={criticalZonesCount > 0 ? 'amber' : undefined}
                       />
                       <StatCard
                         label="VIP cases"
                         value={`${vipCount}`}
-                        subValue="Active VIP cases"
-                        icon={<Crown />}
+                        subValue="Active VIP patients"
                         onClick={() => {
                           setCurrentView('patients');
                           setPaymentFilter('vip');
@@ -4228,7 +4214,6 @@ export default function App() {
                         label="Patients exceeding ALOS"
                         value={`${exceedingALOSPatients.length}`}
                         subValue="Exceeds threshold limits"
-                        icon={<AlertCircle />}
                         color={exceedingALOSPatients.length > 0 ? 'amber' : undefined}
                         onCopy={copyExceedingALOSPatients}
                         copyLabel="Copy patients list"
@@ -4244,47 +4229,63 @@ export default function App() {
                   error={cumulativeBedError}
                 />
 
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
                   <div className="lg:col-span-2 space-y-6 min-w-0">
-                    {/* Occupancy Distribution Chart */}
-                    <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33]">
-                      <div className="flex flex-wrap justify-between items-center gap-2 mb-4">
-                        <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Occupancy distribution</h3>
-                        <span className="text-[13px] text-slate-600 dark:text-[#9FB3AC]">
-                          Percent of bed capacity (0–100% scale)
-                        </span>
+                    {/* Occupancy Distribution Chart (The Visual Moment) */}
+                    <div className="surface-card px-6 py-5 rounded-xl">
+                      <div className="flex flex-wrap justify-between items-baseline gap-3 mb-5">
+                        <div>
+                          <h3 className="text-[15px] font-medium text-[var(--text-primary)]">Occupancy distribution</h3>
+                          <p className="text-[12px] text-[var(--text-muted)] mt-0.5">
+                            Share of unit bed capacity · 80% escalation threshold marked
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-4 text-[12px] text-[var(--text-muted)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-[2px] bg-[#B8C2C0] dark:bg-[#3B4244]" />
+                            Normal
+                          </span>
+                          <span className="inline-flex items-center gap-1.5">
+                            <span className="w-2 h-2 rounded-[2px] bg-[#DC2626] dark:bg-[#E5484D]" />
+                            &gt;80% critical
+                          </span>
+                        </div>
                       </div>
                       {(() => {
                         const chartStats = stats.map((s) => {
                           const rawPct = s.total > 0 ? Number(((s.occupied / s.total) * 100).toFixed(1)) : 0;
-                          const plotPct = Math.min(100, rawPct);
+                          const plotPct = rawPct === 0 ? 1.2 : Math.min(100, rawPct);
                           return {
                             ...s,
                             rawPct,
                             plotPct,
+                            isZero: rawPct === 0,
                             isOver100: rawPct > 100,
-                            displayLabel: rawPct > 100 ? `▲ ${rawPct}%` : `${rawPct}%`,
+                            displayLabel: rawPct > 100 ? `▲ ${rawPct.toFixed(1)}%` : `${rawPct.toFixed(1)}%`,
                           };
                         });
                         const overCapZones = chartStats.filter((z) => z.isOver100);
-                        const tickColor = isDark ? '#E7F0ED' : '#1E293B';
-                        const mutedTick = isDark ? '#9FB3AC' : '#475569';
-                        const gridStroke = isDark ? '#1E3B33' : '#E2E8F0';
+                        const tickColor = isDark ? '#EDEDED' : '#141717';
+                        const mutedTick = isDark ? '#7A8280' : '#707876';
+                        const gridStroke = isDark ? 'rgba(237, 240, 239, 0.06)' : 'rgba(20, 23, 23, 0.07)';
+                        const barNeutral = isDark ? '#3B4244' : '#B8C2C0';
+                        const barZero = isDark ? 'rgba(237, 240, 239, 0.08)' : 'rgba(20, 23, 23, 0.08)';
+                        const barCrit = isDark ? '#E5484D' : '#DC2626';
                         const mobileChartHeight = Math.max(320, chartStats.length * 36 + 32);
 
                         return (
                           <>
                             {overCapZones.length > 0 && (
-                              <div className="mb-3 px-3 py-2 rounded-md border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/15 text-[13px] text-red-800 dark:text-[#FCA5A5] font-medium">
+                              <div className="mb-3 px-3 py-2 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[12px] text-[var(--danger-text)] font-medium">
                                 Above 100% capacity (capped at plot top):{' '}
-                                {overCapZones.map((z) => `${z.name} ${z.rawPct}% (${z.occupied}/${z.total})`).join(', ')}
+                                {overCapZones.map((z) => `${z.name} ${z.rawPct.toFixed(1)}% (${z.occupied}/${z.total})`).join(', ')}
                               </div>
                             )}
                             <div
                               className="w-full min-w-0"
-                              style={{ height: isMobileViewport ? mobileChartHeight : 330 }}
+                              style={{ height: isMobileViewport ? mobileChartHeight : 300 }}
                             >
-                              <ResponsiveContainer width="100%" height={isMobileViewport ? mobileChartHeight : 330} minWidth={0}>
+                              <ResponsiveContainer width="100%" height={isMobileViewport ? mobileChartHeight : 300} minWidth={0}>
                                 {isMobileViewport ? (
                                   <BarChart
                                     data={chartStats}
@@ -4298,7 +4299,7 @@ export default function App() {
                                       domain={[0, 100]}
                                       ticks={[0, 25, 50, 75, 100]}
                                       tickFormatter={(v) => `${v}%`}
-                                      tick={{ fill: mutedTick, fontSize: 13 }}
+                                      tick={{ fill: mutedTick, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
                                       axisLine={{ stroke: gridStroke }}
                                       tickLine={false}
                                     />
@@ -4307,20 +4308,21 @@ export default function App() {
                                       dataKey="name"
                                       width={88}
                                       interval={0}
-                                      tick={{ fill: tickColor, fontSize: 13, fontWeight: 500 }}
+                                      tick={{ fill: mutedTick, fontSize: 12 }}
                                       axisLine={false}
                                       tickLine={false}
                                     />
+                                    <ReferenceLine x={80} stroke={barCrit} strokeOpacity={0.45} strokeDasharray="4 4" />
                                     <Tooltip
-                                      cursor={{ fill: isDark ? 'rgba(16, 185, 129, 0.08)' : 'rgba(15, 23, 42, 0.04)' }}
+                                      cursor={{ fill: isDark ? 'rgba(255, 255, 255, 0.03)' : 'rgba(20, 23, 23, 0.03)' }}
                                       content={({ active, payload }) => {
                                         if (!active || !payload || !payload.length) return null;
                                         const entry = payload[0].payload;
                                         return (
-                                          <div className="bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] px-3 py-2 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px] space-y-1">
-                                            <div className="font-semibold">{entry.name}</div>
-                                            <div className="font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC]">
-                                              Occupied: <strong className="text-slate-900 dark:text-[#E7F0ED]">{entry.occupied} / {entry.total}</strong> ({entry.rawPct}%)
+                                          <div className="surface-popover text-[var(--text-primary)] px-3 py-2 rounded-lg text-[12px] space-y-1">
+                                            <div className="font-medium">{entry.name}</div>
+                                            <div className="font-mono tabular-nums text-[var(--text-secondary)]">
+                                              Occupied <strong className="font-medium text-[var(--text-primary)]">{entry.occupied}/{entry.total}</strong> ({entry.rawPct.toFixed(1)}%)
                                             </div>
                                           </div>
                                         );
@@ -4330,7 +4332,7 @@ export default function App() {
                                       {chartStats.map((entry, index) => (
                                         <Cell
                                           key={`cell-m-${index}`}
-                                          fill={entry.rawPct > 80 ? '#EF4444' : '#10B981'}
+                                          fill={entry.rawPct > 80 ? barCrit : entry.isZero ? barZero : barNeutral}
                                         />
                                       ))}
                                       <LabelList
@@ -4338,47 +4340,58 @@ export default function App() {
                                         position="right"
                                         offset={6}
                                         fill={tickColor}
-                                        fontSize={13}
-                                        fontWeight={600}
+                                        fontSize={11}
+                                        fontFamily="JetBrains Mono, monospace"
+                                        fontWeight={500}
                                       />
                                     </Bar>
                                   </BarChart>
                                 ) : (
                                   <BarChart
                                     data={chartStats}
-                                    margin={{ top: 26, right: 12, left: 0, bottom: 24 }}
+                                    margin={{ top: 26, right: 12, left: 0, bottom: 20 }}
                                   >
-                                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={gridStroke} />
+                                    <CartesianGrid vertical={false} stroke={gridStroke} />
                                     <XAxis
                                       dataKey="name"
                                       interval={0}
-                                      height={44}
-                                      angle={-22}
-                                      textAnchor="end"
-                                      dy={4}
+                                      height={38}
                                       tickLine={false}
                                       axisLine={{ stroke: gridStroke }}
-                                      tick={{ fill: tickColor, fontSize: 13, fontWeight: 500 }}
+                                      tick={{ fill: mutedTick, fontSize: 11 }}
                                     />
                                     <YAxis
                                       domain={[0, 100]}
                                       ticks={[0, 25, 50, 75, 100]}
                                       tickFormatter={(v) => `${v}%`}
-                                      width={48}
+                                      width={44}
                                       tickLine={false}
                                       axisLine={false}
-                                      tick={{ fill: mutedTick, fontSize: 13 }}
+                                      tick={{ fill: mutedTick, fontSize: 11, fontFamily: 'JetBrains Mono, monospace' }}
+                                    />
+                                    <ReferenceLine
+                                      y={80}
+                                      stroke={barCrit}
+                                      strokeOpacity={0.45}
+                                      strokeDasharray="4 4"
+                                      label={{
+                                        value: '80% threshold',
+                                        position: 'insideTopRight',
+                                        fill: barCrit,
+                                        fontSize: 10,
+                                        fontFamily: 'JetBrains Mono, monospace',
+                                      }}
                                     />
                                     <Tooltip
-                                      cursor={{ fill: isDark ? 'rgba(16, 185, 129, 0.08)' : 'rgba(15, 23, 42, 0.04)' }}
+                                      cursor={{ fill: isDark ? 'rgba(255, 255, 255, 0.03)' : 'rgba(20, 23, 23, 0.03)' }}
                                       content={({ active, payload }) => {
                                         if (!active || !payload || !payload.length) return null;
                                         const entry = payload[0].payload;
                                         return (
-                                          <div className="bg-white dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] px-3 py-2 rounded-md border border-slate-200 dark:border-[#1E3B33] text-[13px] space-y-1">
-                                            <div className="font-semibold">{entry.name}</div>
-                                            <div className="font-mono tabular-nums text-slate-700 dark:text-[#9FB3AC]">
-                                              Occupied: <strong className="text-slate-900 dark:text-[#E7F0ED]">{entry.occupied} / {entry.total}</strong> ({entry.rawPct}%)
+                                          <div className="surface-popover text-[var(--text-primary)] px-3 py-2 rounded-lg text-[12px] space-y-1">
+                                            <div className="font-medium">{entry.name}</div>
+                                            <div className="font-mono tabular-nums text-[var(--text-secondary)]">
+                                              Occupied <strong className="font-medium text-[var(--text-primary)]">{entry.occupied}/{entry.total}</strong> ({entry.rawPct.toFixed(1)}%)
                                             </div>
                                           </div>
                                         );
@@ -4388,16 +4401,17 @@ export default function App() {
                                       {chartStats.map((entry, index) => (
                                         <Cell
                                           key={`cell-${index}`}
-                                          fill={entry.rawPct > 80 ? '#EF4444' : '#10B981'}
+                                          fill={entry.rawPct > 80 ? barCrit : entry.isZero ? barZero : barNeutral}
                                         />
                                       ))}
                                       <LabelList
                                         dataKey="displayLabel"
                                         position="top"
-                                        offset={6}
+                                        offset={8}
                                         fill={tickColor}
-                                        fontSize={13}
-                                        fontWeight={600}
+                                        fontSize={11}
+                                        fontFamily="JetBrains Mono, monospace"
+                                        fontWeight={500}
                                       />
                                     </Bar>
                                   </BarChart>
@@ -4652,51 +4666,59 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Resource Health (single unified floor & unit list) */}
-                  <div className="bg-white dark:bg-[#142924] p-5 rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col self-start">
-                    <div className="flex flex-wrap justify-between items-baseline gap-2 mb-4 pb-3 border-b border-slate-200 dark:border-[#1E3B33]">
-                      <h3 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">Resource health</h3>
-                      <span className="text-[13px] font-mono tabular-nums text-slate-600 dark:text-[#9FB3AC]">
-                        Inpatient {inpatientOccupancyRate}% · Total {totalOccupancyRate}%
+                  {/* Resource Health (ranked clinical triage ledger) */}
+                  <div className="surface-card px-6 py-5 rounded-xl flex flex-col self-start">
+                    <div className="flex flex-wrap justify-between items-baseline gap-2 mb-4 pb-3 border-b border-[var(--border-subtle)]">
+                      <h3 className="text-[15px] font-medium text-[var(--text-primary)]">Resource health</h3>
+                      <span className="text-[12px] font-mono tabular-nums text-[var(--text-muted)]">
+                        Inpatient {inpatientOccupancyRate}%
                       </span>
                     </div>
 
-                    <div className="divide-y divide-slate-200 dark:divide-[#1E3B33]">
-                      {stats.map((s) => {
-                        const pct = s.total > 0 ? (s.occupied / s.total) * 100 : 0;
-                        const cappedWidth = Math.min(100, pct);
-                        return (
-                          <button
-                            type="button"
-                            key={s.name}
-                            onClick={() => {
-                              setZoneFilter(s.name);
-                              setPaymentFilter('all');
-                              setCurrentView('patients');
-                            }}
-                            className="w-full text-left py-3 first:pt-1 last:pb-1 space-y-1.5 hover:bg-slate-50 dark:hover:bg-[#18322C] -mx-2 px-2 rounded-md transition-colors cursor-pointer"
-                            title={`Filter Patient Registry to ${s.name}`}
-                          >
-                            <div className="flex justify-between items-baseline gap-2 text-[13px]">
-                              <span className="font-medium text-slate-900 dark:text-[#E7F0ED]">{s.name}</span>
-                              <div className="flex items-baseline gap-2 font-mono tabular-nums shrink-0">
-                                <span className={`font-semibold ${pct > 80 ? 'text-red-700 dark:text-[#FCA5A5]' : 'text-[#047857] dark:text-[#10B981]'}`}>
-                                  {pct.toFixed(1)}%
-                                </span>
-                                <span className="text-slate-600 dark:text-[#9FB3AC]">
-                                  ({s.occupied} / {s.total})
-                                </span>
+                    <div className="divide-y divide-[var(--border-subtle)]">
+                      {[...stats]
+                        .sort((a, b) => {
+                          const pctA = a.total > 0 ? a.occupied / a.total : 0;
+                          const pctB = b.total > 0 ? b.occupied / b.total : 0;
+                          return pctB - pctA;
+                        })
+                        .map((s) => {
+                          const pct = s.total > 0 ? (s.occupied / s.total) * 100 : 0;
+                          const cappedWidth = Math.min(100, pct);
+                          const isCrit = pct > 80;
+                          const isZero = pct === 0;
+                          return (
+                            <button
+                              type="button"
+                              key={s.name}
+                              onClick={() => {
+                                setZoneFilter(s.name);
+                                setPaymentFilter('all');
+                                setCurrentView('patients');
+                              }}
+                              className="w-full text-left py-2.5 first:pt-0 last:pb-0 space-y-1.5 hover:bg-black/[0.02] dark:hover:bg-white/[0.025] -mx-2 px-2 rounded-lg transition-colors cursor-pointer"
+                              title={`Filter Patient Registry to ${s.name}`}
+                            >
+                              <div className="flex justify-between items-baseline gap-2 text-[13px]">
+                                <span className="font-normal text-[var(--text-primary)]">{s.name}</span>
+                                <div className="flex items-baseline gap-2 font-mono tabular-nums text-[12px] shrink-0">
+                                  <span className={`font-medium ${isCrit ? 'text-[var(--danger-text)]' : isZero ? 'text-[var(--text-muted)]' : 'text-[var(--text-primary)]'}`}>
+                                    {pct.toFixed(1)}%
+                                  </span>
+                                  <span className="text-[var(--text-muted)]">
+                                    {s.occupied}/{s.total}
+                                  </span>
+                                </div>
                               </div>
-                            </div>
-                            <div className="h-1.5 bg-slate-200 dark:bg-[#0F201C] rounded-full overflow-hidden">
-                              <div
-                                style={{ width: `${cappedWidth}%` }}
-                                className={`h-full rounded-full ${pct > 80 ? 'bg-[#EF4444]' : 'bg-[#10B981]'}`}
-                              />
-                            </div>
-                          </button>
-                        );
-                      })}
+                              <div className="h-1 bg-[#E8ECEB] dark:bg-[#252A2C] rounded-[2px] overflow-hidden">
+                                <div
+                                  style={{ width: `${cappedWidth}%` }}
+                                  className={`h-full rounded-[2px] ${isCrit ? 'bg-[#DC2626] dark:bg-[#E5484D]' : 'bg-[#B8C2C0] dark:bg-[#3B4244]'}`}
+                                />
+                              </div>
+                            </button>
+                          );
+                        })}
                     </div>
                   </div>
                 </div>

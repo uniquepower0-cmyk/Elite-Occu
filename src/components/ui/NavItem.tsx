@@ -20,30 +20,25 @@ export const NavItem = React.memo(function NavItem({
     <button
       type="button"
       onClick={onClick}
-      className={`flex items-center justify-between w-full px-2.5 py-2 min-h-[36px] rounded-md transition-colors text-[13px] font-medium relative cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary text-left ${
+      className={`flex items-center justify-between w-full px-3 py-2 min-h-[36px] rounded-lg transition-colors text-[14px] relative cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary text-left border ${
         active
-          ? 'bg-emerald-50 dark:bg-[#10B981]/15 text-[#047857] dark:text-[#E7F0ED] font-semibold border border-emerald-200 dark:border-[#10B981]/35'
-          : 'text-slate-700 dark:text-[#9FB3AC] hover:text-slate-900 dark:hover:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#142924] border border-transparent'
+          ? 'surface-active text-[var(--text-primary)] font-medium'
+          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-black/[0.03] dark:hover:bg-white/[0.03] border-transparent font-normal'
       }`}
     >
       <div className="flex items-center gap-2.5 min-w-0">
         {React.cloneElement(icon, {
+          strokeWidth: 1.5,
           className: `w-4 h-4 shrink-0 ${
             active
-              ? 'text-[#047857] dark:text-[#10B981]'
-              : 'text-slate-500 dark:text-[#9FB3AC]'
+              ? 'text-[var(--accent-text)]'
+              : 'text-[var(--text-muted)]'
           }`,
         } as any)}
-        <span className="leading-snug">{label}</span>
+        <span className="leading-snug truncate">{label}</span>
       </div>
       {badge && (
-        <span
-          className={`text-[13px] font-mono font-medium px-2 py-0.5 rounded-full shrink-0 ml-2 tabular-nums ${
-            active
-              ? 'bg-emerald-100 dark:bg-[#10B981]/20 text-[#047857] dark:text-[#E7F0ED]'
-              : 'bg-slate-100 dark:bg-[#142924] text-slate-700 dark:text-[#9FB3AC]'
-          }`}
-        >
+        <span className="text-[12px] font-mono font-normal shrink-0 ml-2 tabular-nums text-[var(--text-muted)]">
           {badge}
         </span>
       )}

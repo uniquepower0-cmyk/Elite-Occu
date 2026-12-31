@@ -271,14 +271,14 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <OPDLiveMetricsPanel />
 
  {/* Header & Actions */}
- <div className="bg-white/90 dark:bg-[#0f201c] backdrop-blur-md p-6 rounded-lg border border-slate-200/90 dark:border-emerald-500/20 space-y-4">
+ <div className="surface-card p-6 rounded-lg border border-slate-200/90 dark:border-emerald-500/20 space-y-4">
  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
  <div>
  <div className="flex items-center gap-2.5 flex-wrap">
  <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">
  <Stethoscope className="w-5 h-5" />
  </div>
- <h2 className="text-lg font-extrabold text-slate-900 dark:text-slate-50 ">
+ <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-50 ">
  OPD Status &amp; Clinic Housing
  </h2>
  {opdDate && (
@@ -366,7 +366,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <div className="text-[13px] font-bold text-slate-500 dark:text-slate-400">
  Total Scheduled Clinics
  </div>
- <div className="text-2xl font-black text-slate-900 dark:text-slate-50 mt-1 font-mono tabular-nums">
+ <div className="text-2xl font-semibold text-slate-900 dark:text-slate-50 mt-1 font-mono tabular-nums">
  {kpis.totalClinics}
  </div>
  </div>
@@ -374,7 +374,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <div className="text-[13px] font-bold text-slate-500 dark:text-slate-400">
  Active Clinic Specialties
  </div>
- <div className="text-2xl font-black text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">
+ <div className="text-2xl font-semibold text-emerald-700 dark:text-emerald-400 mt-1 font-mono tabular-nums">
  {kpis.specialtyCount}
  </div>
  </div>
@@ -382,7 +382,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <div className="text-[13px] font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
  <Users className="w-3.5 h-3.5" /> Total Max Occupancy
  </div>
- <div className="text-2xl font-black text-slate-900 dark:text-slate-50 mt-1 font-mono tabular-nums">
+ <div className="text-2xl font-semibold text-slate-900 dark:text-slate-50 mt-1 font-mono tabular-nums">
  {kpis.totalMaxOcc}
  </div>
  </div>
@@ -413,7 +413,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <div className="xl:col-span-5 bg-white dark:bg-[#0f201c] p-5 rounded-lg border border-slate-200/90 dark:border-emerald-500/20 space-y-4">
  <div className="flex items-center justify-between gap-2">
  <div>
- <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-50">
+ <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-50">
  Clinics per Specialty
  </h3>
  <p className="text-[13px] text-slate-500 dark:text-slate-400">
@@ -468,7 +468,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  <div className="xl:col-span-7 bg-white dark:bg-[#0f201c] p-5 rounded-lg border border-slate-200/90 dark:border-emerald-500/20 space-y-4">
  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
  <div>
- <h3 className="text-sm font-extrabold text-slate-900 dark:text-slate-50 flex items-center gap-2">
+ <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-50 flex items-center gap-2">
  <Clock className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
  <span>OPD Clinics Timeline</span>
  {selectedSpecialty && (
@@ -513,7 +513,7 @@ export const OPDStatusView: React.FC<OPDStatusViewProps> = ({
  key={group.specialty}
  className="p-3 rounded-lg bg-slate-50/70 dark:bg-[#132822] border border-slate-200/70 dark:border-emerald-500/15 space-y-2"
  >
- <div className="flex items-center justify-between text-[13px] font-extrabold text-slate-800 dark:text-slate-100">
+ <div className="flex items-center justify-between text-[13px] font-semibold text-slate-800 dark:text-slate-100">
  <span className="flex items-center gap-1.5">
  <Filter className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
  {group.specialty}
