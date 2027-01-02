@@ -4,6 +4,7 @@ import {
   getRecipientChatIds,
   resolveRecipientChatIds,
   getConfiguredRecipientChannels,
+  isValidWhatsAppChatId,
 } from './services/greenApiService.js';
 
 describe('GreenApiService dual-instance strict mode & recipient routing', () => {
@@ -184,5 +185,62 @@ describe('GreenApiService dual-instance strict mode & recipient routing', () => 
     expect(stateAttempts).toBe(2);
     // 1st message: 429 + retry OK (2 calls). 2nd message: OK (1 call).
     expect(sendAttempts).toBe(3);
+  });
+
+  it('validates WhatsApp chat IDs and routes exclusively to explicitChatIds when forced', async () => {
+    expect(isValidWhatsAppChatId('120363123456789012@g.us')).toBe(true);
+    expect(isValidWhatsAppChatId('201001234567@c.us')).toBe(true);
+    expect(isValidWhatsAppChatId('120363-1612345678@g.us')).toBe(true);
+    expect(isValidWhatsAppChatId('not-a-chat-id')).toBe(false);
+    expect(isValidWhatsAppChatId('')).toBe(false);
+
+    const env = {
+      GREEN_API_SENDER_INSTANCE_ID: 'sender-333',
+      GREEN_API_SENDER_TOKEN: 'sender-token',
+      GREEN_API_ELITE_BUZZ_GROUP_ID: '120363000000000001@g.us',
+      GREEN_API_DOCTOR_CALL_CHAT_ID: '120363000000000002@g.us',
+    };
+    const sender = new GreenApiService({
+      instanceIdEnvKey: 'GREEN_API_SENDER_INSTANCE_ID',
+      tokenEnvKey: 'GREEN_API_SENDER_TOKEN',
+      role: 'sender',
+      env,
+    });
+
+    const deliveredTo: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/getStateInstance/')) {
+          return new Response(JSON.stringify({ stateInstance: 'authorized' }), { status: 200 });
+        }
+        if (u.includes('/sendMessage/')) {
+          const body = JSON.parse(String(init?.body || '{}'));
+          deliveredTo.push(body.chatId);
+          return new Response(JSON.stringify({ idMessage: 'msg-forced' }), { status: 200 });
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+      })
+    );
+
+    const res = await sender.broadcastRoutedMixedBatch(
+      [
+        {
+          kind: 'text',
+          itemKey: 'early_discharge_cases',
+          message: 'No Early Discharge Cases',
+          targetChannels: ['elite_buzz', 'doctor_call'],
+        },
+      ],
+      0,
+      ['deputy'],
+      ['120363999999999999@g.us']
+    );
+
+    expect(deliveredTo).toEqual(['120363999999999999@g.us']);
+    expect(res.groups).toEqual(['120363999999999999@g.us']);
+    expect(res.sentTexts).toBe(1);
+    expect(res.errors).toEqual([]);
   });
 });

@@ -70,6 +70,8 @@ import {
   greenApiService,
   greenApiSenderService,
   getRecipientChatIds,
+  isValidWhatsAppChatId,
+  parseChatIdList,
   WHATSAPP_CHANNEL_LABELS,
   type WhatsAppRecipientChannel,
   type MixedBatchEntry,
@@ -25574,6 +25576,7 @@ async function executeScheduledWhatsAppReports(params: {
   triggeredBy: string;
   force?: boolean;
   defaultTargets?: WhatsAppRecipientChannel[];
+  forceChatIds?: string[];
 }): Promise<{
   statusCode: number;
   success: boolean;
@@ -26309,7 +26312,8 @@ async function executeScheduledWhatsAppReports(params: {
       const broadcastRes = await greenApiSenderService.broadcastRoutedMixedBatch(
         batchEntries,
         450,
-        params.defaultTargets
+        params.defaultTargets,
+        params.forceChatIds
       );
       sentImages = broadcastRes.sentImages;
       sentTexts = broadcastRes.sentTexts;
@@ -26331,7 +26335,9 @@ async function executeScheduledWhatsAppReports(params: {
       : (totalDelivered > 0 ? 'success' : 'skipped');
 
   const channelTag =
-    deliveredChannels.length > 0
+    params.forceChatIds && params.forceChatIds.length > 0
+      ? ` -> Forced (${params.forceChatIds.join(', ')})`
+      : deliveredChannels.length > 0
       ? ` -> ${deliveredChannels.map((c) => WHATSAPP_CHANNEL_LABELS[c]).join(', ')}`
       : '';
   const summary = `Sent ${sentImages} image(s), ${sentTexts} text(s), skipped ${skippedCount}${channelTag}${errors.length > 0 ? `, ${errors.length} error(s)` : ''}`;
@@ -26499,10 +26505,37 @@ app.get('/api/cron/monitor', async (req, res) => {
     const force = req.query.force === '1' || req.query.force === 'true';
     const history = await cronMonitorHistoryStore.read(force);
     const cairo = getCairoDateTime();
+    let edText = earlyDischargeRoomsText || '';
+    let edUpdatedAt: string | null = null;
+    if (supabaseAdmin) {
+      try {
+        const { data: edNode } = await supabaseAdmin
+          .from('rtdb_nodes')
+          .select('data, updated_at')
+          .eq('path', 'settings/early_discharge_rooms')
+          .maybeSingle();
+        if (edNode && edNode.data && typeof (edNode.data as any).text === 'string') {
+          edText = (edNode.data as any).text;
+          earlyDischargeRoomsText = edText;
+        }
+        if (edNode?.updated_at) {
+          edUpdatedAt = String(edNode.updated_at);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+    const edRoomsList = parseRoomNumbers(edText);
     return res.json({
       success: true,
       cairoTime: cairo.fullStr,
       cairoDate: cairo.dateStr,
+      earlyDischargeRooms: {
+        text: edText,
+        rooms: edRoomsList,
+        count: edRoomsList.length,
+        updatedAt: edUpdatedAt,
+      },
       greenApiConfigured: greenApiSenderService.isConfigured(),
       senderConfigured: greenApiSenderService.hasCredentials(),
       listenerConfigured: greenApiService.hasCredentials(),
@@ -26585,15 +26618,43 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
       ? req.body.targets.filter((t: any): t is WhatsAppRecipientChannel => validTargets.has(t))
       : [];
 
+    const rawForceChatInputs: string[] = [];
+    if (typeof req.body?.forceChatId === 'string' && req.body.forceChatId.trim()) {
+      rawForceChatInputs.push(...parseChatIdList(req.body.forceChatId));
+    }
+    if (Array.isArray(req.body?.forceChatIds)) {
+      for (const entry of req.body.forceChatIds) {
+        if (typeof entry === 'string' && entry.trim()) {
+          rawForceChatInputs.push(...parseChatIdList(entry));
+        }
+      }
+    }
+    const invalidForceChatIds = rawForceChatInputs.filter((id) => !isValidWhatsAppChatId(id));
+    if (invalidForceChatIds.length > 0) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid WhatsApp group/chat ID (${invalidForceChatIds.join(', ')}). Expected format like 120363...@g.us or 201...@c.us.`,
+      });
+    }
+    const forceChatIds = Array.from(new Set(rawForceChatInputs));
+
     let items: SelectedReportItem[] = [];
     let label = 'Manual WhatsApp Trigger';
 
     if (preset === 'early_discharge_215am') {
-      items = buildEarlyDischarge215amItems();
-      if (requestedTargets.length > 0) {
-        items = items.map((it) => ({ ...it, targets: requestedTargets, partTargets: undefined }));
-      }
-      label = 'Manual: 2:15 AM Early Discharge';
+      const requestedDayMode = req.body?.dayMode === 'tomorrow' ? 'tomorrow' : 'today';
+      items = buildEarlyDischarge215amItems().map((it) => ({
+        ...it,
+        dayMode: requestedDayMode,
+        ...(requestedTargets.length > 0 ? { targets: requestedTargets, partTargets: undefined } : {}),
+      }));
+      const targetDesc =
+        forceChatIds.length > 0
+          ? 'Forced Group'
+          : requestedTargets.length > 0
+          ? requestedTargets.map((t) => WHATSAPP_CHANNEL_LABELS[t]).join(', ')
+          : 'Default';
+      label = `Force Send: Early Discharge Sheet (${targetDesc})`;
     } else if (preset === 'morning_9am') {
       items = buildMorning9amItems();
       if (requestedTargets.length > 0) {
@@ -26653,12 +26714,74 @@ app.post('/api/cron/manual-trigger', async (req, res) => {
       triggeredBy: email,
       force: true,
       defaultTargets: requestedTargets.length > 0 ? requestedTargets : ['deputy'],
+      forceChatIds: forceChatIds.length > 0 ? forceChatIds : undefined,
     });
     const { statusCode, ...payload } = result;
     return res.status(statusCode).json(payload);
   } catch (err: any) {
     console.error('[CronMonitor:manual-trigger] Error:', err?.message || err);
     return res.status(500).json({ success: false, error: err?.message || 'Manual trigger failed' });
+  }
+});
+
+// Admin-only Force Fetch Early Discharge from Power BI via on-prem Bridge runner
+app.post('/api/cron/early-discharge/force-fetch', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Early Discharge force fetch restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    const email = String(req.headers['x-user-email'] || req.body?.email || 'mohanad.md07@gmail.com').trim();
+    const dayMode = req.body?.dayMode === 'tomorrow' ? 'tomorrow' : 'today';
+    const cairoToday = getCairoDateTime().dateStr;
+    const targetDate = dayMode === 'tomorrow' ? addIsoDays(cairoToday, 1) : cairoToday;
+    await syncSupervisor.saveControlState({
+      earlyDischargeForceFetchRequestId: Date.now(),
+      earlyDischargeForceFetchTargetDate: targetDate,
+      updatedBy: email,
+    });
+    return res.json({
+      success: true,
+      targetDate,
+      dayMode,
+      message: `Queued Power BI Early Discharge fetch for ${targetDate}. The on-prem Bridge runner will sync it within a few seconds.`,
+    });
+  } catch (err: any) {
+    console.error('[CronMonitor:early-discharge-force-fetch] Error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to queue Early Discharge fetch' });
+  }
+});
+
+// Admin-only Force Clear Early Discharge rooms immediately across Supabase + server memory
+app.post('/api/cron/early-discharge/force-clear', async (req, res) => {
+  if (!isMaintenanceAdmin(req)) {
+    return res.status(403).json({ error: 'Forbidden: Early Discharge force clear restricted to mohanad.md07@gmail.com' });
+  }
+  try {
+    earlyDischargeRoomsText = '';
+    const nowIso = new Date().toISOString();
+    if (supabaseAdmin) {
+      const { error: upsertErr } = await supabaseAdmin
+        .from('rtdb_nodes')
+        .upsert(
+          [{ path: 'settings/early_discharge_rooms', data: { text: '' }, updated_at: nowIso }],
+          { onConflict: 'path' }
+        );
+      if (upsertErr) {
+        throw new Error(upsertErr.message || 'Failed to clear settings/early_discharge_rooms in Supabase');
+      }
+    }
+    setSaveChangeType('setting');
+    await saveData();
+    invalidateOccupancyResponseCache();
+    return res.json({
+      success: true,
+      text: '',
+      count: 0,
+      message: 'Early Discharge rooms list cleared.',
+    });
+  } catch (err: any) {
+    console.error('[CronMonitor:early-discharge-force-clear] Error:', err?.message || err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to clear Early Discharge rooms' });
   }
 });
 

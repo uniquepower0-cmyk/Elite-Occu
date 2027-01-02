@@ -48,6 +48,8 @@ export interface SyncControlState {
   runNowRequestId: number;
   restartRequestId: number;
   complyForceFetchRequestId?: number;
+  earlyDischargeForceFetchRequestId?: number;
+  earlyDischargeForceFetchTargetDate?: string | null;
   lastUserOpenedAt: string | null;
   updatedBy: string | null;
   updatedAt: string;
@@ -127,12 +129,14 @@ export class SyncSupervisor {
   private child: ChildProcess | null = null;
   private forceOneOffChild: ChildProcess | null = null;
   private complyForceFetchChild: ChildProcess | null = null;
+  private earlyDischargeForceFetchChild: ChildProcess | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private controlTimer: NodeJS.Timeout | null = null;
   private restartTimer: NodeJS.Timeout | null = null;
   private lastSeenRunNowId = 0;
   private lastSeenRestartId = 0;
   private lastSeenComplyForceFetchId = 0;
+  private lastSeenEarlyDischargeForceFetchId = 0;
   private started = false;
   private shuttingDown = false;
   private controlState: SyncControlState = {
@@ -142,6 +146,8 @@ export class SyncSupervisor {
     runNowRequestId: 0,
     restartRequestId: 0,
     complyForceFetchRequestId: 0,
+    earlyDischargeForceFetchRequestId: 0,
+    earlyDischargeForceFetchTargetDate: null,
     lastUserOpenedAt: null,
     updatedBy: null,
     updatedAt: new Date().toISOString(),
@@ -411,6 +417,48 @@ export class SyncSupervisor {
     }
   }
 
+  private triggerImmediateEarlyDischargeForceFetch(targetDate?: string | null) {
+    if (process.env.VERCEL || !this.runnerInfo.onPremReachable) return;
+    if (this.earlyDischargeForceFetchChild) {
+      this.pushLog('info', '[Supervisor] Early Discharge Force Fetch already in progress on this runner.');
+      return;
+    }
+    const pyCmd = this.resolvePythonCommand();
+    const scriptPath = path.join(process.cwd(), 'Bridge', 'sync_powerbi_relational.py');
+    const args = ['-u', scriptPath, '--sync-early-discharge'];
+    if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate.trim())) {
+      args.push('--early-discharge-date', targetDate.trim());
+    }
+    this.pushLog('info', `[Supervisor] Executing immediate Early Discharge Force Fetch (${targetDate || 'today'})...`);
+
+    try {
+      const child = spawn(pyCmd, args, {
+        cwd: process.cwd(),
+        env: { ...process.env, PYTHONUNBUFFERED: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      this.earlyDischargeForceFetchChild = child;
+      child.stdout?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
+          if (line.trim()) this.pushLog('info', line);
+        }
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf-8').split(/\r?\n/)) {
+          if (line.trim()) this.pushLog('error', line);
+        }
+      });
+      child.on('exit', (code) => {
+        this.earlyDischargeForceFetchChild = null;
+        this.pushLog('info', `[Supervisor] Early Discharge Force Fetch finished (exit code=${code}).`);
+        this.publishHeartbeat().catch(() => {});
+      });
+    } catch (err: any) {
+      this.earlyDischargeForceFetchChild = null;
+      this.pushLog('error', `[Supervisor] Early Discharge Force Fetch failed: ${err?.message || String(err)}`);
+    }
+  }
+
   public async loadControlState(force = false): Promise<SyncControlState> {
     if (!this.supabaseAdmin) return this.controlState;
     try {
@@ -488,6 +536,15 @@ export class SyncSupervisor {
       this.lastSeenComplyForceFetchId = complyForceId;
       if (reachable) {
         this.triggerImmediateComplyForceFetch();
+      }
+    }
+
+    // Handle remote Early Discharge Force Fetch command
+    const edForceId = Number(this.controlState.earlyDischargeForceFetchRequestId || 0);
+    if (edForceId > this.lastSeenEarlyDischargeForceFetchId) {
+      this.lastSeenEarlyDischargeForceFetchId = edForceId;
+      if (reachable) {
+        this.triggerImmediateEarlyDischargeForceFetch(this.controlState.earlyDischargeForceFetchTargetDate);
       }
     }
 
@@ -689,6 +746,7 @@ export class SyncSupervisor {
     this.lastSeenRunNowId = control.runNowRequestId || 0;
     this.lastSeenRestartId = control.restartRequestId || 0;
     this.lastSeenComplyForceFetchId = Number(control.complyForceFetchRequestId || 0);
+    this.lastSeenEarlyDischargeForceFetchId = Number(control.earlyDischargeForceFetchRequestId || 0);
 
     await this.reconcileRunnerState();
 

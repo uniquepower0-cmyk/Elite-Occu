@@ -22,6 +22,13 @@ export const WHATSAPP_CHANNEL_ENV_KEYS: Record<WhatsAppRecipientChannel, string>
   doctor_call: 'GREEN_API_DOCTOR_CALL_CHAT_ID',
 };
 
+export const WHATSAPP_CHAT_ID_REGEX = /^\d{6,20}(?:-\d+)?@(?:g|c)\.us$/i;
+
+export function isValidWhatsAppChatId(raw?: string | null): boolean {
+  const cleaned = String(raw || '').trim();
+  return Boolean(cleaned) && WHATSAPP_CHAT_ID_REGEX.test(cleaned);
+}
+
 export function parseChatIdList(raw?: string | null): string[] {
   const cleaned = String(raw || '').trim();
   if (!cleaned) return [];
@@ -635,7 +642,8 @@ export class GreenApiService {
   public async broadcastRoutedMixedBatch(
     entries: MixedBatchEntry[],
     delayBetweenMs = 450,
-    fallbackChannels?: WhatsAppRecipientChannel[]
+    fallbackChannels?: WhatsAppRecipientChannel[],
+    explicitChatIds?: string[]
   ): Promise<{
     groups: string[];
     deliveredChannels: WhatsAppRecipientChannel[];
@@ -648,8 +656,20 @@ export class GreenApiService {
     const env = this.getEnv();
     const byChatId = new Map<string, Array<{ entry: MixedBatchEntry; channels: WhatsAppRecipientChannel[] }>>();
     const missingChannelWarnings = new Set<string>();
+    const normalizedExplicitChatIds = Array.isArray(explicitChatIds)
+      ? Array.from(new Set(explicitChatIds.map((id) => String(id || '').trim()).filter((id) => isValidWhatsAppChatId(id))))
+      : [];
 
     for (const entry of entries) {
+      if (normalizedExplicitChatIds.length > 0) {
+        for (const chatId of normalizedExplicitChatIds) {
+          const list = byChatId.get(chatId) || [];
+          list.push({ entry, channels: [] });
+          byChatId.set(chatId, list);
+        }
+        continue;
+      }
+
       const channels =
         entry.targetChannels && entry.targetChannels.length > 0
           ? entry.targetChannels

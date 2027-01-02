@@ -11,6 +11,8 @@ import {
   CheckSquare,
   Square,
   ShieldCheck,
+  Download,
+  Trash2,
 } from 'lucide-react';
 
 type CronReportItemKey =
@@ -77,6 +79,12 @@ interface CronMonitorPayload {
   success: boolean;
   cairoTime: string;
   cairoDate: string;
+  earlyDischargeRooms?: {
+    text: string;
+    rooms: string[];
+    count: number;
+    updatedAt: string | null;
+  };
   greenApiConfigured: boolean;
   senderConfigured?: boolean;
   listenerConfigured?: boolean;
@@ -190,7 +198,7 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     vip_sbar_text: true,
   });
   const [dayModes, setDayModes] = useState<Record<string, ReportDayMode>>({
-    early_discharge_cases: 'tomorrow',
+    early_discharge_cases: 'today',
     simple_or_list: 'today',
     endoscopy_list: 'today',
     cathlab_list: 'today',
@@ -202,6 +210,11 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
     elite_buzz: false,
     doctor_call: false,
   });
+  const [forceEdTarget, setForceEdTarget] = useState<WhatsAppRecipientChannel | 'custom'>('elite_buzz');
+  const [forceEdCustomChatId, setForceEdCustomChatId] = useState<string>('');
+  const [forceEdDayMode, setForceEdDayMode] = useState<ReportDayMode>('today');
+  const [edActionLoading, setEdActionLoading] = useState<'fetch' | 'clear' | null>(null);
+  const [edActionFeedback, setEdActionFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [triggeringLabel, setTriggeringLabel] = useState<string | null>(null);
   const [lastTriggerFeedback, setLastTriggerFeedback] = useState<{
     ok: boolean;
@@ -277,8 +290,17 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const executeManualTrigger = async (
     payload:
-      | { preset: 'morning_9am' | 'night_1150pm' | 'vip_sbar_midnight'; targets?: WhatsAppRecipientChannel[] }
-      | { items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode; combinedSubset?: string[] }>; targets?: WhatsAppRecipientChannel[] },
+      | {
+          preset: 'early_discharge_215am' | 'morning_9am' | 'night_1150pm' | 'vip_sbar_midnight';
+          targets?: WhatsAppRecipientChannel[];
+          forceChatId?: string;
+          dayMode?: ReportDayMode;
+        }
+      | {
+          items: Array<{ key: CronReportItemKey; dayMode?: ReportDayMode; combinedSubset?: string[] }>;
+          targets?: WhatsAppRecipientChannel[];
+          forceChatId?: string;
+        },
     actionLabel: string
   ) => {
     setTriggeringLabel(actionLabel);
@@ -324,6 +346,104 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
 
   const toggleTarget = (ch: WhatsAppRecipientChannel) => {
     setSelectedTargets((prev) => ({ ...prev, [ch]: !prev[ch] }));
+  };
+
+  const handleForceFetchEarlyDischarge = async () => {
+    setEdActionLoading('fetch');
+    setEdActionFeedback(null);
+    try {
+      const res = await fetch('/api/cron/early-discharge/force-fetch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-email': userEmail,
+        },
+        body: JSON.stringify({ dayMode: forceEdDayMode }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Request failed (${res.status})`);
+      }
+      setEdActionFeedback({
+        ok: true,
+        message: json.message || 'Queued Power BI Early Discharge fetch. Refreshing shortly...',
+      });
+      window.setTimeout(() => {
+        void fetchMonitorData(true);
+      }, 6000);
+    } catch (err: any) {
+      setEdActionFeedback({
+        ok: false,
+        message: err?.message || 'Could not queue Early Discharge force fetch.',
+      });
+    } finally {
+      setEdActionLoading(null);
+    }
+  };
+
+  const handleForceClearEarlyDischarge = async () => {
+    setEdActionLoading('clear');
+    setEdActionFeedback(null);
+    try {
+      const res = await fetch('/api/cron/early-discharge/force-clear', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-email': userEmail,
+        },
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Request failed (${res.status})`);
+      }
+      setEdActionFeedback({
+        ok: true,
+        message: json.message || 'Early Discharge rooms list cleared.',
+      });
+      await fetchMonitorData(true);
+    } catch (err: any) {
+      setEdActionFeedback({
+        ok: false,
+        message: err?.message || 'Could not clear Early Discharge rooms.',
+      });
+    } finally {
+      setEdActionLoading(null);
+    }
+  };
+
+  const handleForceSendEarlyDischarge = () => {
+    const channelLabels: Record<WhatsAppRecipientChannel, string> = {
+      deputy: 'Deputy',
+      elite_buzz: 'Elite Buzz Group',
+      doctor_call: 'Doctor Call',
+    };
+    if (forceEdTarget === 'custom') {
+      const trimmed = forceEdCustomChatId.trim();
+      if (!trimmed) {
+        setLastTriggerFeedback({
+          ok: false,
+          message: 'Enter a WhatsApp group/chat ID (e.g. 120363...@g.us) before force sending.',
+        });
+        return;
+      }
+      executeManualTrigger(
+        {
+          preset: 'early_discharge_215am',
+          dayMode: forceEdDayMode,
+          forceChatId: trimmed,
+        },
+        `Force sending Early Discharge to ${trimmed}...`
+      );
+      return;
+    }
+    executeManualTrigger(
+      {
+        preset: 'early_discharge_215am',
+        dayMode: forceEdDayMode,
+        targets: [forceEdTarget],
+      },
+      `Force sending Early Discharge to ${channelLabels[forceEdTarget]}...`
+    );
   };
 
   const handleSendSelected = () => {
@@ -481,6 +601,175 @@ export function CronMonitorView({ userEmail }: CronMonitorViewProps) {
             </div>
           </div>
         ))}
+      </div>
+
+      {/* Force Send Early Discharge Sheet to Specific Group */}
+      <div className="bg-white dark:bg-[#142924] rounded-lg border border-slate-200 dark:border-[#1E3B33] p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-3.5 border-b border-slate-200 dark:border-[#1E3B33]">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <h4 className="text-[15px] font-semibold text-slate-900 dark:text-[#E7F0ED]">
+                Force send Early Discharge sheet
+              </h4>
+              {data?.earlyDischargeRooms && (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-slate-100 dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] text-slate-700 dark:text-[#9FB3AC]">
+                  Loaded: <strong className="text-slate-900 dark:text-[#E7F0ED]">{data.earlyDischargeRooms.count}</strong>
+                  {data.earlyDischargeRooms.rooms.length > 0
+                    ? ` (${data.earlyDischargeRooms.rooms.slice(0, 5).join(', ')}${data.earlyDischargeRooms.rooms.length > 5 ? ', …' : ''})`
+                    : ' (empty)'}
+                </span>
+              )}
+            </div>
+            <p className="text-[13px] text-slate-600 dark:text-[#9FB3AC] mt-0.5">
+              Force fetch from Power BI, clear the list, or immediately send the Early Discharge Cases sheet to one specific WhatsApp group.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
+            <div className="inline-flex rounded-md border border-slate-200 dark:border-[#1E3B33] overflow-hidden shrink-0 text-[12px] font-medium">
+              <button
+                type="button"
+                onClick={() => setForceEdDayMode('today')}
+                className={`px-3 py-1.5 cursor-pointer transition-colors ${
+                  forceEdDayMode === 'today'
+                    ? 'bg-brand-primary text-white dark:text-[#062019] font-semibold'
+                    : 'bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+                }`}
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={() => setForceEdDayMode('tomorrow')}
+                className={`px-3 py-1.5 cursor-pointer transition-colors ${
+                  forceEdDayMode === 'tomorrow'
+                    ? 'bg-brand-primary text-white dark:text-[#062019] font-semibold'
+                    : 'bg-white dark:bg-[#0F201C] text-slate-600 dark:text-[#9FB3AC] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+                }`}
+              >
+                Tomorrow
+              </button>
+            </div>
+            <button
+              type="button"
+              disabled={!!edActionLoading || !!triggeringLabel}
+              onClick={handleForceFetchEarlyDischarge}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-[#E7F0ED] bg-white dark:bg-[#0F201C] border border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C] disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+            >
+              {edActionLoading === 'fetch' ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-brand-primary" />
+              )}
+              {edActionLoading === 'fetch' ? 'Fetching...' : 'Force fetch'}
+            </button>
+            <button
+              type="button"
+              disabled={!!edActionLoading || !!triggeringLabel}
+              onClick={handleForceClearEarlyDischarge}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12.5px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50/70 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 hover:bg-rose-100/80 dark:hover:bg-rose-500/20 disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+            >
+              {edActionLoading === 'clear' ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5" />
+              )}
+              {edActionLoading === 'clear' ? 'Clearing...' : 'Force clear'}
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[12.5px] font-semibold text-slate-700 dark:text-[#E7F0ED] mr-1">
+              Target group:
+            </span>
+            {(
+              [
+                { key: 'elite_buzz', label: 'Elite Buzz Group' },
+                { key: 'doctor_call', label: 'Doctor Call' },
+                { key: 'deputy', label: 'Deputy' },
+                { key: 'custom', label: 'Custom Group ID' },
+              ] as Array<{ key: WhatsAppRecipientChannel | 'custom'; label: string }>
+            ).map(({ key, label }) => {
+              const active = forceEdTarget === key;
+              const configured = key !== 'custom' ? data?.recipients?.[key]?.configured : undefined;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setForceEdTarget(key)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium border transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-brand-primary/10 text-brand-primary border-brand-primary/50 font-semibold'
+                      : 'bg-white dark:bg-[#0F201C] text-slate-700 dark:text-[#9FB3AC] border-slate-200 dark:border-[#1E3B33] hover:bg-slate-50 dark:hover:bg-[#18322C]'
+                  }`}
+                >
+                  <span>{label}</span>
+                  {configured === false && (
+                    <span className="text-[10.5px] text-amber-600 dark:text-amber-400">(unset)</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            disabled={!!triggeringLabel || (forceEdTarget === 'custom' && !forceEdCustomChatId.trim())}
+            onClick={handleForceSendEarlyDischarge}
+            className="flex items-center justify-center gap-2 px-4 py-2 text-[13px] font-semibold text-white dark:text-[#062019] bg-brand-primary hover:bg-brand-hover disabled:opacity-50 rounded-md transition-colors cursor-pointer shrink-0"
+          >
+            {triggeringLabel && triggeringLabel.startsWith('Force sending Early Discharge') ? (
+              <>
+                <RefreshCw className="w-4 h-4 animate-spin" />
+                Sending...
+              </>
+            ) : (
+              <>
+                <Send className="w-4 h-4" />
+                Force send to{' '}
+                {forceEdTarget === 'elite_buzz'
+                  ? 'Elite Buzz Group'
+                  : forceEdTarget === 'doctor_call'
+                  ? 'Doctor Call'
+                  : forceEdTarget === 'deputy'
+                  ? 'Deputy'
+                  : 'Custom Group'}
+              </>
+            )}
+          </button>
+        </div>
+
+        {forceEdTarget === 'custom' && (
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
+            <label
+              htmlFor="force-ed-custom-chat-id"
+              className="text-[12.5px] font-medium text-slate-700 dark:text-[#E7F0ED] shrink-0"
+            >
+              WhatsApp Group / Chat ID:
+            </label>
+            <input
+              id="force-ed-custom-chat-id"
+              type="text"
+              value={forceEdCustomChatId}
+              onChange={(e) => setForceEdCustomChatId(e.target.value)}
+              placeholder="e.g. 120363123456789012@g.us"
+              className="flex-1 max-w-md px-3 py-1.5 text-[13px] font-mono rounded-md border border-slate-200 dark:border-[#1E3B33] bg-slate-50 dark:bg-[#0F201C] text-slate-900 dark:text-[#E7F0ED] focus:outline-none focus:ring-2 focus:ring-brand-primary/40"
+            />
+          </div>
+        )}
+
+        {edActionFeedback && (
+          <div
+            className={`rounded-md border px-3 py-2 text-[12.5px] font-medium ${
+              edActionFeedback.ok
+                ? 'border-emerald-200 dark:border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200'
+                : 'border-rose-200 dark:border-rose-500/35 bg-rose-50 dark:bg-rose-500/15 text-rose-900 dark:text-rose-200'
+            }`}
+          >
+            {edActionFeedback.message}
+          </div>
+        )}
       </div>
 
       {/* Manual WhatsApp Send Card */}

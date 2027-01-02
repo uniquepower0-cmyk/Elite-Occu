@@ -79,3 +79,19 @@ def test_scheduled_early_discharge_runs_once_at_02_00_to_02_12_cairo():
         assert br.maybe_run_scheduled_early_discharge_sync(datetime.datetime(2026, 12, 29, 2, 0)) is True
         assert mock_sync.call_count == 2
         assert mock_sync.call_args.kwargs["target_date_str"] == "2026-12-29"
+
+
+def test_parse_handles_en_us_mdy_and_summarizes_dates():
+    xlsx = _build_sample_early_discharge_xlsx([
+        ("Bed 301", "1001", "Case 1", "1/2/2027", "09:00", "Dr A", "OBGYN", "User 1"),
+        ("Bed 403 A", "1002", "Case 2", "2027-01-02", "10:00", "Dr B", "OBGYN", "User 1"),
+        ("Bed 405 A", "1003", "Case 3", "2027-01-03", "11:00", "Dr C", "OBGYN", "User 1"),
+        ("ICU Bed 13", "1004", "Old Case", "2026-12-13", "01:00", "Dr D", "ICU", "User 2"),
+    ])
+
+    assert br.parse_powerbi_early_discharge_excel(xlsx, "2027-01-02") == ["Bed 301", "Bed 403 A"]
+    summary = br.summarize_powerbi_early_discharge_excel(xlsx)
+    assert summary == {
+        "total_rows": 4,
+        "date_counts": {"2027-01-02": 2, "2027-01-03": 1, "2026-12-13": 1},
+    }

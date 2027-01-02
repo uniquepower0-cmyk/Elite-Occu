@@ -8041,6 +8041,7 @@ _runner_state: dict[str, Any] = {
 _last_seen_run_now_id: int = 0
 _last_seen_restart_id: int = 0
 _last_seen_comply_force_fetch_id: int = 0
+_last_seen_early_discharge_force_fetch_id: int = 0
 _is_paused: bool = False
 
 
@@ -8569,10 +8570,10 @@ def check_and_apply_bridge_ota(ctrl: dict[str, Any]) -> None:
 
 
 def poll_standalone_control(init_only: bool = False) -> None:
-    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Comply Force Fetch / Restart / OTA Update commands.
+    """Polls settings/sync_control in Supabase for Pause / Resume / Run Now / Comply Force Fetch / Early Discharge Force Fetch / Restart / OTA Update commands.
     Uses a 2-stage ~40B updated_at check before downloading the JSON data payload.
     """
-    global _last_seen_run_now_id, _last_seen_restart_id, _last_seen_comply_force_fetch_id, _is_paused, _last_control_updated_at
+    global _last_seen_run_now_id, _last_seen_restart_id, _last_seen_comply_force_fetch_id, _last_seen_early_discharge_force_fetch_id, _is_paused, _last_control_updated_at
     if not SUPABASE_KEY:
         return
     try:
@@ -8602,12 +8603,15 @@ def poll_standalone_control(init_only: bool = False) -> None:
         run_now_id = int(ctrl.get("runNowRequestId") or 0)
         restart_id = int(ctrl.get("restartRequestId") or 0)
         comply_force_id = int(ctrl.get("complyForceFetchRequestId") or 0)
+        ed_force_id = int(ctrl.get("earlyDischargeForceFetchRequestId") or 0)
+        ed_force_target_date = str(ctrl.get("earlyDischargeForceFetchTargetDate") or "").strip() or None
         paused_flag = bool(ctrl.get("paused"))
 
         if init_only:
             _last_seen_run_now_id = run_now_id
             _last_seen_restart_id = restart_id
             _last_seen_comply_force_fetch_id = comply_force_id
+            _last_seen_early_discharge_force_fetch_id = ed_force_id
             _is_paused = paused_flag
             check_and_apply_bridge_ota(ctrl)
             check_and_apply_env_request(ctrl)
@@ -8647,6 +8651,20 @@ def poll_standalone_control(init_only: bool = False) -> None:
                     log(f"[Elite-Comply] Comply Force Fetch error: {ec_err}", level="error")
             else:
                 log("[Elite-Comply] Comply Force Fetch ignored: Elite-Comply Supabase credentials not configured.", level="warning")
+            publish_standalone_heartbeat()
+
+        if ed_force_id > _last_seen_early_discharge_force_fetch_id:
+            _last_seen_early_discharge_force_fetch_id = ed_force_id
+            resolved_ed_date = ed_force_target_date or get_cairo_now().date().isoformat()
+            log(f"[Early Discharge] Remote Force Fetch requested for {resolved_ed_date}. Fetching from Power BI...")
+            try:
+                fetch_powerbi_early_discharge_and_sync(
+                    target_date_str=resolved_ed_date,
+                    force=True,
+                    dry_run=False,
+                )
+            except Exception as ed_err:
+                log(f"[Early Discharge] Remote Force Fetch error: {ed_err}", level="error")
             publish_standalone_heartbeat()
     except Exception:
         pass
@@ -9194,7 +9212,7 @@ _early_discharge_retry_after_ts: float = 0.0
 
 
 def _normalize_early_discharge_date(val: Any) -> str:
-    """Normalizes a Discharge Date cell from Power BI (date/datetime/ISO/DMY/MDY) to YYYY-MM-DD."""
+    """Normalizes a Discharge Date cell from Power BI (date/datetime/ISO/MDY/DMY) to YYYY-MM-DD."""
     if val is None:
         return ""
     if isinstance(val, datetime.datetime):
@@ -9207,9 +9225,9 @@ def _normalize_early_discharge_date(val: Any) -> str:
     m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", s)
     if m_iso:
         return f"{int(m_iso.group(1)):04d}-{int(m_iso.group(2)):02d}-{int(m_iso.group(3)):02d}"
-    m_dmy = re.match(r"^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})", s)
-    if m_dmy:
-        p1, p2, yr = int(m_dmy.group(1)), int(m_dmy.group(2)), int(m_dmy.group(3))
+    m_slash = re.match(r"^(\d{1,2})[/\-](\d{1,2})[/\-](\d{2,4})", s)
+    if m_slash:
+        p1, p2, yr = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
         if yr < 100:
             yr += 2000
         if p1 > 12:
@@ -9217,12 +9235,56 @@ def _normalize_early_discharge_date(val: Any) -> str:
         elif p2 > 12:
             month, day = p1, p2
         else:
-            day, month = p1, p2
+            # Power BI export requests userPreferredLocale="en-US" (MM/DD/YYYY)
+            month, day = p1, p2
         try:
             return datetime.date(yr, month, day).isoformat()
         except ValueError:
             return ""
     return ""
+
+
+def summarize_powerbi_early_discharge_excel(excel_bytes: bytes) -> dict[str, Any]:
+    """Returns diagnostic counts (total data rows and per-date distribution) for EarlyDischarge_Soussi."""
+    if not excel_bytes:
+        return {"total_rows": 0, "date_counts": {}}
+    import openpyxl
+    wb = openpyxl.load_workbook(io.BytesIO(excel_bytes), read_only=False, data_only=True)
+    ws = wb.active
+    if ws is None:
+        return {"total_rows": 0, "date_counts": {}}
+
+    rows = list(ws.iter_rows(values_only=True))
+    header_idx: Optional[int] = None
+    bed_col: Optional[int] = None
+    date_col: Optional[int] = None
+    for idx, row in enumerate(rows[:10]):
+        if not row:
+            continue
+        norm_cells = [str(c or "").strip().lower() for c in row]
+        b_idx = next((i for i, c in enumerate(norm_cells) if c in ("bed name", "bed", "room", "room name")), None)
+        d_idx = next((i for i, c in enumerate(norm_cells) if c in ("discharge date", "dischargedate", "date")), None)
+        if b_idx is not None and d_idx is not None:
+            header_idx = idx
+            bed_col = b_idx
+            date_col = d_idx
+            break
+
+    if header_idx is None or bed_col is None or date_col is None:
+        return {"total_rows": 0, "date_counts": {}}
+
+    total_rows = 0
+    date_counts: dict[str, int] = {}
+    for row in rows[header_idx + 1:]:
+        if not row or len(row) <= max(bed_col, date_col):
+            continue
+        raw_bed = str(row[bed_col] or "").strip()
+        if not raw_bed:
+            continue
+        total_rows += 1
+        d_norm = _normalize_early_discharge_date(row[date_col]) or "<unparsed>"
+        date_counts[d_norm] = date_counts.get(d_norm, 0) + 1
+    return {"total_rows": total_rows, "date_counts": date_counts}
 
 
 def parse_powerbi_early_discharge_excel(excel_bytes: bytes, target_date_str: str) -> list[str]:
@@ -9306,9 +9368,12 @@ def fetch_powerbi_early_discharge_and_sync(
         return {"ok": False, "target_date": resolved_target, "beds": [], "error": str(exc)}
 
     beds = parse_powerbi_early_discharge_excel(xlsx_bytes, resolved_target)
+    diag = summarize_powerbi_early_discharge_excel(xlsx_bytes)
+    date_breakdown = ", ".join(f"{k}:{v}" for k, v in sorted(diag["date_counts"].items(), reverse=True)[:6]) or "none"
     rooms_text = "\n".join(beds)
     log(
-        f"[Early Discharge] Target={resolved_target} | Matched {len(beds)} bed(s)"
+        f"[Early Discharge] Target={resolved_target} | Exported {diag['total_rows']} row(s) "
+        f"(dates: {date_breakdown}) | Matched {len(beds)} bed(s)"
         + (f": {', '.join(beds)}" if beds else " (none — will clear box)")
         + (" [DRY-RUN]" if dry_run else "")
     )
