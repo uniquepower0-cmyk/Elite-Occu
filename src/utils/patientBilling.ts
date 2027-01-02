@@ -4,7 +4,41 @@ export interface CashPatientBillingSummary {
   total: number;
   remaining: number;
   paid: number;
+  discount?: number | null;
+  isInsuredCash?: boolean;
   source: 'debt_row' | 'occupancy_row';
+}
+
+const INSURED_CASH_CONTRACT_HINTS = [
+  'cash',
+  'كاش',
+  'نقدي',
+  'نقدى',
+  'elite m a',
+  'elite m b',
+  'elite m c',
+  'consultant physicians discount',
+  'private cases contract',
+  'vip card',
+];
+
+/**
+ * Returns true when a patient has FinancialStatus=Insured with a Cash / Cash-Insured contract
+ * (e.g., "نقابة اطباء Cash", "Next Care نكست كير cash", "cash شركة سوميد", "Elite M A +").
+ */
+export function isInsuredCashContract(financialStatus: unknown, contractor: unknown): boolean {
+  const fLow = String(financialStatus || '').trim().toLowerCase();
+  const mLow = String(contractor || '').trim().toLowerCase();
+  if (!mLow || mLow === 'cash' || mLow === 'كاش' || mLow === 'نقدي' || mLow === 'نقدى') {
+    return false;
+  }
+  const isInsuredFin =
+    fLow.includes('insured') ||
+    fLow.includes('تأمين') ||
+    fLow.includes('تامين') ||
+    fLow.includes('تعاقد');
+  if (!isInsuredFin) return false;
+  return INSURED_CASH_CONTRACT_HINTS.some((hint) => mLow.includes(hint));
 }
 
 /**
@@ -39,7 +73,15 @@ function defaultNameMatch(a: string, b: string): boolean {
   return na === nb || na.includes(nb) || nb.includes(na);
 }
 
-function extractDebtNumbers(item: any): { total: number; remaining: number } | null {
+function extractDebtNumbers(
+  item: any,
+): {
+  total: number;
+  remaining: number;
+  paid: number;
+  discount: number | null;
+  isInsuredCash: boolean;
+} | null {
   if (!item || typeof item !== 'object') return null;
   const total =
     parseCurrencyNumber(item.valZ) ??
@@ -50,23 +92,74 @@ function extractDebtNumbers(item: any): { total: number; remaining: number } | n
     parseCurrencyNumber(item.remainingAmount) ??
     parseCurrencyNumber(item.colAB);
   if (total === null && remaining === null) return null;
+  const tVal = total ?? 0;
+  const rVal = remaining ?? 0;
+  const explicitPaid =
+    parseCurrencyNumber(item.paidAmount) ??
+    parseCurrencyNumber(item.payments);
+  const paid = explicitPaid !== null ? explicitPaid : Math.max(0, tVal - rVal);
+  const rawDiscount =
+    parseCurrencyNumber(item.discount) ??
+    parseCurrencyNumber(item.totalDiscount);
+  const isInsuredCash =
+    typeof item.isInsuredCash === 'boolean'
+      ? item.isInsuredCash
+      : isInsuredCashContract(
+          item.financialStatus ?? item.colF,
+          item.contractor ?? item.colM,
+        );
   return {
-    total: total ?? 0,
-    remaining: remaining ?? 0,
+    total: tVal,
+    remaining: rVal,
+    paid,
+    discount: rawDiscount !== null && rawDiscount > 0 ? rawDiscount : null,
+    isInsuredCash,
   };
 }
 
+function findMatchingDebtRow(
+  rows: any[],
+  targetMrn: string,
+  targetRoom: string,
+  targetName: string,
+  isNameMatchFn: (a: string, b: string) => boolean,
+): any | null {
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  let matched: any = null;
+
+  if (targetMrn) {
+    matched = rows.find((d) => normalizeMrnDigits(d?.mrn) === targetMrn) || null;
+  }
+
+  if (!matched && targetRoom && targetName) {
+    matched =
+      rows.find(
+        (d) =>
+          normalizeRoomKey(d?.room || d?.colB) === targetRoom &&
+          isNameMatchFn(targetName, String(d?.colD || d?.name || '')),
+      ) || null;
+  }
+
+  if (!matched && targetName) {
+    matched =
+      rows.find((d) => isNameMatchFn(targetName, String(d?.colD || d?.name || ''))) || null;
+  }
+
+  return matched;
+}
+
 /**
- * Resolves Total, Remaining, and Paid billing amounts for a cash patient.
- * 1. Searches `debtRows` (by normalized MRN -> room + name -> name fallback)
+ * Resolves Total, Remaining, Paid, and (for Insured Cash contracts) Discount billing amounts.
+ * 1. Searches `debtRows` and `insuredDebtRows` (by normalized MRN -> room + name -> name fallback)
  * 2. Falls back to `rawOccupancyRows` (handles 40-col Power BI & 30-col manual uploads,
- *    including settled/zero-balance cash patients filtered out of `debtRows`).
+ *    including settled/zero-balance patients filtered out of debt lists).
  */
 export function findCashPatientBilling(
   patient: PatientRow | null,
   debtRows: any[] = [],
   rawOccupancyRows: any[][] = [],
   isNameMatchFn: (a: string, b: string) => boolean = defaultNameMatch,
+  insuredDebtRows: any[] = [],
 ): CashPatientBillingSummary | null {
   if (!patient) return null;
 
@@ -74,44 +167,30 @@ export function findCashPatientBilling(
   const targetRoom = normalizeRoomKey(patient.room);
   const targetName = String(patient.name || '').trim();
 
-  // 1. Search debtRows
-  if (Array.isArray(debtRows) && debtRows.length > 0) {
-    let matched: any = null;
-
-    if (targetMrn) {
-      matched = debtRows.find((d) => normalizeMrnDigits(d?.mrn) === targetMrn) || null;
-    }
-
-    if (!matched && targetRoom && targetName) {
-      matched =
-        debtRows.find(
-          (d) =>
-            normalizeRoomKey(d?.room || d?.colB) === targetRoom &&
-            isNameMatchFn(targetName, String(d?.colD || d?.name || '')),
-        ) || null;
-    }
-
-    if (!matched && targetName) {
-      matched =
-        debtRows.find((d) => isNameMatchFn(targetName, String(d?.colD || d?.name || ''))) || null;
-    }
-
+  // 1. Search debtRows, then insuredDebtRows
+  for (const list of [debtRows, insuredDebtRows]) {
+    const matched = findMatchingDebtRow(list, targetMrn, targetRoom, targetName, isNameMatchFn);
     const nums = extractDebtNumbers(matched);
     if (nums) {
       return {
         total: nums.total,
         remaining: nums.remaining,
-        paid: Math.max(0, nums.total - nums.remaining),
+        paid: nums.paid,
+        ...(nums.discount !== null ? { discount: nums.discount } : {}),
+        ...(nums.isInsuredCash ? { isInsuredCash: true } : {}),
         source: 'debt_row',
       };
     }
   }
 
-  // 2. Fallback to raw occupancy rows (for zero-balance or freshly admitted cash patients)
+  // 2. Fallback to raw occupancy rows (for zero-balance or freshly admitted patients)
   if (Array.isArray(rawOccupancyRows) && rawOccupancyRows.length > 0) {
     let headerIdx = -1;
     let totalIdx = -1;
+    let paidIdx = -1;
     let remainingIdx = -1;
+    let finStatusIdx = -1;
+    let contractorIdx = -1;
     let roomIdx = 1;
     let mrnIdx = 2;
     let nameIdx = 3;
@@ -133,12 +212,18 @@ export function findCashPatientBilling(
         const rI = findCol(['bed#', 'bedname_en', 'bed', 'room', 'الغرفة']);
         const mI = findCol(['mrn', 'patientbarcode', 'patient id', 'رقم الملف', 'رقم المريض']);
         const nI = findCol(['patient name', 'englishfullname', 'patient', 'اسم المريض']);
+        const fI = findCol(['financial status', 'financialstatus', 'financial class', 'الفئة المالية']);
+        const cI = findCol(['contractor name', 'contractorname', 'contractor', 'جهة التعاقد']);
         const tI = findCol(['invoice total', 'total invoice', 'sum of ftotal', 'ftotal', 'total bill', 'total amount', 'إجمالي الفاتورة', 'إجمالي الحساب']);
+        const pI = findCol(['payments', 'sum of payments', 'paid amount', 'المدفوع']);
         const remI = findCol(['remaining amount', 'sum of difference', 'remaining', 'difference', 'balance', 'المتبقي', 'الباقي']);
         if (rI >= 0) roomIdx = rI;
         if (mI >= 0) mrnIdx = mI;
         if (nI >= 0) nameIdx = nI;
+        if (fI >= 0) finStatusIdx = fI;
+        if (cI >= 0) contractorIdx = cI;
         if (tI >= 0) totalIdx = tI;
+        if (pI >= 0) paidIdx = pI;
         if (remI >= 0) remainingIdx = remI;
         break;
       }
@@ -152,7 +237,10 @@ export function findCashPatientBilling(
       const rIdx = headerIdx >= 0 ? roomIdx : 1;
       const mIdx = headerIdx >= 0 ? mrnIdx : is30Col ? -1 : 2;
       const nIdx = headerIdx >= 0 ? nameIdx : is30Col ? 2 : 3;
+      const fIdx = finStatusIdx >= 0 ? finStatusIdx : is30Col ? -1 : 5;
+      const cIdx = contractorIdx >= 0 ? contractorIdx : is30Col ? 6 : 12;
       const tIdx = totalIdx >= 0 ? totalIdx : is30Col ? 16 : 25;
+      const pIdx = paidIdx >= 0 ? paidIdx : is30Col ? 17 : 21;
       const remIdx = remainingIdx >= 0 ? remainingIdx : is30Col ? 18 : 27;
 
       const rowMrn = mIdx >= 0 ? normalizeMrnDigits(row[mIdx]) : '';
@@ -169,10 +257,16 @@ export function findCashPatientBilling(
         if (total !== null || remaining !== null) {
           const tVal = total ?? 0;
           const rVal = remaining ?? 0;
+          const explicitPaid = pIdx >= 0 ? parseCurrencyNumber(row[pIdx]) : null;
+          const isInsuredCash = isInsuredCashContract(
+            fIdx >= 0 ? row[fIdx] : '',
+            cIdx >= 0 ? row[cIdx] : patient.payment,
+          );
           return {
             total: tVal,
             remaining: rVal,
-            paid: Math.max(0, tVal - rVal),
+            paid: explicitPaid !== null ? explicitPaid : Math.max(0, tVal - rVal),
+            ...(isInsuredCash ? { isInsuredCash: true } : {}),
             source: 'occupancy_row',
           };
         }
@@ -193,4 +287,67 @@ export function formatEgpAmount(amount: number): string {
     minimumFractionDigits: hasDecimals ? 2 : 0,
     maximumFractionDigits: hasDecimals ? 2 : 0,
   })} EGP`;
+}
+
+export interface PatientSummaryFormatOptions {
+  zone?: string;
+  los?: string | number | null;
+  billing?: CashPatientBillingSummary | null;
+}
+
+/**
+ * Formats the clipboard text for "Copy Patient Summary" on the Patients Registry.
+ * Includes LOS (without Elite ALOS), Total Invoice, Paid, Remaining, and
+ * (for Insured Cash contracts only) Discount in EGP when > 0.
+ */
+export function formatPatientSummary(
+  patient: PatientRow,
+  options: PatientSummaryFormatOptions = {},
+): string {
+  const { zone, los, billing } = options;
+  const doctorRaw = String(patient.doctor || '').trim();
+  const physicianLine = doctorRaw
+    ? /^dr\.?\s+/i.test(doctorRaw)
+      ? `Physician: ${doctorRaw}`
+      : `Physician: Dr. ${doctorRaw}`
+    : '';
+
+  const losNum = parseCurrencyNumber(los);
+  let losLine = '';
+  if (losNum !== null && losNum >= 0) {
+    const formattedLos =
+      Math.abs(losNum - Math.round(losNum)) > 0.005
+        ? Number(losNum.toFixed(1)).toString()
+        : String(Math.round(losNum));
+    const unit = losNum === 1 ? 'day' : 'days';
+    losLine = `LOS: ${formattedLos} ${unit}`;
+  }
+
+  const billingLines: string[] = [];
+  if (billing) {
+    billingLines.push(`Total Invoice: ${formatEgpAmount(billing.total)}`);
+    if (
+      billing.isInsuredCash &&
+      typeof billing.discount === 'number' &&
+      Number.isFinite(billing.discount) &&
+      billing.discount > 0
+    ) {
+      billingLines.push(`Discount: ${formatEgpAmount(billing.discount)}`);
+    }
+    billingLines.push(`Paid: ${formatEgpAmount(billing.paid)}`);
+    billingLines.push(`Remaining: ${formatEgpAmount(billing.remaining)}`);
+  }
+
+  return [
+    `Patient: ${patient.name || 'N/A'}`,
+    zone ? `Room: ${patient.room} (${zone})` : `Room: ${patient.room}`,
+    patient.id ? `MRN: ${patient.id}` : '',
+    physicianLine,
+    patient.payment ? `Payment: ${patient.payment}` : '',
+    patient.date ? `Admitted: ${patient.date}` : '',
+    losLine,
+    ...billingLines,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }

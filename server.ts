@@ -3067,13 +3067,18 @@ function extractDebtsOnlyFromRows(rows: any[][]) {
   const colPaymentByIdx = findCol(["payment by", "paymentby", "طريقة الدفع", "الدفع بواسطة", "جهة السداد", "السداد بواسطة", "الدفع"], is30Col ? 5 : 11, 'text');
   const colRemarksIdx = findCol(["remarks", "notes", "allnotes", "ملاحظات"], is30Col ? -1 : 8, 'text');
   const colTotalIdx = findCol(["invoice total", "total invoice", "sum of ftotal", "ftotal", "total bill", "total amount", "total", "إجمالي الفاتورة", "إجمالي الحساب", "إجمالي الحساب (z)", "إجمالي", "اجمالي", "الفاتورة"], is30Col ? 16 : 25, 'number');
+  const colPaidIdx = findCol(["payments", "sum of payments", "paid", "paid amount", "المدفوع", "المدفوعات"], is30Col ? 17 : 21, 'number');
   const colRemainingIdx = findCol(["remaining", "sum of difference", "remaining amount", "difference", "balance", "المتبقي", "الباقي", "المبلغ المتبقي", "متبقي", "باقي"], is30Col ? 18 : 27, 'number');
   const colMobileIdx = findCol(["defaultmobile", "mobile", "phone", "الجوال", "الهاتف", "رقم الجوال", "رقم الهاتف"], is30Col ? -1 : 4, 'phone');
 
   const rawDebts = rows.slice(startIdx).map(row => {
     const rawZ = colTotalIdx >= 0 ? row[colTotalIdx] : 0;
+    const rawPaid = colPaidIdx >= 0 ? row[colPaidIdx] : undefined;
     const rawAB = colRemainingIdx >= 0 ? row[colRemainingIdx] : 0;
     const valZ = parseFloat(String(rawZ || "").replace(/[^0-9.-]+/g, "")) || 0;
+    const parsedPaid = rawPaid !== undefined && rawPaid !== null && String(rawPaid).trim() !== ""
+      ? parseFloat(String(rawPaid).replace(/[^0-9.-]+/g, ""))
+      : NaN;
     const valAB = parseFloat(String(rawAB || "").replace(/[^0-9.-]+/g, "")) || 0;
     let mobile = colMobileIdx >= 0 ? cleanPhoneStr(row[colMobileIdx]) : "";
     if (!is30Col && !mobile && colMobileIdx !== 4 && row[4]) {
@@ -3156,6 +3161,7 @@ function extractDebtsOnlyFromRows(rows: any[][]) {
       valAB,
       totalInvoice: valZ,
       remainingAmount: valAB,
+      ...(Number.isFinite(parsedPaid) ? { paidAmount: parsedPaid } : {}),
       mobile: mobile || undefined,
       phone: mobile || undefined
     };

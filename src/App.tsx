@@ -123,7 +123,7 @@ import { useTheme } from './context/ThemeContext';
 import { SolarThemeToggle } from './components/ui/SolarThemeToggle';
 import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
 import { PatientDetailDrawer } from './components/PatientDetailDrawer';
-import { findCashPatientBilling } from './utils/patientBilling';
+import { findCashPatientBilling, formatPatientSummary, type CashPatientBillingSummary } from './utils/patientBilling';
 import type { InsuranceApprovalsPayload, InsuranceApprovalItem } from './types';
 
 interface AutoFetchCountdownBadgeProps {
@@ -623,6 +623,7 @@ export default function App() {
   const [loadingLogs, setLoadingLogs] = useState<boolean>(false);
   const [losData, setLosData] = useState<any[]>([]);
   const [debtRows, setDebtRows] = useState<any[]>([]);
+  const [insuredDebtRows, setInsuredDebtRows] = useState<any[]>([]);
   const [uploadedAt, setUploadedAt] = useState<number | null>(null);
   const [hasORList, setHasORList] = useState(false);
   const [orListCount, setOrListCount] = useState(0);
@@ -1579,6 +1580,7 @@ export default function App() {
       }
       setLosData(data.losData || []);
       setDebtRows(data.debtRows || []);
+      setInsuredDebtRows(data.insuredDebtRows || []);
       setUploadedAt(data.uploadedAt || null);
       setHasORList(!!data.hasORList);
       setOrListCount(data.orListCount || 0);
@@ -3199,21 +3201,35 @@ export default function App() {
     }
   }, [orTransferAutomationPaused, toast]);
 
-  const handleCopyPatientSummary = useCallback(async (p: PatientRow) => {
-    const text = [
-      `Patient: ${p.name || 'N/A'}`,
-      `Room: ${p.room} (${getGroup(p.room)})`,
-      p.id ? `MRN: ${p.id}` : '',
-      p.doctor ? `Physician: Dr. ${p.doctor}` : '',
-      p.payment ? `Payment: ${p.payment}` : '',
-      p.date ? `Admitted: ${p.date}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const ok = await copyToClipboard(text);
-    if (ok) toast.success(`Copied summary for ${p.name}`);
-    else toast.error('Could not copy patient summary.');
-  }, []);
+  const handleCopyPatientSummary = useCallback(
+    async (
+      p: PatientRow,
+      context?: { losMatch?: any | null; billing?: CashPatientBillingSummary | null }
+    ) => {
+      const resolvedLosMatch =
+        context && 'losMatch' in context
+          ? context.losMatch
+          : losData.find(
+              (l) =>
+                (l.colB && String(l.colB).replace(/room/gi, '').trim() === String(p.room).trim()) ||
+                isClientNameMatch(p.name, l.colD || '')
+            ) || null;
+      const resolvedBilling =
+        context && 'billing' in context
+          ? context.billing
+          : findCashPatientBilling(p, debtRows, rawOccupancyRows, isClientNameMatch, insuredDebtRows);
+
+      const text = formatPatientSummary(p, {
+        zone: getGroup(p.room),
+        los: resolvedLosMatch?.colS ?? resolvedLosMatch?.los ?? null,
+        billing: resolvedBilling,
+      });
+      const ok = await copyToClipboard(text);
+      if (ok) toast.success(`Copied summary for ${p.name}`);
+      else toast.error('Could not copy patient summary.');
+    },
+    [debtRows, insuredDebtRows, losData, rawOccupancyRows]
+  );
 
   const handleQuickAddVip = useCallback(
     async (p: PatientRow) => {
@@ -6712,7 +6728,7 @@ export default function App() {
         approvalMatch={findApprovalForPatient(selectedPatient)}
         cashBilling={
           selectedPatient
-            ? findCashPatientBilling(selectedPatient, debtRows, rawOccupancyRows, isClientNameMatch)
+            ? findCashPatientBilling(selectedPatient, debtRows, rawOccupancyRows, isClientNameMatch, insuredDebtRows)
             : null
         }
         isVip={selectedPatient ? isPatientVipClient(selectedPatient.name, vipCases) : false}

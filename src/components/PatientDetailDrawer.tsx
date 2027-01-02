@@ -28,7 +28,10 @@ interface PatientDetailDrawerProps {
  approvalMatch?: InsuranceApprovalItem | null;
  cashBilling?: CashPatientBillingSummary | null;
  isVip?: boolean;
- onCopySummary: (patient: PatientRow) => void;
+ onCopySummary: (
+ patient: PatientRow,
+ context?: { losMatch?: any | null; billing?: CashPatientBillingSummary | null }
+ ) => void;
  onAddVip?: (patient: PatientRow) => void;
  onMarkPendingDischarge?: (patient: PatientRow) => void;
  onOpenTransfers?: () => void;
@@ -155,7 +158,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
  </div>
 
  {/* Cash Patient Financial Summary (Total & Remaining) */}
- {cash && (
+ {(cash || cashBilling?.isInsuredCash) && (
  <div className="p-4 rounded-lg border border-teal-200/80 dark:border-teal-500/30 bg-teal-50/40 dark:bg-teal-950/20 space-y-3">
  <div className="flex items-center justify-between gap-2">
  <span className="text-[13px] font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
@@ -204,6 +207,14 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
  {formatEgpAmount(cashBilling.paid)}
  </span>
  </div>
+ {cashBilling.isInsuredCash && typeof cashBilling.discount === 'number' && cashBilling.discount > 0 && (
+ <div className="col-span-2 flex items-center justify-between text-[13px] text-teal-700 dark:text-teal-300 px-1">
+ <span>Contract Discount</span>
+ <span className="font-mono font-semibold tabular-nums">
+ {formatEgpAmount(cashBilling.discount)}
+ </span>
+ </div>
+ )}
  </div>
  ) : (
  <p className="text-[13px] text-slate-500 dark:text-slate-400">
@@ -344,7 +355,7 @@ export const PatientDetailDrawer: React.FC<PatientDetailDrawerProps> = ({
  <div className="p-4 border-t border-slate-200 dark:border-emerald-500/20 bg-slate-50/70 dark:bg-[#0b1815] space-y-2">
  <button
  type="button"
- onClick={() => onCopySummary(patient)}
+ onClick={() => onCopySummary(patient, { losMatch, billing: cashBilling })}
  className="w-full py-2.5 px-4 bg-brand-primary hover:bg-brand-hover text-white rounded-lg text-[13px] font-bold flex items-center justify-center gap-2 transition active:scale-[0.98] cursor-pointer"
  >
  <Copy className="w-3.5 h-3.5" />

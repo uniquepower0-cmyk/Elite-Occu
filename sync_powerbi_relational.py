@@ -4552,6 +4552,9 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                             rec.visit_type
                         )
                         if not is_doc_excluded:
+                            raw_paid = get_val(rec.raw_row, ["Payments", "Sum of Payments", "Unnamed: 21", "Unnamed: 17"])
+                            paid_val = float(clean_num(raw_paid)) if raw_paid not in (None, "", "-", "nan", "None") else None
+                            is_insured_cash = is_insured_cash_contract(rec.financial_status, rec.contractor)
                             debt_item = {
                                 "colA": rec.admission_date or "",
                                 "date": rec.admission_date or "",
@@ -4574,9 +4577,12 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                                 "valAB": rec.remaining_debt,
                                 "totalInvoice": rec.total_invoice,
                                 "remainingAmount": rec.remaining_debt,
+                                "isInsuredCash": is_insured_cash,
                                 "mobile": rec.mobile,
                                 "phone": rec.mobile
                             }
+                            if paid_val is not None:
+                                debt_item["paidAmount"] = paid_val
                             if is_cash:
                                 if rec.remaining_debt != 0 or rec.total_invoice > 0:
                                     cash_debts.append(debt_item)
@@ -4711,6 +4717,24 @@ def fetch_powerbi_and_sync(max_attempts: int = 4) -> bool:
                                 "diagnosis": rec.diagnosis,
                                 "specialty": rec.specialty
                             })
+
+            # B2. Enrich active Insured Cash debt rows with TTL-cached HMIS invoice discount values (EGP)
+            try:
+                insured_cash_items = [
+                    it for it in (cash_debts + insured_debts)
+                    if it.get("isInsuredCash") and it.get("mrn")
+                ]
+                if insured_cash_items:
+                    ic_mrns = [str(it.get("mrn") or "") for it in insured_cash_items]
+                    ic_discounts = fetch_insured_cash_discounts(ic_mrns)
+                    if ic_discounts:
+                        for it in insured_cash_items:
+                            norm_m = re.sub(r"\D+", "", str(it.get("mrn") or "")).lstrip("0")
+                            disc_val = ic_discounts.get(norm_m)
+                            if disc_val is not None and disc_val > 0:
+                                it["discount"] = disc_val
+            except Exception as _ic_disc_err:
+                logger.debug(f"[Bridge] Insured Cash discount enrichment skipped: {_ic_disc_err}")
 
             # D. Deduplicated Inpatient Census & Today Entries (100% Parity with Dashboard filterPatientData & newRows)
             deduplicated_records = list(deduplicated_patient_map.values())
@@ -12288,6 +12312,124 @@ def _hmis_pi_fetch_applied_discounts(
         "applied_disc": applied_disc,
         "items": items,
     }
+
+
+INSURED_CASH_DISCOUNT_TTL_SECONDS: Final[float] = 900.0
+_INSURED_CASH_DISCOUNT_CACHE: dict[str, tuple[float, float]] = {}
+_INSURED_CASH_DISCOUNT_LOCK = threading.Lock()
+_INSURED_CASH_CONTRACT_HINTS: Final[tuple[str, ...]] = (
+    "cash",
+    "كاش",
+    "نقدي",
+    "نقدى",
+    "elite m a",
+    "elite m b",
+    "elite m c",
+    "consultant physicians discount",
+    "private cases contract",
+    "vip card",
+)
+
+
+def is_insured_cash_contract(financial_status: Any, contractor: Any) -> bool:
+    """Returns True when a patient has FinancialStatus=Insured with a Cash / Cash-Insured contract."""
+    f_low = str(financial_status or "").strip().lower()
+    m_low = str(contractor or "").strip().lower()
+    if not m_low or m_low in ("cash", "كاش", "نقدي", "نقدى"):
+        return False
+    is_insured_fin = any(kw in f_low for kw in ("insured", "تأمين", "تامين", "تعاقد"))
+    if not is_insured_fin:
+        return False
+    return any(hint in m_low for hint in _INSURED_CASH_CONTRACT_HINTS)
+
+
+def fetch_insured_cash_discounts(
+    mrns: list[str],
+    ttl_seconds: float = INSURED_CASH_DISCOUNT_TTL_SECONDS,
+) -> dict[str, float]:
+    """Fetches & caches total HMIS invoice discounts (EGP) for active Insured Cash MRNs.
+
+    Uses a 15-minute in-memory TTL cache per normalized MRN so most 3-minute occupancy
+    syncs make zero HMIS calls. Never raises; skips gracefully if HMIS is unreachable.
+    """
+    norm_mrns: list[str] = []
+    seen: set[str] = set()
+    for raw in mrns:
+        nm = re.sub(r"\D+", "", str(raw or "")).lstrip("0")
+        if nm and nm not in seen:
+            seen.add(nm)
+            norm_mrns.append(nm)
+    if not norm_mrns:
+        return {}
+
+    now = time.time()
+    result: dict[str, float] = {}
+    to_fetch: list[str] = []
+    with _INSURED_CASH_DISCOUNT_LOCK:
+        for nm in norm_mrns:
+            cached = _INSURED_CASH_DISCOUNT_CACHE.get(nm)
+            if cached and (now - cached[0]) < ttl_seconds:
+                if cached[1] > 0:
+                    result[nm] = cached[1]
+            else:
+                to_fetch.append(nm)
+
+    if not to_fetch:
+        return result
+
+    try:
+        open_invs = hmis_pi_list_open()
+    except Exception:
+        return result
+
+    inv_by_mrn: dict[str, dict[str, Any]] = {}
+    for inv in open_invs:
+        if not isinstance(inv, dict) or inv.get("isEr"):
+            continue
+        inv_mrn = re.sub(r"\D+", "", str(inv.get("mrn") or "")).lstrip("0")
+        if inv_mrn in to_fetch and inv_mrn not in inv_by_mrn:
+            inv_by_mrn[inv_mrn] = inv
+
+    def _fetch_one(nm: str) -> tuple[str, Optional[float]]:
+        inv = inv_by_mrn.get(nm)
+        if not inv:
+            return nm, 0.0
+        iguid = str(inv.get("invoiceGuid") or "").strip()
+        eguid = str(inv.get("episodeGuid") or "").strip()
+        if not eguid and not iguid:
+            return nm, 0.0
+        try:
+            hdr = None
+            if eguid:
+                hdr = _hmis_get_json(
+                    "BillingModuleHeaderOnly/api/PatientInvoice/GetPatientInvoiceHeaderIfExists",
+                    {"admissionGUID": eguid},
+                    timeout=25,
+                )
+            if isinstance(hdr, list) and hdr:
+                hdr = hdr[0]
+            if not isinstance(hdr, dict):
+                return nm, None
+            all_lines, _totals = _hmis_pi_extract_lines_and_totals(hdr, inv_kind="inpatient")
+            disc_info = _hmis_pi_fetch_applied_discounts(hdr, all_lines, iguid=iguid)
+            total_disc = round(float(disc_info.get("contract_disc") or 0) + float(disc_info.get("applied_disc") or 0), 2)
+            return nm, max(0.0, total_disc)
+        except Exception:
+            return nm, None
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    fetched_ts = time.time()
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(to_fetch)))) as pool:
+        for nm, val in pool.map(_fetch_one, to_fetch):
+            if val is None:
+                continue
+            with _INSURED_CASH_DISCOUNT_LOCK:
+                _INSURED_CASH_DISCOUNT_CACHE[nm] = (fetched_ts, val)
+            if val > 0:
+                result[nm] = val
+
+    return result
 
 
 def _hmis_pi_format_discount_lines(disc_info: dict[str, Any]) -> list[str]:

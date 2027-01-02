@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   findCashPatientBilling,
   formatEgpAmount,
+  formatPatientSummary,
+  isInsuredCashContract,
   parseCurrencyNumber,
 } from './patientBilling';
 import type { PatientRow } from '../logic/occupancy';
@@ -81,5 +83,144 @@ describe('patientBilling', () => {
     expect(formatEgpAmount(45200)).toBe('45,200 EGP');
     expect(formatEgpAmount(1250.5)).toBe('1,250.50 EGP');
     expect(formatEgpAmount(0)).toBe('0 EGP');
+  });
+
+  it('detects Insured Cash contracts accurately', () => {
+    expect(isInsuredCashContract('Insured', 'نقابة اطباء Cash')).toBe(true);
+    expect(isInsuredCashContract('Insured', 'Next Care نكست كير cash')).toBe(true);
+    expect(isInsuredCashContract('Insured', 'cash شركة سوميد')).toBe(true);
+    expect(isInsuredCashContract('Insured', 'Elite M A +')).toBe(true);
+    expect(isInsuredCashContract('Cash', 'Cash')).toBe(false);
+    expect(isInsuredCashContract('Insured', '(AXA) شركة اكسا')).toBe(false);
+  });
+
+  it('extracts discount, explicit paidAmount, and isInsuredCash from debtRows & insuredDebtRows', () => {
+    const icPatient: PatientRow = {
+      ...basePatient,
+      id: '0000278837',
+      room: '416',
+      payment: 'نقابة اطباء Cash',
+    };
+    const debtRows = [
+      {
+        mrn: '278837',
+        room: '416',
+        colD: 'Ahmed Hassan Mohamed',
+        financialStatus: 'Insured',
+        contractor: 'نقابة اطباء Cash',
+        valZ: 142871.99,
+        valAB: 82871.99,
+        paidAmount: 60000,
+        discount: 104194.25,
+        isInsuredCash: true,
+      },
+    ];
+    expect(findCashPatientBilling(icPatient, debtRows)).toEqual({
+      total: 142871.99,
+      remaining: 82871.99,
+      paid: 60000,
+      discount: 104194.25,
+      isInsuredCash: true,
+      source: 'debt_row',
+    });
+
+    // Also resolves from insuredDebtRows (e.g. Elite M A +)
+    const elitePatient: PatientRow = {
+      ...basePatient,
+      id: '0000266951',
+      room: '301',
+      payment: 'Elite M A +',
+    };
+    const insuredDebtRows = [
+      {
+        mrn: '266951',
+        room: '301',
+        colD: 'Ahmed Hassan Mohamed',
+        financialStatus: 'Insured',
+        contractor: 'Elite M A +',
+        totalInvoice: 16980.45,
+        remainingAmount: 16980.45,
+        paidAmount: 0,
+        discount: 33361.5,
+        isInsuredCash: true,
+      },
+    ];
+    expect(findCashPatientBilling(elitePatient, [], [], undefined, insuredDebtRows)).toEqual({
+      total: 16980.45,
+      remaining: 16980.45,
+      paid: 0,
+      discount: 33361.5,
+      isInsuredCash: true,
+      source: 'debt_row',
+    });
+  });
+
+  it('formats patient summary with LOS (without ALOS), Total Invoice, Discount (Insured Cash only), Paid, and Remaining', () => {
+    const icPatient: PatientRow = {
+      id: '0000278837',
+      room: '416',
+      name: 'Ahmed Hassan Mohamed',
+      payment: 'نقابة اطباء Cash',
+      type: 'Inpatient',
+      date: '2026-12-25',
+      doctor: 'Tarek',
+    };
+    const text = formatPatientSummary(icPatient, {
+      zone: '4th Floor',
+      los: '8',
+      billing: {
+        total: 142871.99,
+        discount: 104194.25,
+        paid: 60000,
+        remaining: 82871.99,
+        isInsuredCash: true,
+        source: 'debt_row',
+      },
+    });
+    expect(text).toBe(
+      [
+        'Patient: Ahmed Hassan Mohamed',
+        'Room: 416 (4th Floor)',
+        'MRN: 0000278837',
+        'Physician: Dr. Tarek',
+        'Payment: نقابة اطباء Cash',
+        'Admitted: 2026-12-25',
+        'LOS: 8 days',
+        'Total Invoice: 142,871.99 EGP',
+        'Discount: 104,194.25 EGP',
+        'Paid: 60,000 EGP',
+        'Remaining: 82,871.99 EGP',
+      ].join('\n'),
+    );
+    expect(text).not.toContain('ALOS');
+    expect(text).not.toContain('%');
+  });
+
+  it('omits Discount for non-Insured-Cash patients and cleanly omits missing LOS or billing', () => {
+    const textCash = formatPatientSummary(basePatient, {
+      zone: '4th Floor',
+      los: 1,
+      billing: {
+        total: 22500,
+        discount: 5000,
+        paid: 20000,
+        remaining: 2500,
+        isInsuredCash: false,
+        source: 'debt_row',
+      },
+    });
+    expect(textCash).toContain('Physician: Dr. Tarek');
+    expect(textCash).not.toContain('Dr. Dr.');
+    expect(textCash).toContain('LOS: 1 day');
+    expect(textCash).toContain('Total Invoice: 22,500 EGP');
+    expect(textCash).not.toContain('Discount:');
+
+    const textNoBilling = formatPatientSummary(basePatient, {
+      zone: '4th Floor',
+      los: null,
+      billing: null,
+    });
+    expect(textNoBilling).not.toContain('LOS:');
+    expect(textNoBilling).not.toContain('Total Invoice:');
   });
 });
