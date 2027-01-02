@@ -3,6 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import { getResponsibleOfficer, formatDateForSheet, cleanContractorForDisplay } from '../contractorOfficers.js';
 import { isNameMatch, normalizeArabicName, isOperatingRoom, isOrXRoom, cleanRoomStr } from '../nameUtils.js';
+import { isOccupancyExcluded, isWellBabyRoom } from '../occupancyLogic.js';
+export { isOccupancyExcluded, isWellBabyRoom };
 import { formatRoomForSheet, formatMrnForSheet } from '../columnResolver.js';
 import { buildProcedureHeaderTitle } from '../procedureExcelGenerator.js';
 import { dedupeProcedureCases, cleanProcedureOpName, parseProcedureTimeMinutes } from '../newFeedsLogic.js';
@@ -91,6 +93,7 @@ function getDepartmentGroup(roomRaw: string, defaultRoomNum = 0): string {
   if (roomStr.includes('SICU')) return 'SICU';
   if (roomStr.includes('VIP') || roomStr.includes('VIP ISOLATION')) return 'VIP';
   if (roomStr.includes('ICU')) return 'ICU';
+  if (isWellBabyRoom(roomStr)) return 'Well Baby';
   if (roomNum >= 101 && roomNum <= 108) return 'First Floor';
   if (roomNum >= 301 && roomNum <= 319) return 'Zone A (301-319)';
   if (roomNum >= 320 && roomNum <= 329) return 'Zone B (320-329)';
@@ -134,6 +137,7 @@ function getGroupColors(groupName: string): { badge: string; row: string } {
   if (g.includes('CCU')) return { badge: '#1565C0', row: '#EBF5FB' };
   if (g.includes('NICU')) return { badge: '#EF6C00', row: '#FFF5EB' };
   if (g.includes('PICU')) return { badge: '#AD1457', row: '#FFEBEF' };
+  if (g.includes('WELL BABY')) return { badge: '#00838F', row: '#E0F7FA' };
   return { badge: '#455A64', row: '#F5F7F8' };
 }
 
@@ -226,137 +230,6 @@ export function isDialysisRoom(roomStr: string): boolean {
   return false;
 }
 
-/**
- * Robust Occupancy Exclusion Filter:
- * Strictly excludes:
- * 1. OR (Operating Rooms, Cath Lab, Endoscopy, Recovery, الإفاقة)
- * 2. Home Care (HomeCare 1..30, الرعاية المنزلية)
- * 3. Dialysis (Dialysis Rooms, Hemodialysis, الغسيل الكلوي)
- * 4. Well Baby (Well Baby Room 1..3, الحضانة الطبيعية)
- */
-export function isOccupancyExcluded(
-  room: string,
-  name?: string,
-  contractor?: string,
-  physician?: string,
-  dialysisCases: any[] = []
-): boolean {
-  const rLower = String(room || '').trim().toLowerCase();
-  const nLower = String(name || '').trim().toLowerCase();
-  const cLower = String(contractor || '').trim().toLowerCase();
-  const pLower = String(physician || '').trim().toLowerCase();
-  const allText = `${rLower} ${nLower} ${cLower} ${pLower}`;
-
-  if (!rLower || !nLower) return true;
-  if (rLower === 'bed' || rLower === 'room' || rLower === 'الغرفة' || nLower === 'patient' || nLower === 'المريض') return true;
-
-  // 1. Operating Room (OR) / Cath Lab / Endoscopy / Recovery
-  if (
-    isOperatingRoom(rLower) ||
-    isOrXRoom(rLower) ||
-    /\b(or|or-?\d+|orx)\b/i.test(rLower) ||
-    /\bor\s*[-#_]?\s*\d+\b/i.test(rLower) ||
-    rLower.startsWith('or ') ||
-    rLower.startsWith('or-') ||
-    rLower === 'or' ||
-    rLower.includes('operating') ||
-    rLower.includes('operation') ||
-    rLower.includes('theatre') ||
-    rLower.includes('عمليات') ||
-    rLower.includes('عملية') ||
-    rLower.includes('عمليه') ||
-    rLower.includes('cath lab') ||
-    rLower.includes('cathlab') ||
-    rLower.includes('قسطرة') ||
-    rLower.includes('قسطره') ||
-    rLower.includes('endoscopy') ||
-    rLower.includes('مناظير') ||
-    rLower.includes('منظار') ||
-    rLower.includes('recovery') ||
-    rLower.includes('إفاقة') ||
-    rLower.includes('افاقة')
-  ) {
-    return true;
-  }
-
-  // 2. Home Care
-  if (
-    rLower.includes('homecare') ||
-    rLower.includes('home care') ||
-    rLower.includes('home-care') ||
-    rLower.includes('منزلية') ||
-    rLower.includes('منزليه') ||
-    rLower.includes('رعاية منزلية') ||
-    rLower.includes('رعايه منزليه') ||
-    cLower.includes('homecare') ||
-    cLower.includes('home care') ||
-    cLower.includes('home-care') ||
-    cLower.includes('home sampling') ||
-    cLower.includes('رعاية منزلية') ||
-    cLower.includes('رعايه منزليه') ||
-    allText.includes('homecare') ||
-    allText.includes('home care') ||
-    allText.includes('رعاية منزلية') ||
-    allText.includes('رعايه منزليه')
-  ) {
-    return true;
-  }
-
-  // 3. Dialysis
-  if (
-    isDialysisRoom(rLower) ||
-    allText.includes('dialysis') ||
-    allText.includes('diyalsis') ||
-    allText.includes('dialys') ||
-    allText.includes('hemodialysis') ||
-    allText.includes('haemodialysis') ||
-    allText.includes('hemo dialysis') ||
-    allText.includes('haemo dialysis') ||
-    allText.includes('غسيل') ||
-    allText.includes('استصفاء') ||
-    allText.includes('ديلزة') ||
-    allText.includes('ديلزه') ||
-    /\b(hd|hemo|dial)\s*[-#_]?\s*\d*\b/i.test(rLower)
-  ) {
-    return true;
-  }
-  if (dialysisCases && dialysisCases.some((dp) =>
-    isNameMatch(dp.name, nLower) ||
-    (dp.mrn && dp.mrn === nLower) ||
-    (/^\d+$/.test(dp.name) && dp.name === nLower)
-  )) {
-    return true;
-  }
-
-  // 4. Well Baby
-  if (
-    rLower.includes('wellbaby') ||
-    rLower.includes('well baby') ||
-    rLower.includes('well-baby') ||
-    rLower.includes('حضانة طبيعية') ||
-    rLower.includes('حضانه طبيعيه') ||
-    rLower.includes('حضانة أطفال طبيعية') ||
-    (rLower.includes('حضان') && (rLower.includes('طبيعي') || rLower.includes('طبيعيه'))) ||
-    rLower.includes('well baby room') ||
-    allText.includes('wellbaby') ||
-    allText.includes('well baby') ||
-    allText.includes('حضانة طبيعية')
-  ) {
-    return true;
-  }
-
-  // 5. Day Case / Day Surgery
-  if (
-    rLower.includes('day case') ||
-    rLower.includes('daycase') ||
-    rLower.includes('day surgery') ||
-    rLower.includes('جراحة اليوم الواحد')
-  ) {
-    return true;
-  }
-
-  return false;
-}
 
 /**
  * Universal Intelligent MRN Resolver
@@ -636,9 +509,9 @@ export async function generateOccupancyJpeg(
     }
   });
 
-  // 2. Strict Inpatient Exclusion Filter (OR, Home Care, Dialysis, Well Baby, Day Case)
+  // 2. Strict Inpatient Exclusion Filter (OR, Home Care, Dialysis, Day Case; includes Well Baby)
   const processedData = rawList.filter(
-    (p) => !isOccupancyExcluded(p.room, p.name, p.contractor, p.physician, dialysisCases)
+    (p) => !isOccupancyExcluded(p.room, p.name, p.contractor, p.physician, dialysisCases, { includeWellBaby: true })
   );
 
   // 3. Sort identically to addGridOccupancySheet
@@ -652,6 +525,7 @@ export async function generateOccupancyJpeg(
       if (str.includes('SICU')) return 3;
       if (str.includes('VIP') || str.includes('VIP ISOLATION')) return 2;
       if (str.includes('ICU')) return 1;
+      if (isWellBabyRoom(str)) return 15;
       return 10;
     };
     const rankA = getRank(roomA);

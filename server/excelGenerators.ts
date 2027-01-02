@@ -16,7 +16,7 @@ import {
   isPrivateCreditCase,
   isToday
 } from './nameUtils.js';
-import { KEYWORDS_TO_EXCLUDE, GLOBAL_EXCLUSIONS } from './occupancyLogic.js';
+import { KEYWORDS_TO_EXCLUDE, GLOBAL_EXCLUSIONS, isOccupancyExcluded, isWellBabyRoom } from './occupancyLogic.js';
 import {
   findOccupancyPatient,
   findAdmittedRoomForInPatient,
@@ -299,14 +299,7 @@ export function addOccupancySheet(workbook: ExcelJS.Workbook, data: any[][]) {
       contractor: String(row[3] || "").trim(),
       date: String(row[4] || "").trim(),
     }))
-    .filter(p => {
-      if (!p.room || !p.name) return false;
-      const rowAsString = Object.values(p).join(" ").toLowerCase();
-      const isHeader = p.room.toLowerCase() === "bed" || p.room.toLowerCase() === "room" || p.room === "الغرفة" || p.name.toLowerCase() === "patient" || p.name === "المريض";
-      const isOR = isOperatingRoom(p.room);
-      const isComp = isCompanionBed(p.room);
-      return !KEYWORDS_TO_EXCLUDE.some(kw => rowAsString.includes(kw)) && !isHeader && !isOR && !isComp;
-    });
+    .filter(p => !isOccupancyExcluded(p.room, p.name, p.contractor, p.physician, [], { includeWellBaby: true }));
 
   processedData.sort((a, b) => {
     const roomA = a.room.toUpperCase();
@@ -318,6 +311,7 @@ export function addOccupancySheet(workbook: ExcelJS.Workbook, data: any[][]) {
       if (str.includes("SICU")) return 3;
       if (str.includes("VIP") || str.includes("VIP ISOLATION")) return 2;
       if (str.includes("ICU")) return 1;
+      if (isWellBabyRoom(str)) return 15;
       return 10;
     };
     const rankA = getRank(roomA);
@@ -370,6 +364,7 @@ export function addOccupancySheet(workbook: ExcelJS.Workbook, data: any[][]) {
     else if (roomStr.includes("SICU")) group = "SICU";
     else if (roomStr.includes("VIP") || roomStr.includes("VIP ISOLATION")) group = "VIP";
     else if (roomStr.includes("ICU")) group = "ICU";
+    else if (isWellBabyRoom(roomStr)) group = "Well Baby";
     else if (roomNum >= 101 && roomNum <= 108) group = "1st Floor (101-108)";
     else if (roomNum >= 301 && roomNum <= 319) group = "301-319";
     else if (roomNum >= 320 && roomNum <= 329) group = "320-329";

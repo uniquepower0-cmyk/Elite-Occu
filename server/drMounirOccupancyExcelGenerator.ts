@@ -1,6 +1,5 @@
 import ExcelJS from 'exceljs';
-import { isOperatingRoom, isCompanionBed } from './nameUtils.js';
-import { KEYWORDS_TO_EXCLUDE } from './occupancyLogic.js';
+import { isOccupancyExcluded, isWellBabyRoom } from './occupancyLogic.js';
 import { cleanContractorForDisplay } from './contractorOfficers.js';
 
 export const DR_MOUNIR_TITLE = 'الاشغال';
@@ -33,7 +32,9 @@ export type DrMounirGroupKey =
   | 'FLOOR_1'
   | 'FLOOR_3_A'
   | 'FLOOR_3_B'
+  | 'FLOOR_3_C'
   | 'FLOOR_4'
+  | 'WELL_BABY'
   | `FLOOR_${number}`
   | 'OTHER';
 
@@ -69,6 +70,9 @@ export function classifyDrMounirGroup(room: string): DrMounirGroupInfo {
   if (upper.includes('ICU')) {
     return { rank: 2, groupKey: 'ICU', roomNum };
   }
+  if (isWellBabyRoom(upper)) {
+    return { rank: 15, groupKey: 'WELL_BABY', roomNum };
+  }
   if (roomNum >= 101 && roomNum <= 108) {
     return { rank: 10, groupKey: 'FLOOR_1', roomNum };
   }
@@ -78,8 +82,11 @@ export function classifyDrMounirGroup(room: string): DrMounirGroupInfo {
   if (roomNum >= 320 && roomNum <= 329) {
     return { rank: 12, groupKey: 'FLOOR_3_B', roomNum };
   }
+  if (roomNum >= 330 && roomNum <= 332) {
+    return { rank: 13, groupKey: 'FLOOR_3_C', roomNum };
+  }
   if (roomNum >= 401 && roomNum <= 422) {
-    return { rank: 13, groupKey: 'FLOOR_4', roomNum };
+    return { rank: 14, groupKey: 'FLOOR_4', roomNum };
   }
   if (roomNum > 0) {
     const floor = Math.floor(roomNum / 100);
@@ -206,21 +213,10 @@ interface DrMounirPatientRow {
   group: DrMounirGroupInfo;
 }
 
-const HOMECARE_KEYWORDS = [
-  'homecare',
-  'home care',
-  'home_care',
-  'رعاية منزلية',
-  'رعايه منزليه',
-];
-
-function isHomeCareCase(room: string, contractor: string): boolean {
-  const combined = `${room} ${contractor}`.toLowerCase();
-  return HOMECARE_KEYWORDS.some((kw) => combined.includes(kw));
-}
-
 /**
  * Filters, sorts, and prepares patient rows from getOccupancyRows() output.
+ * Uses the shared isOccupancyExcluded() filter with includeWellBaby: true so
+ * Dr. Mounir's sheet matches Refined Occupancy (Excel & Telegram/WhatsApp JPEG) 1:1.
  */
 export function prepareDrMounirRows(occupancyRows: any[][]): DrMounirPatientRow[] {
   const rows = (occupancyRows || [])
@@ -232,25 +228,7 @@ export function prepareDrMounirRows(occupancyRows: any[][]): DrMounirPatientRow[
       contractor: String(row?.[3] || '').trim(),
       date: row?.[4] ?? '',
     }))
-    .filter((p) => {
-      if (!p.room || !p.name) return false;
-      const roomLower = p.room.toLowerCase();
-      const nameLower = p.name.toLowerCase();
-      const isHeader =
-        roomLower === 'bed' ||
-        roomLower === 'room' ||
-        roomLower === 'bedname_en' ||
-        p.room === 'الغرفة' ||
-        nameLower === 'patient' ||
-        nameLower === 'patientname' ||
-        p.name === 'المريض';
-      if (isHeader) return false;
-      if (isOperatingRoom(p.room)) return false;
-      if (isCompanionBed(p.room)) return false;
-      if (isHomeCareCase(p.room, p.contractor)) return false;
-      const rowAsString = `${p.room} ${p.name} ${p.physician} ${p.contractor} ${String(p.date || '')}`.toLowerCase();
-      return !KEYWORDS_TO_EXCLUDE.some((kw) => rowAsString.includes(kw));
-    })
+    .filter((p) => !isOccupancyExcluded(p.room, p.name, p.contractor, p.physician, [], { includeWellBaby: true }))
     .map((p) => ({
       ...p,
       group: classifyDrMounirGroup(p.room),

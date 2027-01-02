@@ -199,4 +199,39 @@ describe('drMounirOccupancyExcelGenerator', () => {
     expect(tables.length).toBe(1);
     expect(tables[0].name).toBe('Table1');
   });
+
+  it('keeps inpatients with "or" in contractor/name (e.g. Sporting Club, Jordan) and Well Baby, while excluding Day Case, Dialysis, HomeCare, and OR', async () => {
+    const input = makeOccupancyRows([
+      ['ICU VIP 6', 'محمد درويش محمد خليل', 'Mohamed Abdelaleem', '( Sporting Club 112 ) خصم نادي سبورتنج كاش', '13-12-2026 2:12'],
+      ['ICU 14', 'محمود صلاح الدين موسي موسي', 'Hany sameer', '( Sporting Club 112 ) خصم نادي سبورتنج كاش', '01-01-2027 20:50'],
+      ['329', 'عتيقه محمد عزيز العلوص', 'Amr Abdelmonium', 'Jordan Royal Medical', '02-01-2027 10:13'],
+      ['330', 'Zone C Patient', 'Dr. Z', 'Cash', '02-01-2027 10:15'],
+      ['401', 'Floor 4 Patient', 'Dr. F4', 'Cash', '02-01-2027 10:20'],
+      ['WELL BABY 2', 'ابن ميار منصور', 'Adham Badib', 'Cash', '02-01-2027 11:23'],
+      ['WELL BABY 7', 'A ابن امانى صلاح', 'Adham Badib', 'Cash', '01-01-2027 22:05'],
+      // Must be excluded:
+      ['Day Case 1', 'Day Case Patient', 'Dr. DC', 'Cash', '02-01-2027 09:00'],
+      ['DIALYSIS 1', 'Dialysis Patient', 'kamel El-batat', 'Cash', '02-01-2027 15:28'],
+      ['HOMECARE 1', 'HomeCare Patient', 'Amr Sabry', 'Home Care - Cash', '02-01-2027 12:00'],
+      ['OR - 5', 'OR Patient', 'Dr. Surgeon', 'Cash', '02-01-2027 12:00'],
+    ]);
+
+    const wb = await buildDrMounirOccupancyWorkbook(input);
+    const ws = wb.worksheets[0];
+    const patientNames: string[] = [];
+    for (let r = 3; r <= ws.rowCount; r++) {
+      const name = String(ws.getRow(r).getCell(3).value || '').trim();
+      if (name) patientNames.push(name);
+    }
+
+    expect(patientNames).toEqual([
+      'محمد درويش محمد خليل',
+      'محمود صلاح الدين موسي موسي',
+      'عتيقه محمد عزيز العلوص',
+      'Zone C Patient',
+      'Floor 4 Patient',
+      'ابن ميار منصور',
+      'A ابن امانى صلاح',
+    ]);
+  });
 });

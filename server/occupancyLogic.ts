@@ -2,6 +2,7 @@ import {
   normalizeRoom,
   cleanRoomStr,
   isOperatingRoom,
+  isOrXRoom,
   isDialysisRoom,
   isCompanionBed,
   isProcedureOrTemporaryRoom,
@@ -29,6 +30,169 @@ export const KEYWORDS_TO_EXCLUDE = [
 export const GLOBAL_EXCLUSIONS = [
   "المريض", "patient", "اسم المريض", "patient name", "name", "patient_name", "id"
 ];
+
+/**
+ * Shared Occupancy Exclusion Filter (single source of truth across Refined Occupancy
+ * JPEG, Dr. Mounir Occupancy Excel/JPEG, etc.).
+ * Strictly excludes:
+ * 1. Headers & Companion beds
+ * 2. OR (Operating Rooms, Cath Lab, Endoscopy, Recovery, الإفاقة) — room-only regex so words like "Sporting" / "Jordan" are never falsely excluded
+ * 3. Home Care (HomeCare 1..35, الرعاية المنزلية)
+ * 4. Dialysis (Dialysis Rooms, Hemodialysis, الغسيل الكلوي)
+ * 5. Well Baby (Well Baby Room, الحضانة الطبيعية)
+ * 6. Day Case / Day Surgery
+ */
+export function isWellBabyRoom(room: string): boolean {
+  const rLower = String(room || '').trim().toLowerCase();
+  if (!rLower) return false;
+  return (
+    rLower.includes('wellbaby') ||
+    rLower.includes('well baby') ||
+    rLower.includes('well-baby') ||
+    rLower.includes('حضانة طبيعية') ||
+    rLower.includes('حضانه طبيعيه') ||
+    rLower.includes('حضانة أطفال طبيعية') ||
+    (rLower.includes('حضان') && (rLower.includes('طبيعي') || rLower.includes('طبيعيه'))) ||
+    rLower.includes('well baby room')
+  );
+}
+
+export function isOccupancyExcluded(
+  room: string,
+  name?: string,
+  contractor?: string,
+  physician?: string,
+  dialysisCases: any[] = [],
+  options?: { includeWellBaby?: boolean }
+): boolean {
+  const rLower = String(room || '').trim().toLowerCase();
+  const nLower = String(name || '').trim().toLowerCase();
+  const cLower = String(contractor || '').trim().toLowerCase();
+  const pLower = String(physician || '').trim().toLowerCase();
+  const allText = `${rLower} ${nLower} ${cLower} ${pLower}`;
+
+  if (!rLower || !nLower) return true;
+  if (
+    rLower === 'bed' ||
+    rLower === 'room' ||
+    rLower === 'bedname_en' ||
+    rLower === 'الغرفة' ||
+    nLower === 'patient' ||
+    nLower === 'patientname' ||
+    nLower === 'المريض'
+  ) {
+    return true;
+  }
+
+  if (isCompanionBed(rLower)) return true;
+
+  // 1. Operating Room (OR) / Cath Lab / Endoscopy / Recovery
+  if (
+    isOperatingRoom(rLower) ||
+    isOrXRoom(rLower) ||
+    /\b(or|or-?\d+|orx)\b/i.test(rLower) ||
+    /\bor\s*[-#_]?\s*\d+\b/i.test(rLower) ||
+    rLower.startsWith('or ') ||
+    rLower.startsWith('or-') ||
+    rLower === 'or' ||
+    rLower.includes('operating') ||
+    rLower.includes('operation') ||
+    rLower.includes('theatre') ||
+    rLower.includes('عمليات') ||
+    rLower.includes('عملية') ||
+    rLower.includes('عمليه') ||
+    rLower.includes('cath lab') ||
+    rLower.includes('cathlab') ||
+    rLower.includes('قسطرة') ||
+    rLower.includes('قسطره') ||
+    rLower.includes('endoscopy') ||
+    rLower.includes('مناظير') ||
+    rLower.includes('منظار') ||
+    rLower.includes('recovery') ||
+    rLower.includes('إفاقة') ||
+    rLower.includes('افاقة')
+  ) {
+    return true;
+  }
+
+  // 2. Home Care
+  if (
+    rLower.includes('homecare') ||
+    rLower.includes('home care') ||
+    rLower.includes('home-care') ||
+    rLower.includes('home_care') ||
+    rLower.includes('منزلية') ||
+    rLower.includes('منزليه') ||
+    rLower.includes('رعاية منزلية') ||
+    rLower.includes('رعايه منزليه') ||
+    cLower.includes('homecare') ||
+    cLower.includes('home care') ||
+    cLower.includes('home-care') ||
+    cLower.includes('home_care') ||
+    cLower.includes('home sampling') ||
+    cLower.includes('رعاية منزلية') ||
+    cLower.includes('رعايه منزليه') ||
+    allText.includes('homecare') ||
+    allText.includes('home care') ||
+    allText.includes('رعاية منزلية') ||
+    allText.includes('رعايه منزليه')
+  ) {
+    return true;
+  }
+
+  // 3. Dialysis
+  if (
+    isDialysisRoom(rLower) ||
+    allText.includes('dialysis') ||
+    allText.includes('diyalsis') ||
+    allText.includes('dialys') ||
+    allText.includes('hemodialysis') ||
+    allText.includes('haemodialysis') ||
+    allText.includes('hemo dialysis') ||
+    allText.includes('haemo dialysis') ||
+    allText.includes('غسيل') ||
+    allText.includes('استصفاء') ||
+    allText.includes('ديلزة') ||
+    allText.includes('ديلزه') ||
+    (/\b(hd|hemo|dial)\s*[-#_]?\s*\d*\b/i.test(rLower) && !rLower.includes('icu') && !rLower.includes('ccu'))
+  ) {
+    return true;
+  }
+  if (
+    dialysisCases &&
+    dialysisCases.some(
+      (dp) =>
+        isNameMatch(dp.name, nLower) ||
+        (dp.mrn && dp.mrn === nLower) ||
+        (/^\d+$/.test(dp.name) && dp.name === nLower)
+    )
+  ) {
+    return true;
+  }
+
+  // 4. Well Baby (included when options.includeWellBaby is true for occupancy sheets/images)
+  if (
+    !options?.includeWellBaby &&
+    (isWellBabyRoom(rLower) ||
+      allText.includes('wellbaby') ||
+      allText.includes('well baby') ||
+      allText.includes('حضانة طبيعية'))
+  ) {
+    return true;
+  }
+
+  // 5. Day Case / Day Surgery
+  if (
+    rLower.includes('day case') ||
+    rLower.includes('daycase') ||
+    rLower.includes('day surgery') ||
+    rLower.includes('جراحة اليوم الواحد')
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 export function deduplicateZoneC(body: any[][]): any[][] {
   const normalizedRooms = new Set(body.map(row => normalizeRoom(row[0])));
