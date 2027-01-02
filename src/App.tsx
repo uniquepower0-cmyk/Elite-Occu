@@ -5644,72 +5644,74 @@ export default function App() {
             {currentView === 'patients' && (
               <div
                 key="patients"
-                className="min-w-0 max-w-full w-full bg-white dark:bg-[#142924] rounded-lg border border-slate-200 dark:border-[#1E3B33] flex flex-col overflow-hidden"
+                className="shrink-0 min-w-0 max-w-full w-full surface-card rounded-xl flex flex-col overflow-hidden mb-6"
               >
-                <div className="p-4 bg-slate-50 dark:bg-[#142924] border-b border-slate-200 dark:border-[#1E3B33] flex flex-col gap-3 shrink-0">
-                  <div className="flex flex-wrap justify-between items-center gap-3">
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <h3 className="font-semibold text-slate-900 dark:text-[#E7F0ED] text-[14px]">
-                        Patient occupancy registry ({new Date().toLocaleDateString('sv', { timeZone: 'Africa/Cairo' })})
+                <div className="p-4 bg-[var(--bg-card)] border-b border-[var(--border-subtle)] flex flex-col gap-3 shrink-0">
+                  <div className="flex flex-col lg:flex-row lg:justify-between lg:items-center gap-3">
+                    <div className="flex items-baseline gap-2.5 flex-wrap">
+                      <h3 className="font-medium text-[var(--text-primary)] text-[15px]">
+                        Inpatient census
                       </h3>
-                      <span className="px-2 py-0.5 rounded-full bg-slate-200/70 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] font-mono text-[13px] font-medium tabular-nums">
-                        {filteredViewPatients.length} shown
+                      <span className="font-mono text-[12px] text-[var(--text-muted)] tabular-nums">
+                        {new Date().toLocaleDateString('sv', { timeZone: 'Africa/Cairo' })} · {filteredViewPatients.length} shown
                       </span>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setPaymentFilter('all')}
-                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
-                          paymentFilter === 'all'
-                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
-                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
-                        }`}>
-                        All ({totalOccupied})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPaymentFilter('cash')}
-                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
-                          paymentFilter === 'cash'
-                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
-                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
-                        }`}>
-                        Cash ({cashCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPaymentFilter('insured')}
-                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors ${
-                          paymentFilter === 'insured'
-                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
-                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
-                        }`}>
-                        Insured ({insuredCount})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPaymentFilter('vip')}
-                        className={`px-3 py-1.5 rounded-md border text-[13px] font-medium cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
-                          paymentFilter === 'vip'
-                            ? 'bg-amber-600 text-white border-amber-600'
-                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
-                        }`}>
-                        <Crown className="w-3.5 h-3.5" />
-                        VIP ({vipCount})
-                      </button>
+                    <div className="flex items-center gap-1 overflow-x-auto custom-scrollbar pb-0.5 sm:pb-0 -mx-1 px-1">
+                      <div className="inline-flex items-center gap-0.5 bg-[var(--bg-app)] p-1 rounded-lg border border-[var(--border-subtle)] shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setPaymentFilter('all')}
+                          className={`px-2.5 h-7 rounded-md border text-[12px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                            paymentFilter === 'all'
+                              ? 'surface-active text-[var(--text-primary)]'
+                              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}>
+                          All <span className="font-mono text-[var(--text-muted)] ml-1">{totalOccupied}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPaymentFilter('cash')}
+                          className={`px-2.5 h-7 rounded-md border text-[12px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                            paymentFilter === 'cash'
+                              ? 'surface-active text-[var(--text-primary)]'
+                              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}>
+                          Cash <span className="font-mono text-[var(--text-muted)] ml-1">{cashCount}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPaymentFilter('insured')}
+                          className={`px-2.5 h-7 rounded-md border text-[12px] font-medium cursor-pointer transition-colors whitespace-nowrap ${
+                            paymentFilter === 'insured'
+                              ? 'surface-active text-[var(--text-primary)]'
+                              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}>
+                          Insured <span className="font-mono text-[var(--text-muted)] ml-1">{insuredCount}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPaymentFilter('vip')}
+                          className={`px-2.5 h-7 rounded-md border text-[12px] font-medium cursor-pointer transition-colors inline-flex items-center gap-1 whitespace-nowrap ${
+                            paymentFilter === 'vip'
+                              ? 'bg-[var(--warning-bg)] text-[var(--warning-text)] border-[var(--warning-border)]'
+                              : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                          }`}>
+                          <Crown className="w-3.5 h-3.5" strokeWidth={1.5} />
+                          VIP <span className="font-mono opacity-80 ml-0.5">{vipCount}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                   {availableZones.length > 0 && (
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="text-[13px] font-medium text-slate-600 dark:text-[#9FB3AC] mr-1">Zone:</span>
+                    <div className="flex items-center gap-1.5 overflow-x-auto sm:flex-wrap custom-scrollbar pb-0.5 sm:pb-0 -mx-1 px-1">
+                      <span className="text-[12px] font-normal text-[var(--text-muted)] mr-1 shrink-0">Zone</span>
                       <button
                         type="button"
                         onClick={() => setZoneFilter('all')}
-                        className={`px-2.5 py-1 rounded-md text-[13px] font-medium transition-colors cursor-pointer border ${
+                        className={`px-2.5 h-7 rounded-md text-[12px] font-medium transition-colors cursor-pointer border whitespace-nowrap shrink-0 ${
                           zoneFilter === 'all'
-                            ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
-                            : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
+                            ? 'surface-active text-[var(--text-primary)]'
+                            : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                         }`}
                       >
                         All zones
@@ -5719,10 +5721,10 @@ export default function App() {
                           key={z}
                           type="button"
                           onClick={() => setZoneFilter(z)}
-                          className={`px-2.5 py-1 rounded-md text-[13px] font-medium transition-colors cursor-pointer border ${
+                          className={`px-2.5 h-7 rounded-md text-[12px] font-medium transition-colors cursor-pointer border whitespace-nowrap shrink-0 ${
                             zoneFilter === z
-                              ? 'bg-brand-primary text-white dark:text-[#062019] border-brand-primary'
-                              : 'bg-white dark:bg-[#0F201C] border-slate-200 dark:border-[#1E3B33] text-slate-800 dark:text-[#E7F0ED] hover:bg-slate-100 dark:hover:bg-[#18322C]'
+                              ? 'surface-active text-[var(--text-primary)]'
+                              : 'bg-transparent border-[var(--border-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                           }`}
                         >
                           {z}
@@ -5732,18 +5734,18 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="flex-1 overflow-x-auto custom-scrollbar">
+                <div className="w-full overflow-x-auto custom-scrollbar">
                   <table className="w-full text-left text-[13px] border-collapse md:min-w-[720px]">
-                    <thead className="sticky top-0 bg-slate-50 dark:bg-[#142924] z-10 border-b border-slate-200 dark:border-[#1E3B33]">
-                      <tr className="text-slate-600 dark:text-[#9FB3AC] text-[13px] font-semibold">
-                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">#</th>
-                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">Room no</th>
-                        <th className="px-3 sm:px-5 py-3 whitespace-nowrap">Patient name &amp; ID</th>
-                        <th className="hidden md:table-cell px-5 py-3 whitespace-nowrap">Payment</th>
-                        <th className="hidden md:table-cell px-5 py-3 text-right whitespace-nowrap">Admission date</th>
+                    <thead className="bg-[var(--bg-sidebar)] border-b border-[var(--border-subtle)]">
+                      <tr className="text-[var(--text-muted)] text-[12px] font-medium">
+                        <th className="hidden sm:table-cell px-4 py-2.5 whitespace-nowrap">#</th>
+                        <th className="px-4 py-2.5 whitespace-nowrap">Room</th>
+                        <th className="px-4 py-2.5 whitespace-nowrap">Patient &amp; physician</th>
+                        <th className="hidden md:table-cell px-4 py-2.5 whitespace-nowrap">Payer</th>
+                        <th className="hidden md:table-cell px-4 py-2.5 text-right whitespace-nowrap">Admitted</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-[#1E3B33] text-slate-800 dark:text-[#E7F0ED]">
+                    <tbody className="divide-y divide-[var(--border-subtle)] text-[var(--text-primary)]">
                       {filteredViewPatients.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-10 px-4">
@@ -5752,18 +5754,19 @@ export default function App() {
                               title="No matching patients found"
                               description={
                                 searchQuery.trim()
-                                  ? `No patients match the search query "${searchQuery}".`
+                                  ? `No patients match "${searchQuery}"`
                                   : paymentFilter !== 'all'
-                                  ? `No patients found under payment category "${paymentFilter}".`
-                                  : 'No active patient occupancy records loaded.'
+                                  ? `No patients found under "${paymentFilter}"`
+                                  : 'No active patient occupancy records loaded'
                               }
                               action={
-                                searchQuery.trim() || paymentFilter !== 'all'
+                                searchQuery.trim() || paymentFilter !== 'all' || zoneFilter !== 'all'
                                   ? {
                                       label: 'Reset filters',
                                       onClick: () => {
                                         setSearchQuery('');
                                         setPaymentFilter('all');
+                                        setZoneFilter('all');
                                       },
                                     }
                                   : undefined
@@ -5783,36 +5786,36 @@ export default function App() {
                           return (
                             <React.Fragment key={i}>
                               {isNewGroup && (
-                                <tr className="group-separator font-semibold text-[13px] bg-slate-100 dark:bg-[#18322C] text-slate-900 dark:text-[#E7F0ED]">
-                                  <td colSpan={5} className="px-3 sm:px-5 py-2 border-y border-slate-200 dark:border-[#1E3B33]">{group}</td>
+                                <tr className="group-separator font-medium text-[12px]">
+                                  <td colSpan={5} className="px-4 py-2 border-y border-[var(--border-subtle)]">{group}</td>
                                 </tr>
                               )}
                               <tr
                                 onClick={() => setSelectedPatient(p)}
-                                className={`hover:bg-slate-50 dark:hover:bg-[#18322C] transition-colors cursor-pointer ${
-                                  isVipMatcher(p.name) ? 'bg-amber-50/40 dark:bg-amber-500/10' : ''
+                                className={`hover:bg-black/[0.02] dark:hover:bg-white/[0.025] transition-colors cursor-pointer ${
+                                  isVipMatcher(p.name) ? 'bg-[var(--warning-bg)]/40' : ''
                                 }`}
                                 title="Click to inspect patient details"
                               >
-                                <td className="px-3 sm:px-5 py-3 text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px] align-top">{serial++}</td>
-                                <td className="px-3 sm:px-5 py-3 font-mono text-[#047857] dark:text-[#10B981] font-semibold text-[13px] whitespace-nowrap align-top">{p.room}</td>
-                                <td className="px-3 sm:px-5 py-3 align-top">
-                                  <div className="font-semibold text-[14px] text-slate-900 dark:text-[#E7F0ED] flex items-center gap-2 flex-wrap">
-                                    <span>{p.name || '---'}</span>
+                                <td className="hidden sm:table-cell px-4 py-3 text-[var(--text-muted)] font-mono tabular-nums text-[12px] align-top">{serial++}</td>
+                                <td className="px-4 py-3 font-mono text-[var(--accent-text)] font-medium text-[13px] whitespace-nowrap align-top">{p.room}</td>
+                                <td className="px-4 py-3 align-top min-w-0">
+                                  <div className="font-medium text-[14px] text-[var(--text-primary)] flex items-center gap-2 flex-wrap">
+                                    <span className="break-words">{p.name || '---'}</span>
                                     {isVipMatcher(p.name) && <VipBadge />}
                                     {(() => {
                                       const appMatch = findApprovalForPatient(p);
                                       if (!appMatch || appMatch.severity === 'ok') return null;
                                       return (
                                         <span
-                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[13px] font-medium border ${
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[12px] font-medium border ${
                                             appMatch.severity === 'critical'
-                                              ? 'bg-red-50 text-red-700 border-red-200 dark:bg-red-500/15 dark:text-[#FCA5A5] dark:border-red-500/40'
-                                              : 'bg-amber-50 text-amber-900 border-amber-300 dark:bg-amber-500/15 dark:text-[#FBBF24] dark:border-amber-500/40'
+                                              ? 'bg-[var(--danger-bg)] text-[var(--danger-text)] border-[var(--danger-border)]'
+                                              : 'bg-[var(--warning-bg)] text-[var(--warning-text)] border-[var(--warning-border)]'
                                           }`}
                                           title={appMatch.invoiceComment || appMatch.status}
                                         >
-                                          <ShieldAlert className="w-3.5 h-3.5" />
+                                          <ShieldAlert className="w-3.5 h-3.5" strokeWidth={1.5} />
                                           {appMatch.rejectedRequests > 0
                                             ? `${appMatch.rejectedRequests} rej`
                                             : appMatch.status?.toLowerCase().includes('needupdate')
@@ -5822,28 +5825,28 @@ export default function App() {
                                       );
                                     })()}
                                   </div>
-                                  <div className="text-[13px] text-slate-600 dark:text-[#9FB3AC] font-mono tabular-nums mt-0.5">{p.id}</div>
+                                  <div className="text-[12px] text-[var(--text-muted)] font-mono tabular-nums mt-0.5">{p.id}</div>
                                   {p.doctor && (
-                                    <div className="text-[13px] text-slate-700 dark:text-[#9FB3AC] mt-0.5">
+                                    <div className="text-[13px] text-[var(--text-secondary)] mt-0.5">
                                       Dr. {p.doctor}
                                     </div>
                                   )}
-                                  {/* Mobile second line: Payment badge + Admission date */}
-                                  <div className="md:hidden mt-2 flex flex-wrap items-center gap-2 text-[13px]">
-                                    <span className="px-2 py-0.5 rounded-md text-[13px] font-medium border bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]">
+                                  {/* Mobile meta row: Payer + Admission date */}
+                                  <div className="md:hidden mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+                                    <span className="px-2 py-0.5 rounded-md font-normal border bg-[var(--bg-app)] text-[var(--text-secondary)] border-[var(--border-subtle)]">
                                       {p.payment || 'Unknown'}
                                     </span>
-                                    <span className="font-mono tabular-nums text-slate-600 dark:text-[#9FB3AC]">
+                                    <span className="font-mono tabular-nums text-[var(--text-muted)]">
                                       {p.date}
                                     </span>
                                   </div>
                                 </td>
-                                <td className="hidden md:table-cell px-5 py-3 align-top">
-                                  <span className="inline-block px-2.5 py-0.5 rounded-md text-[13px] font-medium border bg-slate-50 dark:bg-[#0F201C] text-slate-800 dark:text-[#E7F0ED] border-slate-200 dark:border-[#1E3B33]">
+                                <td className="hidden md:table-cell px-4 py-3 align-top">
+                                  <span className="inline-block px-2 py-0.5 rounded-md text-[12px] font-normal border bg-[var(--bg-app)] text-[var(--text-secondary)] border-[var(--border-subtle)]">
                                     {p.payment || 'Unknown'}
                                   </span>
                                 </td>
-                                <td className="hidden md:table-cell px-5 py-3 text-right text-slate-700 dark:text-[#9FB3AC] font-mono tabular-nums text-[13px] whitespace-nowrap align-top">{p.date}</td>
+                                <td className="hidden md:table-cell px-4 py-3 text-right text-[var(--text-secondary)] font-mono tabular-nums text-[12px] whitespace-nowrap align-top">{p.date}</td>
                               </tr>
                             </React.Fragment>
                           );
@@ -5852,7 +5855,7 @@ export default function App() {
                     </tbody>
                   </table>
                 </div>
-                <div className="px-4 py-3 bg-slate-50 dark:bg-[#142924] border-t border-slate-200 dark:border-[#1E3B33] text-[13px] text-slate-600 dark:text-[#9FB3AC] flex flex-wrap justify-between gap-2 shrink-0">
+                <div className="px-4 py-3 bg-[var(--bg-sidebar)] border-t border-[var(--border-subtle)] text-[12px] text-[var(--text-muted)] flex flex-wrap justify-between gap-2 shrink-0">
                   <span>Source: Elite Hospital integrated database</span>
                   <span>Sync interval: 10s · Priority sorting active</span>
                 </div>
